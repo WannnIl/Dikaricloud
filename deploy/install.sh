@@ -1,0 +1,780 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ==============================================================================
+# Dikaricloud — Installer Otomatis untuk Proxmox LXC / VM / Server Debian & Ubuntu
+# Mendukung 2 mode:
+#   1) docker  : Docker Compose container (isolasi bersih, update mudah)
+#   2) systemd : Native Go binary + systemd unit (~20 MB RAM idle, tanpa Docker)
+# ==============================================================================
+
+GO_VERSION="1.24.2"
+NODE_VERSION="22.14.0"
+
+MODE="docker"
+PORT="8080"
+INSTALL_DIR="/opt/dikaricloud"
+CONFIG_DIR="/opt/dikaricloud/config"
+DATA_DIR="/mnt/dikaricloud-data"
+ADMIN_USER="admin"
+ADMIN_EMAIL="admin@dikaricloud.local"
+ADMIN_PASS=""
+TZ_NAME=""
+
+UNATTENDED=0
+ACTION="install" # install | update | status | uninstall
+GENERATED_ADMIN_PASS=0
+
+if [ -r /etc/timezone ]; then
+  TZ_NAME="$(tr -d ' \t\r\n' < /etc/timezone || true)"
+fi
+TZ_NAME="${TZ_NAME:-Asia/Jakarta}"
+
+# Warna output
+if [ -t 1 ]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET=""
+  C_BOLD=""
+  C_GREEN=""
+  C_YELLOW=""
+  C_RED=""
+  C_CYAN=""
+fi
+
+info()  { echo "${C_CYAN}[INFO]${C_RESET} $*"; }
+ok()    { echo "${C_GREEN}[OK]${C_RESET} $*"; }
+warn()  { echo "${C_YELLOW}[WARN]${C_RESET} $*"; }
+err()   { echo "${C_RED}[ERROR]${C_RESET} $*" >&2; }
+
+on_err() {
+  local line="$1"
+  err "Instalasi berhenti karena error pada baris ${line}. Periksa pesan di atas."
+}
+trap 'on_err $LINENO' ERR
+
+usage() {
+  cat <<'EOF'
+Dikaricloud Installer — Proxmox LXC / VM / Debian / Ubuntu
+
+Penggunaan:
+  sudo bash deploy/install.sh [OPSI]
+
+Opsi Utama:
+  --mode <docker|systemd>    Mode instalasi: docker (default) atau systemd (tanpa Docker)
+  --port <port>              Port HTTP server (default: 8080)
+  --install-dir <path>       Direktori aplikasi (default: /opt/dikaricloud)
+  --config-dir <path>        Direktori SQLite WAL & secret (default: /opt/dikaricloud/config)
+  --data-dir <path>          Direktori penyimpanan data/disk besar (default: /mnt/dikaricloud-data)
+  --admin-user <username>    Username admin awal (default: admin)
+  --admin-email <email>      Email admin awal (default: admin@dikaricloud.local)
+  --admin-pass <password>    Password admin awal (kosong = buat acak otomatis)
+  --tz <timezone>            Zona waktu, mis. Asia/Jakarta (default: sistem / Asia/Jakarta)
+  -y, --unattended           Jalankan otomatis tanpa prompt interaktif
+
+Operasi Pemeliharaan:
+  --update                   Update aplikasi dari kode terbaru tanpa menghapus .env/database/file
+  --status                   Cek status container/service, endpoint health, dan ruang disk
+  --uninstall                Hentikan & hapus service/container (database & file user TETAP AMAN)
+  -h, --help                 Tampilkan bantuan ini
+
+Contoh:
+  # Wizard interaktif:
+  sudo bash deploy/install.sh
+
+  # Otomatis pakai Docker Compose dengan bind-mount disk di /mnt/dikaricloud-data:
+  sudo bash deploy/install.sh --unattended --mode docker --data-dir /mnt/dikaricloud-data
+
+  # Otomatis mode Ultra-Ringan (Native systemd tanpa Docker):
+  sudo bash deploy/install.sh --unattended --mode systemd --port 8080 --data-dir /mnt/dikaricloud-data
+
+  # Update ke versi terbaru tanpa menghapus data:
+  sudo bash deploy/install.sh --update
+EOF
+}
+
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --mode)
+        [ "$#" -ge 2 ] || { err "Flag --mode membutuhkan nilai (docker|systemd)"; exit 1; }
+        MODE="$2"
+        shift 2
+        ;;
+      --port)
+        [ "$#" -ge 2 ] || { err "Flag --port membutuhkan nilai"; exit 1; }
+        PORT="$2"
+        shift 2
+        ;;
+      --install-dir)
+        [ "$#" -ge 2 ] || { err "Flag --install-dir membutuhkan path"; exit 1; }
+        INSTALL_DIR="$2"
+        shift 2
+        ;;
+      --config-dir)
+        [ "$#" -ge 2 ] || { err "Flag --config-dir membutuhkan path"; exit 1; }
+        CONFIG_DIR="$2"
+        shift 2
+        ;;
+      --data-dir)
+        [ "$#" -ge 2 ] || { err "Flag --data-dir membutuhkan path"; exit 1; }
+        DATA_DIR="$2"
+        shift 2
+        ;;
+      --admin-user)
+        [ "$#" -ge 2 ] || { err "Flag --admin-user membutuhkan nilai"; exit 1; }
+        ADMIN_USER="$2"
+        shift 2
+        ;;
+      --admin-email)
+        [ "$#" -ge 2 ] || { err "Flag --admin-email membutuhkan nilai"; exit 1; }
+        ADMIN_EMAIL="$2"
+        shift 2
+        ;;
+      --admin-pass)
+        [ "$#" -ge 2 ] || { err "Flag --admin-pass membutuhkan nilai"; exit 1; }
+        ADMIN_PASS="$2"
+        shift 2
+        ;;
+      --tz)
+        [ "$#" -ge 2 ] || { err "Flag --tz membutuhkan nilai"; exit 1; }
+        TZ_NAME="$2"
+        shift 2
+        ;;
+      -y|--unattended)
+        UNATTENDED=1
+        shift
+        ;;
+      --update)
+        ACTION="update"
+        UNATTENDED=1
+        shift
+        ;;
+      --status)
+        ACTION="status"
+        UNATTENDED=1
+        shift
+        ;;
+      --uninstall)
+        ACTION="uninstall"
+        UNATTENDED=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        err "Argumen tidak dikenal: $1"
+        usage
+        exit 1
+        ;;
+    esac
+  done
+}
+
+validate_inputs() {
+  case "$MODE" in
+    docker|systemd) ;;
+    *)
+      err "Nilai --mode tidak valid: '$MODE'. Gunakan 'docker' atau 'systemd'."
+      exit 1
+      ;;
+  esac
+
+  if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    err "Port tidak valid: '$PORT' (harus antara 1..65535)."
+    exit 1
+  fi
+}
+
+require_root_and_os() {
+  if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+    err "Skrip ini harus dijalankan sebagai root. Gunakan: sudo bash deploy/install.sh"
+    exit 1
+  fi
+
+  if [ ! -r /etc/os-release ]; then
+    err "File /etc/os-release tidak ditemukan. OS tidak dikenali."
+    exit 1
+  fi
+
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  local id_lower like_lower
+  id_lower="${ID:-}"
+  like_lower="${ID_LIKE:-}"
+  if [[ "$id_lower" != "debian" && "$id_lower" != "ubuntu" && "$like_lower" != *"debian"* && "$like_lower" != *"ubuntu"* ]]; then
+    err "OS '$id_lower' belum didukung otomatis. Gunakan Debian 11/12/13 atau Ubuntu 22.04/24.04."
+    exit 1
+  fi
+}
+
+generate_password() {
+  if command -v openssl >/dev/null 2>&1; then
+    echo "$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 16)!9Pa"
+  else
+    echo "$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)!9Pa"
+  fi
+}
+
+generate_secret() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 32 | tr -d '\n'
+  else
+    tr -dc 'A-Za-z0-9+/=' </dev/urandom | head -c 44
+  fi
+}
+
+read_env_value() {
+  local file="$1"
+  local key="$2"
+  local default_val="${3:-}"
+  if [ -r "$file" ]; then
+    local val
+    val="$(grep -E "^${key}=" "$file" | tail -n 1 | cut -d '=' -f2- || true)"
+    val="${val%\"}"
+    val="${val#\"}"
+    val="${val%\'}"
+    val="${val#\'}"
+    if [ -n "$val" ]; then
+      echo "$val"
+      return 0
+    fi
+  fi
+  echo "$default_val"
+}
+
+detect_existing_mode() {
+  if [ -f /etc/systemd/system/dikaricloud.service ]; then
+    echo "systemd"
+  elif [ -f "${INSTALL_DIR}/docker-compose.yml" ] && command -v docker >/dev/null 2>&1; then
+    echo "docker"
+  else
+    echo "$MODE"
+  fi
+}
+
+interactive_wizard() {
+  echo ""
+  echo "${C_BOLD}================================================================${C_RESET}"
+  echo "${C_BOLD}       Wizard Instalasi Dikaricloud (Personal Cloud Storage)      ${C_RESET}"
+  echo "${C_BOLD}================================================================${C_RESET}"
+  echo ""
+  echo "Pilih mode instalasi:"
+  echo "  1) Docker Compose ${C_GREEN}(Direkomendasikan — terisolasi, FFmpeg siap pakai)${C_RESET}"
+  echo "  2) Native Systemd ${C_CYAN}(Ultra-Ringan ~20 MB RAM idle, tanpa Docker)${C_RESET}"
+  local mode_choice
+  read -r -p "Pilihan mode [1/2, default=1]: " mode_choice
+  case "${mode_choice:-1}" in
+    2|systemd) MODE="systemd" ;;
+    *) MODE="docker" ;;
+  esac
+
+  local input_val
+  read -r -p "Port HTTP aplikasi [${PORT}]: " input_val
+  PORT="${input_val:-$PORT}"
+
+  read -r -p "Direktori aplikasi [${INSTALL_DIR}]: " input_val
+  INSTALL_DIR="${input_val:-$INSTALL_DIR}"
+
+  local default_cfg="${INSTALL_DIR}/config"
+  read -r -p "Direktori database SQLite [${default_cfg}]: " input_val
+  CONFIG_DIR="${input_val:-$default_cfg}"
+
+  read -r -p "Direktori penyimpanan file / mount disk [${DATA_DIR}]: " input_val
+  DATA_DIR="${input_val:-$DATA_DIR}"
+
+  read -r -p "Zona waktu [${TZ_NAME}]: " input_val
+  TZ_NAME="${input_val:-$TZ_NAME}"
+
+  read -r -p "Username Admin awal [${ADMIN_USER}]: " input_val
+  ADMIN_USER="${input_val:-$ADMIN_USER}"
+
+  read -r -p "Email Admin awal [${ADMIN_EMAIL}]: " input_val
+  ADMIN_EMAIL="${input_val:-$ADMIN_EMAIL}"
+
+  read -r -s -p "Password Admin awal (minimal 8 karakter, kosong = buat acak): " input_val
+  echo ""
+  if [ -n "$input_val" ]; then
+    ADMIN_PASS="$input_val"
+  fi
+
+  validate_inputs
+}
+
+ensure_dikaricloud_user() {
+  if id -u dikaricloud >/dev/null 2>&1; then
+    PUID="$(id -u dikaricloud)"
+    PGID="$(id -g dikaricloud)"
+    return 0
+  fi
+
+  # Gunakan UID/GID 1000 jika masih kosong (standar LXC Proxmox unprivileged -> 101000 di host)
+  if ! getent group 1000 >/dev/null 2>&1 && ! getent group dikaricloud >/dev/null 2>&1; then
+    groupadd -g 1000 dikaricloud
+  elif ! getent group dikaricloud >/dev/null 2>&1; then
+    groupadd -r dikaricloud
+  fi
+
+  local gid_dikaricloud
+  gid_dikaricloud="$(getent group dikaricloud | cut -d: -f3)"
+
+  if ! getent passwd 1000 >/dev/null 2>&1; then
+    useradd -u 1000 -g "$gid_dikaricloud" -r -s /usr/sbin/nologin -d "$INSTALL_DIR" dikaricloud
+  else
+    useradd -g "$gid_dikaricloud" -r -s /usr/sbin/nologin -d "$INSTALL_DIR" dikaricloud
+  fi
+
+  PUID="$(id -u dikaricloud)"
+  PGID="$(id -g dikaricloud)"
+}
+
+prepare_directories() {
+  info "Menyiapkan direktori aplikasi, database, dan pool penyimpanan..."
+  mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
+
+  if ! mkdir -p "$DATA_DIR" "$DATA_DIR/users" "$DATA_DIR/uploads" "$DATA_DIR/thumbs" "$DATA_DIR/backups"; then
+    local host_uid=$((100000 + PUID))
+    local host_gid=$((100000 + PGID))
+    err "Gagal membuat subdirektori di '$DATA_DIR' (Permission Denied)."
+    echo ""
+    echo "${C_YELLOW}Petunjuk Proxmox Unprivileged LXC:${C_RESET}"
+    echo "Jika '$DATA_DIR' adalah bind-mount disk dari Host Proxmox, jalankan perintah ini di Shell Host Proxmox:"
+    echo "  chown -R ${host_uid}:${host_gid} <PATH_FOLDER_DI_HOST_PROXMOX>"
+    echo "  chmod 750 <PATH_FOLDER_DI_HOST_PROXMOX>"
+    exit 1
+  fi
+
+  chown -R "${PUID}:${PGID}" "$CONFIG_DIR"
+  if ! chown "${PUID}:${PGID}" "$DATA_DIR" "$DATA_DIR/users" "$DATA_DIR/uploads" "$DATA_DIR/thumbs" "$DATA_DIR/backups"; then
+    local host_uid=$((100000 + PUID))
+    local host_gid=$((100000 + PGID))
+    err "Gagal mengatur kepemilikan (chown ${PUID}:${PGID}) pada '$DATA_DIR'."
+    echo ""
+    echo "${C_YELLOW}Petunjuk Proxmox Unprivileged LXC:${C_RESET}"
+    echo "Jalankan perintah ini di Shell Host Proxmox (node PVE):"
+    echo "  chown -R ${host_uid}:${host_gid} <PATH_FOLDER_DI_HOST_PROXMOX>"
+    exit 1
+  fi
+}
+
+sync_repo_to_install_dir() {
+  local src_real dst_real
+  src_real="$(cd "$REPO_DIR" && pwd -P)"
+  dst_real="$(cd "$INSTALL_DIR" && pwd -P)"
+
+  if [ "$src_real" != "$dst_real" ]; then
+    info "Menyalin source code Dikaricloud ke ${INSTALL_DIR}..."
+    tar --exclude='.git' \
+        --exclude='node_modules' \
+        --exclude='frontend/node_modules' \
+        --exclude='frontend/dist' \
+        --exclude='backend/var' \
+        --exclude='.env' \
+        -cf - -C "$REPO_DIR" . | tar -xf - -C "$INSTALL_DIR"
+  fi
+
+  chmod +x "${INSTALL_DIR}/deploy/"*.sh
+}
+
+write_env_if_missing() {
+  local env_file="${INSTALL_DIR}/.env"
+  if [ -f "$env_file" ]; then
+    info "File ${env_file} sudah ada — mempertahankan konfigurasi yang ada."
+    PORT="$(read_env_value "$env_file" "HOST_PORT" "$PORT")"
+    CONFIG_DIR="$(read_env_value "$env_file" "HOST_CONFIG_PATH" "$CONFIG_DIR")"
+    DATA_DIR="$(read_env_value "$env_file" "HOST_DATA_PATH" "$DATA_DIR")"
+    return 0
+  fi
+
+  if [ -z "$ADMIN_PASS" ]; then
+    ADMIN_PASS="$(generate_password)"
+    GENERATED_ADMIN_PASS=1
+  elif [ "${#ADMIN_PASS}" -lt 8 ]; then
+    err "Password admin minimal 8 karakter."
+    exit 1
+  fi
+
+  local app_secret
+  app_secret="$(generate_secret)"
+
+  info "Membuat konfigurasi produksi ${env_file}..."
+  cat > "$env_file" <<EOF
+# Konfigurasi Produksi Dikaricloud (dibuat otomatis oleh deploy/install.sh)
+APP_ENV=production
+TZ=${TZ_NAME}
+HOST_PORT=${PORT}
+PORT=${PORT}
+
+PUID=${PUID}
+PGID=${PGID}
+CONTAINER_MEM_LIMIT=512m
+
+HOST_CONFIG_PATH=${CONFIG_DIR}
+HOST_DATA_PATH=${DATA_DIR}
+
+INITIAL_ADMIN_USER=${ADMIN_USER}
+INITIAL_ADMIN_EMAIL=${ADMIN_EMAIL}
+INITIAL_ADMIN_PASSWORD=${ADMIN_PASS}
+DEFAULT_USER_QUOTA_BYTES=0
+
+APP_SECRET=${app_secret}
+SECURE_COOKIE=auto
+SESSION_COOKIE_NAME=dikaricloud_session
+SESSION_TTL_HOURS=168
+
+TRUSTED_PROXIES=127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10
+CORS_ALLOWED_ORIGINS=
+
+LOGIN_RATE_LIMIT_PER_MIN=8
+SHARE_UNLOCK_RATE_LIMIT_PER_MIN=8
+
+CHUNK_SIZE_BYTES=10485760
+MAX_CHUNK_SIZE_BYTES=52428800
+UPLOAD_SESSION_TTL_HOURS=24
+TRASH_RETENTION_DAYS=30
+
+THUMBNAIL_WORKERS=2
+FFMPEG_ENABLED=true
+FFMPEG_BIN=ffmpeg
+EOF
+  chmod 600 "$env_file"
+}
+
+apt_install_packages() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq "$@"
+}
+
+install_docker_if_needed() {
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    ok "Docker & Docker Compose sudah terpasang."
+  else
+    info "Menginstal Docker CE & Docker Compose Plugin..."
+    apt_install_packages ca-certificates curl gnupg openssl
+
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    local os_id="${ID:-debian}"
+    local codename="${VERSION_CODENAME:-bookworm}"
+
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL "https://download.docker.com/linux/${os_id}/gpg" -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${os_id} ${codename} stable" > /etc/apt/sources.list.d/docker.list
+
+    apt_install_packages docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  fi
+
+  if ! systemctl enable --now docker; then
+    err "Gagal menjalankan service Docker."
+    echo ""
+    echo "${C_YELLOW}Jika Anda menjalankan ini di dalam Proxmox LXC:${C_RESET}"
+    echo "Pastikan fitur 'nesting=1' dan 'keyctl=1' sudah aktif di Proxmox Host:"
+    echo "  pct set <CTID> -features nesting=1,keyctl=1"
+    echo "  pct reboot <CTID>"
+    exit 1
+  fi
+}
+
+deploy_docker_mode() {
+  install_docker_if_needed
+  info "Membangun image Docker Dikaricloud dan menyalakan container..."
+  (cd "$INSTALL_DIR" && docker compose up -d --build)
+}
+
+version_ge() {
+  # Membandingkan versi x.y >= a.b
+  local cur="$1"
+  local req="$2"
+  [ "$(printf '%s\n%s\n' "$req" "$cur" | sort -V | head -n 1)" = "$req" ]
+}
+
+prepare_portable_toolchain() {
+  local tmp_tc="/tmp/dikaricloud-toolchain"
+  rm -rf "$tmp_tc"
+  mkdir -p "$tmp_tc"
+
+  local arch go_arch node_arch
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64)
+      go_arch="amd64"
+      node_arch="x64"
+      ;;
+    aarch64|arm64)
+      go_arch="arm64"
+      node_arch="arm64"
+      ;;
+    *)
+      err "Arsitektur CPU '${arch}' tidak didukung oleh skrip native toolchain."
+      exit 1
+      ;;
+  esac
+
+  local need_go=1
+  if command -v go >/dev/null 2>&1; then
+    local cur_go
+    cur_go="$(go version | awk '{print $3}' | sed 's/^go//')"
+    if version_ge "$cur_go" "1.23"; then
+      need_go=0
+      info "Menggunakan Go terpasang di sistem (${cur_go})."
+    fi
+  fi
+  if [ "$need_go" -eq 1 ]; then
+    info "Mengunduh Go ${GO_VERSION} sementara untuk kompilasi..."
+    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${go_arch}.tar.gz" -o "${tmp_tc}/go.tar.gz"
+    tar -C "$tmp_tc" -xzf "${tmp_tc}/go.tar.gz"
+    rm -f "${tmp_tc}/go.tar.gz"
+    export PATH="${tmp_tc}/go/bin:${PATH}"
+  fi
+
+  local need_node=1
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    local cur_node
+    cur_node="$(node -v | sed 's/^v//')"
+    if version_ge "$cur_node" "20.0.0"; then
+      need_node=0
+      info "Menggunakan Node.js terpasang di sistem (${cur_node})."
+    fi
+  fi
+  if [ "$need_node" -eq 1 ]; then
+    info "Mengunduh Node.js v${NODE_VERSION} sementara untuk build frontend..."
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" -o "${tmp_tc}/node.tar.xz"
+    tar -C "$tmp_tc" -xJf "${tmp_tc}/node.tar.xz"
+    rm -f "${tmp_tc}/node.tar.xz"
+    export PATH="${tmp_tc}/node-v${NODE_VERSION}-linux-${node_arch}/bin:${PATH}"
+  fi
+
+  export GOPATH="${tmp_tc}/gopath"
+  export GOCACHE="${tmp_tc}/gocache"
+  export NPM_CONFIG_CACHE="${tmp_tc}/npmcache"
+}
+
+deploy_systemd_mode() {
+  info "Memasang paket runtime minimal (ffmpeg, ca-certificates, tzdata, curl, xz-utils)..."
+  apt_install_packages ca-certificates curl ffmpeg tzdata openssl tar xz-utils
+
+  prepare_portable_toolchain
+
+  info "Membuild frontend React + Vite..."
+  (
+    cd "${INSTALL_DIR}/frontend"
+    NODE_OPTIONS="--max-old-space-size=1024" npm ci --no-audit --no-fund
+    NODE_OPTIONS="--max-old-space-size=1024" npm run build
+  )
+  rm -rf "${INSTALL_DIR}/dist"
+  cp -a "${INSTALL_DIR}/frontend/dist" "${INSTALL_DIR}/dist"
+  rm -rf "${INSTALL_DIR}/frontend/node_modules" "${INSTALL_DIR}/frontend/dist"
+
+  info "Mengompilasi binary tunggal Go Dikaricloud..."
+  (
+    cd "${INSTALL_DIR}/backend"
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o "${INSTALL_DIR}/dikaricloud.new" ./cmd/server
+  )
+  chmod +x "${INSTALL_DIR}/dikaricloud.new"
+  mv -f "${INSTALL_DIR}/dikaricloud.new" "${INSTALL_DIR}/dikaricloud"
+
+  rm -rf /tmp/dikaricloud-toolchain
+  chown -R "${PUID}:${PGID}" "${INSTALL_DIR}/dist" "${INSTALL_DIR}/dikaricloud" "${INSTALL_DIR}/.env"
+
+  info "Menulis unit /etc/systemd/system/dikaricloud.service..."
+  cat > /etc/systemd/system/dikaricloud.service <<EOF
+[Unit]
+Description=Dikaricloud - Self-Hosted Personal Cloud Storage
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dikaricloud
+Group=dikaricloud
+WorkingDirectory=${INSTALL_DIR}
+EnvironmentFile=${INSTALL_DIR}/.env
+Environment=CONFIG_DIR=${CONFIG_DIR}
+Environment=DATA_DIR=${DATA_DIR}
+Environment=FRONTEND_DIST_DIR=${INSTALL_DIR}/dist
+Environment=PORT=${PORT}
+ExecStart=${INSTALL_DIR}/dikaricloud
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+
+# Systemd Security Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${CONFIG_DIR} ${DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable dikaricloud
+  systemctl restart dikaricloud
+}
+
+wait_for_health() {
+  info "Menunggu Dikaricloud siap di http://127.0.0.1:${PORT}/api/v1/health ..."
+  local i
+  for i in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${PORT}/api/v1/health" >/dev/null 2>&1; then
+      ok "Health check lulus!"
+      return 0
+    fi
+    sleep 1
+  done
+  warn "Health check belum merespons setelah 30 detik. Periksa log service."
+  return 1
+}
+
+show_status() {
+  local env_file="${INSTALL_DIR}/.env"
+  PORT="$(read_env_value "$env_file" "HOST_PORT" "$PORT")"
+  DATA_DIR="$(read_env_value "$env_file" "HOST_DATA_PATH" "$DATA_DIR")"
+  local detected_mode
+  detected_mode="$(detect_existing_mode)"
+
+  echo "${C_BOLD}=== Status Dikaricloud (Mode: ${detected_mode}) ===${C_RESET}"
+  if [ "$detected_mode" = "systemd" ]; then
+    systemctl --no-pager status dikaricloud || true
+  else
+    (cd "$INSTALL_DIR" && docker compose ps) || true
+  fi
+  echo ""
+  echo "Health API:"
+  curl -sS "http://127.0.0.1:${PORT}/api/v1/health" || echo "Tidak dapat terhubung ke port ${PORT}"
+  echo ""
+  if [ -d "$DATA_DIR" ]; then
+    echo "Kapasitas Pool Disk (${DATA_DIR}):"
+    df -h "$DATA_DIR"
+  fi
+}
+
+do_uninstall() {
+  local detected_mode
+  detected_mode="$(detect_existing_mode)"
+  warn "Menghapus instalasi Dikaricloud (Mode: ${detected_mode}). Database & file pengguna TIDAK akan dihapus."
+
+  if [ -f /etc/systemd/system/dikaricloud.service ]; then
+    systemctl stop dikaricloud || true
+    systemctl disable dikaricloud || true
+    rm -f /etc/systemd/system/dikaricloud.service
+    systemctl daemon-reload
+    rm -rf "${INSTALL_DIR}/dikaricloud" "${INSTALL_DIR}/dist"
+  fi
+
+  if [ -f "${INSTALL_DIR}/docker-compose.yml" ] && command -v docker >/dev/null 2>&1; then
+    (cd "$INSTALL_DIR" && docker compose down --remove-orphans) || true
+  fi
+
+  ok "Service / container Dikaricloud telah dihapus."
+  echo "Data Anda tetap aman di:"
+  echo "  - Database & konfigurasi : ${CONFIG_DIR} & ${INSTALL_DIR}/.env"
+  echo "  - File pengguna          : ${DATA_DIR}"
+}
+
+print_summary() {
+  local lan_ip ts_ip
+  lan_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  ts_ip="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+
+  echo ""
+  echo "${C_GREEN}${C_BOLD}================================================================${C_RESET}"
+  echo "${C_GREEN}${C_BOLD}             Dikaricloud Berhasil Dipasang & Berjalan!          ${C_RESET}"
+  echo "${C_GREEN}${C_BOLD}================================================================${C_RESET}"
+  echo "  Mode Instalasi  : ${MODE}"
+  if [ -n "$lan_ip" ]; then
+    echo "  Akses LAN       : http://${lan_ip}:${PORT}"
+  else
+    echo "  Akses Lokal     : http://127.0.0.1:${PORT}"
+  fi
+  if [ -n "$ts_ip" ]; then
+    echo "  Akses Tailscale : http://${ts_ip}:${PORT}"
+  fi
+  echo "  Config / DB     : ${CONFIG_DIR}"
+  echo "  Pool Data Disk  : ${DATA_DIR}"
+  echo "  File Env        : ${INSTALL_DIR}/.env"
+
+  if [ "$ACTION" = "install" ]; then
+    echo ""
+    echo "  ${C_BOLD}Akun Admin Pertama (Simpan baik-baik!):${C_RESET}"
+    echo "    Username : ${ADMIN_USER}"
+    echo "    Email    : ${ADMIN_EMAIL}"
+    if [ "$GENERATED_ADMIN_PASS" -eq 1 ]; then
+      echo "    Password : ${C_YELLOW}${ADMIN_PASS}${C_RESET} (dibuat acak otomatis)"
+    elif [ -n "$ADMIN_PASS" ]; then
+      echo "    Password : (sesuai input Anda)"
+    fi
+  fi
+
+  echo ""
+  echo "  Perintah Bermanfaat:"
+  if [ "$MODE" = "docker" ]; then
+    echo "    Cek log       : cd ${INSTALL_DIR} && docker compose logs -f dikaricloud"
+    echo "    Restart       : cd ${INSTALL_DIR} && docker compose restart"
+  else
+    echo "    Cek log       : journalctl -u dikaricloud -f"
+    echo "    Restart       : systemctl restart dikaricloud"
+  fi
+  echo "    Cek status    : sudo bash ${INSTALL_DIR}/deploy/install.sh --status"
+  echo "    Update        : sudo bash ${INSTALL_DIR}/deploy/install.sh --update"
+  echo "${C_GREEN}${C_BOLD}================================================================${C_RESET}"
+  echo ""
+}
+
+main() {
+  parse_args "$@"
+  validate_inputs
+  require_root_and_os
+
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+  if [ "$ACTION" = "status" ]; then
+    show_status
+    exit 0
+  fi
+
+  if [ "$ACTION" = "uninstall" ]; then
+    do_uninstall
+    exit 0
+  fi
+
+  if [ ! -f "${REPO_DIR}/Dockerfile" ] || [ ! -f "${REPO_DIR}/backend/go.mod" ] || [ ! -f "${REPO_DIR}/frontend/package.json" ]; then
+    err "Source repository tidak lengkap di '${REPO_DIR}'. Jalankan skrip ini dari dalam folder repository Dikaricloud."
+    exit 1
+  fi
+
+  if [ "$ACTION" = "update" ]; then
+    MODE="$(detect_existing_mode)"
+    info "Memperbarui instalasi Dikaricloud (Mode: ${MODE}) di ${INSTALL_DIR}..."
+  elif [ "$UNATTENDED" -eq 0 ]; then
+    interactive_wizard
+  fi
+
+  ensure_dikaricloud_user
+  sync_repo_to_install_dir
+  write_env_if_missing
+  prepare_directories
+
+  if [ "$MODE" = "docker" ]; then
+    deploy_docker_mode
+  else
+    deploy_systemd_mode
+  fi
+
+  wait_for_health || true
+  print_summary
+}
+
+main "$@"

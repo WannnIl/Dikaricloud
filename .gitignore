@@ -1,0 +1,27 @@
+# Dependencies & Build Outputs
+node_modules/
+frontend/dist/
+backend/var/
+var/
+*.tsbuildinfo
+
+# Binaries
+dikaricloud
+dikaricloud.exe
+backend/dikaricloud
+backend/dikaricloud.exe
+*.exe
+
+# Environment, Secrets & Local Databases
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+.app_secret
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+*.log

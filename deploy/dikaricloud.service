@@ -1,0 +1,28 @@
+[Unit]
+Description=Dikaricloud - Self-Hosted Personal Cloud Storage
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dikaricloud
+Group=dikaricloud
+WorkingDirectory=/opt/dikaricloud
+EnvironmentFile=/opt/dikaricloud/.env
+Environment=CONFIG_DIR=/opt/dikaricloud/config
+Environment=DATA_DIR=/mnt/dikaricloud-data
+Environment=FRONTEND_DIST_DIR=/opt/dikaricloud/dist
+ExecStart=/opt/dikaricloud/dikaricloud
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+
+# Systemd Security Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/dikaricloud/config /mnt/dikaricloud-data
+
+[Install]
+WantedBy=multi-user.target

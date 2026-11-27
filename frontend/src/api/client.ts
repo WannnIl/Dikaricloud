@@ -1,0 +1,524 @@
+import type {
+  AuditLogRecord,
+  BackupInfo,
+  DriveNode,
+  DuplicateGroup,
+  FamilyInviteRecord,
+  FamilyMemberOption,
+  InternalSharePermission,
+  InternalShareRecord,
+  InvitePublicInfo,
+  NodeListResult,
+  PaginationMeta,
+  PublicShareContent,
+  ServerStats,
+  SessionInfo,
+  SharePermission,
+  ShareRecord,
+  SharedWithMeBrowseResult,
+  SharedWithMeItem,
+  StoragePoolInfo,
+  TrashItem,
+  UploadSessionStatus,
+  User,
+  UserRole,
+  UserSummary,
+} from '../types/api';
+
+export class ApiRequestError extends Error {
+  status: number;
+  code: string;
+  retryAfterSec?: number;
+
+  constructor(status: number, code: string, message: string, retryAfterSec?: number) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
+type UnauthorizedListener = () => void;
+let onUnauthorized: UnauthorizedListener | null = null;
+
+export function setUnauthorizedListener(fn: UnauthorizedListener | null) {
+  onUnauthorized = fn;
+}
+
+interface RawEnvelope<T> {
+  data: T;
+  meta?: PaginationMeta;
+  error?: {
+    code?: string;
+    message?: string;
+  };
+}
+
+async function requestRaw<T>(path: string, init: RequestInit = {}, skipAuthRedirect = false): Promise<{ data: T; meta?: PaginationMeta }> {
+  const headers = new Headers(init.headers || {});
+  headers.set('X-Requested-With', 'XMLHttpRequest');
+  if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(path, {
+    ...init,
+    credentials: 'include',
+    headers,
+  });
+
+  const retryAfterHeader = res.headers.get('Retry-After');
+  const retryAfterSec = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : undefined;
+
+  let json: RawEnvelope<T> | null = null;
+  const contentType = res.headers.get('Content-Type') || '';
+  if (contentType.includes('application/json')) {
+    try {
+      json = (await res.json()) as RawEnvelope<T>;
+    } catch {
+      json = null;
+    }
+  }
+
+  if (!res.ok) {
+    if (res.status === 401 && !skipAuthRedirect && onUnauthorized) {
+      onUnauthorized();
+    }
+    const code = json?.error?.code || `HTTP_${res.status}`;
+    const msg = json?.error?.message || `Permintaan gagal (${res.status})`;
+    throw new ApiRequestError(res.status, code, msg, retryAfterSec);
+  }
+
+  if (!json) {
+    throw new ApiRequestError(500, 'EMPTY_RESPONSE', 'Respons JSON dari server kosong.');
+  }
+
+  return { data: json.data, meta: json.meta };
+}
+
+export async function apiFetch<T>(path: string, init?: RequestInit, skipAuthRedirect = false): Promise<T> {
+  const res = await requestRaw<T>(path, init, skipAuthRedirect);
+  return res.data;
+}
+
+export const authApi = {
+  login: (identifier: string, password: string, totpCode?: string) =>
+    apiFetch<{ user?: User; storagePool?: StoragePoolInfo; expiresAt?: string; requiresTwoFactor?: boolean }>(
+      '/api/v1/auth/login',
+      { method: 'POST', body: JSON.stringify({ identifier, password, totpCode }) },
+      true
+    ),
+  getInvite: (code: string) =>
+    apiFetch<InvitePublicInfo>(`/api/v1/auth/invites/${encodeURIComponent(code)}`, { method: 'GET' }, true),
+  registerInvite: (payload: {
+    inviteCode: string;
+    username: string;
+    email: string;
+    displayName: string;
+    password: string;
+  }) =>
+    apiFetch<{ user: User; storagePool: StoragePoolInfo; expiresAt: string }>(
+      '/api/v1/auth/register-invite',
+      { method: 'POST', body: JSON.stringify(payload) },
+      true
+    ),
+  logout: () => apiFetch<{ loggedOut: boolean }>('/api/v1/auth/logout', { method: 'POST' }, true),
+  me: () => apiFetch<{ user: User; storagePool: StoragePoolInfo; chunkSizeBytes: number }>('/api/v1/auth/me', { method: 'GET' }, true),
+  changePassword: (currentPassword: string, newPassword: string, revokeOtherSessions: boolean) =>
+    apiFetch<{ updated: boolean }>('/api/v1/auth/password', {
+      method: 'PATCH',
+      body: JSON.stringify({ currentPassword, newPassword, revokeOtherSessions }),
+    }),
+  listSessions: () => apiFetch<SessionInfo[]>('/api/v1/auth/sessions'),
+  revokeSession: (id: string) => apiFetch<{ revoked: boolean }>(`/api/v1/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  setup2FA: () => apiFetch<{ secret: string; otpauthUrl: string }>('/api/v1/auth/2fa/setup', { method: 'POST', body: JSON.stringify({}) }),
+  enable2FA: (code: string) =>
+    apiFetch<{ enabled: boolean; recoveryCodes: string[] }>('/api/v1/auth/2fa/enable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  disable2FA: (password: string) =>
+    apiFetch<{ disabled: boolean }>('/api/v1/auth/2fa/disable', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+};
+
+export interface ListNodesQuery {
+  parentId?: string | null;
+  q?: string;
+  type?: string;
+  sortBy?: 'name' | 'size' | 'updatedAt';
+  sortOrder?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}
+
+export const nodesApi = {
+  list: async (query: ListNodesQuery) => {
+    const params = new URLSearchParams();
+    if (query.parentId) params.set('parentId', query.parentId);
+    if (query.q) params.set('q', query.q);
+    if (query.type) params.set('type', query.type);
+    if (query.sortBy) params.set('sortBy', query.sortBy);
+    if (query.sortOrder) params.set('sortOrder', query.sortOrder);
+    if (query.page) params.set('page', String(query.page));
+    if (query.pageSize) params.set('pageSize', String(query.pageSize));
+    const qs = params.toString();
+    return requestRaw<NodeListResult>(`/api/v1/nodes${qs ? `?${qs}` : ''}`);
+  },
+  recent: (limit = 12) => apiFetch<DriveNode[]>(`/api/v1/nodes/recent?limit=${limit}`),
+  duplicates: () => apiFetch<{ groups: DuplicateGroup[]; totalWastedBytes: number }>('/api/v1/nodes/duplicates'),
+  createFolder: (parentId: string | null, name: string) =>
+    apiFetch<DriveNode>('/api/v1/nodes/folders', {
+      method: 'POST',
+      body: JSON.stringify({ parentId, name }),
+    }),
+  createFile: (parentId: string | null, name: string, content = '') =>
+    apiFetch<DriveNode>('/api/v1/nodes/files', {
+      method: 'POST',
+      body: JSON.stringify({ parentId, name, content }),
+    }),
+  rename: (id: string, name: string) =>
+    apiFetch<DriveNode>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  toggleStar: (id: string, starred: boolean) =>
+    apiFetch<DriveNode>(`/api/v1/nodes/${encodeURIComponent(id)}/star`, {
+      method: 'PATCH',
+      body: JSON.stringify({ starred }),
+    }),
+  updateContent: (id: string, content: string) =>
+    apiFetch<DriveNode>(`/api/v1/nodes/${encodeURIComponent(id)}/content`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  move: (nodeIds: string[], targetParentId: string | null) =>
+    apiFetch<DriveNode[]>('/api/v1/nodes/move', {
+      method: 'POST',
+      body: JSON.stringify({ nodeIds, targetParentId }),
+    }),
+  copy: (nodeIds: string[], targetParentId: string | null) =>
+    apiFetch<DriveNode[]>('/api/v1/nodes/copy', {
+      method: 'POST',
+      body: JSON.stringify({ nodeIds, targetParentId }),
+    }),
+  trash: (nodeIds: string[]) =>
+    apiFetch<{ trashedCount: number }>('/api/v1/nodes/trash', {
+      method: 'POST',
+      body: JSON.stringify({ nodeIds }),
+    }),
+  downloadUrl: (id: string) => `/api/v1/nodes/${encodeURIComponent(id)}/download`,
+  archiveUrl: (ids: string[]) => `/api/v1/nodes/archive?ids=${encodeURIComponent(ids.join(','))}`,
+  streamUrl: (id: string) => `/api/v1/nodes/${encodeURIComponent(id)}/stream`,
+  thumbnailUrl: (id: string, updatedAt?: string) =>
+    `/api/v1/nodes/${encodeURIComponent(id)}/thumbnail${updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : ''}`,
+  fetchPreviewText: async (id: string): Promise<{ text: string; truncated: boolean }> => {
+    const res = await fetch(`/api/v1/nodes/${encodeURIComponent(id)}/preview-text`, {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (!res.ok) {
+      throw new ApiRequestError(res.status, 'PREVIEW_FAILED', 'Tidak dapat memuat pratinjau teks untuk file ini.');
+    }
+    const text = await res.text();
+    const truncated = res.headers.get('X-Preview-Truncated') === 'true';
+    return { text, truncated };
+  },
+};
+
+export const uploadsApi = {
+  init: (payload: {
+    fileName: string;
+    relativePath?: string;
+    parentId?: string | null;
+    totalSize: number;
+    mimeType?: string;
+    chunkSize?: number;
+    resume?: boolean;
+  }) =>
+    apiFetch<UploadSessionStatus>('/api/v1/uploads/init', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  status: (uploadId: string) => apiFetch<UploadSessionStatus>(`/api/v1/uploads/${encodeURIComponent(uploadId)}`),
+  uploadChunk: async (
+    uploadId: string,
+    index: number,
+    blob: Blob,
+    signal?: AbortSignal,
+    sha256Hex?: string
+  ): Promise<UploadSessionStatus> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/octet-stream',
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+    if (sha256Hex) {
+      headers['X-Chunk-SHA256'] = sha256Hex;
+    }
+    const res = await fetch(`/api/v1/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers,
+      body: blob,
+      signal,
+    });
+    const json = (await res.json().catch(() => null)) as RawEnvelope<UploadSessionStatus> | null;
+    if (!res.ok || !json) {
+      throw new ApiRequestError(
+        res.status,
+        json?.error?.code || 'CHUNK_UPLOAD_FAILED',
+        json?.error?.message || `Gagal mengunggah chunk #${index}`
+      );
+    }
+    return json.data;
+  },
+  complete: (uploadId: string, conflictPolicy: 'rename' | 'overwrite' = 'rename') =>
+    apiFetch<DriveNode>(`/api/v1/uploads/${encodeURIComponent(uploadId)}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({ conflictPolicy }),
+    }),
+  cancel: (uploadId: string) =>
+    apiFetch<{ cancelled: boolean }>(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, {
+      method: 'DELETE',
+    }),
+};
+
+export const trashApi = {
+  list: () => apiFetch<TrashItem[]>('/api/v1/trash'),
+  restore: (nodeIds: string[]) =>
+    apiFetch<DriveNode[]>('/api/v1/trash/restore', {
+      method: 'POST',
+      body: JSON.stringify({ nodeIds }),
+    }),
+  deletePermanent: (ids: string[]) =>
+    apiFetch<{ deletedCount: number; freedBytes: number }>(`/api/v1/trash?ids=${encodeURIComponent(ids.join(','))}`, {
+      method: 'DELETE',
+    }),
+  emptyTrash: () =>
+    apiFetch<{ deletedCount: number; freedBytes: number }>('/api/v1/trash?all=true', {
+      method: 'DELETE',
+    }),
+};
+
+export const sharesApi = {
+  list: () => apiFetch<ShareRecord[]>('/api/v1/shares'),
+  create: (payload: {
+    nodeId: string;
+    password?: string;
+    expiresAt?: string | null;
+    permission: SharePermission;
+    maxDownloads?: number;
+  }) =>
+    apiFetch<ShareRecord>('/api/v1/shares', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  update: (
+    id: string,
+    payload: {
+      password?: string;
+      clearPassword?: boolean;
+      expiresAt?: string;
+      clearExpiry?: boolean;
+      permission?: SharePermission;
+      maxDownloads?: number;
+      isActive?: boolean;
+    }
+  ) =>
+    apiFetch<ShareRecord>(`/api/v1/shares/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  remove: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/shares/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  members: () => apiFetch<FamilyMemberOption[]>('/api/v1/shares/members'),
+  listInternal: (nodeId?: string) =>
+    apiFetch<InternalShareRecord[]>(
+      `/api/v1/shares/internal${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''}`
+    ),
+  createInternal: (payload: {
+    nodeId: string;
+    recipientUsername?: string;
+    isFamilyWide: boolean;
+    permission: InternalSharePermission;
+  }) =>
+    apiFetch<InternalShareRecord>('/api/v1/shares/internal', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteInternal: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/shares/internal/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+};
+
+export const sharedWithMeApi = {
+  list: () => apiFetch<SharedWithMeItem[]>('/api/v1/shared-with-me'),
+  browse: (shareId: string, folderId?: string | null) =>
+    apiFetch<SharedWithMeBrowseResult>(
+      `/api/v1/shared-with-me/${encodeURIComponent(shareId)}/browse${
+        folderId ? `?folderId=${encodeURIComponent(folderId)}` : ''
+      }`
+    ),
+  streamUrl: (shareId: string, nodeId?: string) =>
+    `/api/v1/shared-with-me/${encodeURIComponent(shareId)}/stream${
+      nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''
+    }`,
+  thumbnailUrl: (shareId: string, nodeId?: string) =>
+    `/api/v1/shared-with-me/${encodeURIComponent(shareId)}/thumbnail${
+      nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''
+    }`,
+  downloadUrl: (shareId: string, nodeId?: string) =>
+    `/api/v1/shared-with-me/${encodeURIComponent(shareId)}/download${
+      nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''
+    }`,
+  fetchPreviewText: async (shareId: string, nodeId?: string): Promise<{ text: string; truncated: boolean }> => {
+    const qs = nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : '';
+    const res = await fetch(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/preview-text${qs}`, {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (!res.ok) {
+      throw new ApiRequestError(res.status, 'PREVIEW_FAILED', 'Tidak dapat memuat pratinjau teks.');
+    }
+    return {
+      text: await res.text(),
+      truncated: res.headers.get('X-Preview-Truncated') === 'true',
+    };
+  },
+  updateContent: (shareId: string, nodeId: string, content: string) =>
+    apiFetch<DriveNode>(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/content`, {
+      method: 'PUT',
+      body: JSON.stringify({ nodeId, content }),
+    }),
+  createFolder: (shareId: string, parentId: string, name: string) =>
+    apiFetch<DriveNode>(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/folders`, {
+      method: 'POST',
+      body: JSON.stringify({ parentId, name }),
+    }),
+  createFile: (shareId: string, parentId: string, name: string, content = '') =>
+    apiFetch<DriveNode>(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ parentId, name, content }),
+    }),
+  uploadFile: async (shareId: string, parentId: string, file: File): Promise<DriveNode> => {
+    const form = new FormData();
+    form.append('parentId', parentId);
+    form.append('file', file);
+    const res = await fetch(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/upload`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      body: form,
+    });
+    const json = (await res.json().catch(() => null)) as RawEnvelope<DriveNode> | null;
+    if (!res.ok || !json) {
+      throw new ApiRequestError(res.status, json?.error?.code || 'UPLOAD_FAILED', json?.error?.message || 'Gagal mengunggah file');
+    }
+    return json.data;
+  },
+};
+
+export const publicSharesApi = {
+  get: (token: string, folderId?: string | null) => {
+    const qs = folderId ? `?folderId=${encodeURIComponent(folderId)}` : '';
+    return apiFetch<PublicShareContent>(`/api/v1/public/shares/${encodeURIComponent(token)}${qs}`, undefined, true);
+  },
+  unlock: (token: string, password: string) =>
+    apiFetch<{ unlocked: boolean; expiresAt: string }>(
+      `/api/v1/public/shares/${encodeURIComponent(token)}/unlock`,
+      { method: 'POST', body: JSON.stringify({ password }) },
+      true
+    ),
+  streamUrl: (token: string, nodeId?: string) =>
+    `/api/v1/public/shares/${encodeURIComponent(token)}/stream${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''}`,
+  thumbnailUrl: (token: string, nodeId?: string) =>
+    `/api/v1/public/shares/${encodeURIComponent(token)}/thumbnail${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''}`,
+  downloadUrl: (token: string, nodeId?: string) =>
+    `/api/v1/public/shares/${encodeURIComponent(token)}/download${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''}`,
+  fetchPreviewText: async (token: string, nodeId?: string): Promise<{ text: string; truncated: boolean }> => {
+    const qs = nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : '';
+    const res = await fetch(`/api/v1/public/shares/${encodeURIComponent(token)}/preview-text${qs}`, {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (!res.ok) {
+      throw new ApiRequestError(res.status, 'PREVIEW_FAILED', 'Tidak dapat memuat pratinjau teks.');
+    }
+    const text = await res.text();
+    const truncated = res.headers.get('X-Preview-Truncated') === 'true';
+    return { text, truncated };
+  },
+};
+
+export const adminApi = {
+  stats: () => apiFetch<ServerStats>('/api/v1/admin/stats'),
+  listUsers: () => apiFetch<UserSummary[]>('/api/v1/admin/users'),
+  createUser: (payload: {
+    username: string;
+    email: string;
+    displayName: string;
+    password: string;
+    role: UserRole;
+    quotaBytes: number;
+  }) =>
+    apiFetch<UserSummary>('/api/v1/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (
+    id: string,
+    payload: {
+      email?: string;
+      displayName?: string;
+      password?: string;
+      role?: UserRole;
+      quotaBytes?: number;
+      isActive?: boolean;
+      unlockAccount?: boolean;
+    }
+  ) =>
+    apiFetch<UserSummary>(`/api/v1/admin/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/admin/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  optimizeDatabase: () =>
+    apiFetch<Record<string, unknown>>('/api/v1/admin/maintenance/optimize', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  backupDatabase: () =>
+    apiFetch<BackupInfo>('/api/v1/admin/maintenance/backup', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  listInvites: () => apiFetch<FamilyInviteRecord[]>('/api/v1/admin/invites'),
+  createInvite: (payload: { quotaBytes: number; maxUses: number; expiresInDays: number; note: string }) =>
+    apiFetch<FamilyInviteRecord>('/api/v1/admin/invites', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteInvite: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/admin/invites/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  listAuditLogs: (params: { action?: string; userId?: string; ip?: string; page?: number; pageSize?: number }) => {
+    const sp = new URLSearchParams();
+    if (params.action) sp.set('action', params.action);
+    if (params.userId) sp.set('userId', params.userId);
+    if (params.ip) sp.set('ip', params.ip);
+    if (params.page) sp.set('page', String(params.page));
+    if (params.pageSize) sp.set('pageSize', String(params.pageSize));
+    const qs = sp.toString();
+    return requestRaw<AuditLogRecord[]>(`/api/v1/admin/audit-logs${qs ? `?${qs}` : ''}`);
+  },
+};

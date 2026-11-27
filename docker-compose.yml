@@ -1,0 +1,33 @@
+services:
+  dikaricloud:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dikaricloud:latest
+    container_name: dikaricloud
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=${TZ:-Asia/Jakarta}
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - PORT=8080
+      - CONFIG_DIR=/config
+      - DATA_DIR=/data
+      - FRONTEND_DIST_DIR=/app/dist
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    volumes:
+      # Database SQLite WAL disimpan terpisah (disarankan di SSD/NVMe cepat LXC)
+      - "${HOST_CONFIG_PATH:-./var/config}:/config"
+      # Penyimpanan fisik file user, trash, uploads staging, & cache thumbnail (bind-mount ke HDD/SSD besar di Proxmox)
+      - "${HOST_DATA_PATH:-./var/data}:/data"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${CONTAINER_MEM_LIMIT:-512m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

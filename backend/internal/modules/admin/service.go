@@ -1,0 +1,556 @@
+package admin
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"dikaricloud/backend/internal/config"
+	"dikaricloud/backend/internal/database"
+	"dikaricloud/backend/internal/modules/auth"
+	"dikaricloud/backend/internal/pkg/id"
+	"dikaricloud/backend/internal/storage"
+)
+
+var (
+	ErrDuplicateUser  = errors.New("username atau email sudah terdaftar")
+	ErrCannotSelfHarm = errors.New("anda tidak dapat menonaktifkan, menurunkan role, atau menghapus akun Anda sendiri")
+	ErrLastAdmin      = errors.New("sistem wajib memiliki minimal satu akun Administrator aktif")
+	ErrUserNotFound   = errors.New("pengguna tidak ditemukan")
+
+	usernameRegex = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,40}$`)
+)
+
+type UserSummary struct {
+	auth.User
+	IsLocked    bool `json:"isLocked"`
+	FileCount   int  `json:"fileCount"`
+	FolderCount int  `json:"folderCount"`
+	ShareCount  int  `json:"shareCount"`
+}
+
+type RecentSystemFile struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	SizeBytes     int64  `json:"sizeBytes"`
+	MimeType      string `json:"mimeType"`
+	OwnerID       string `json:"ownerId"`
+	OwnerUsername string `json:"ownerUsername"`
+	UpdatedAt     string `json:"updatedAt"`
+}
+
+type ServerStats struct {
+	Disk                     storage.DiskUsage  `json:"disk"`
+	TotalUsers               int                `json:"totalUsers"`
+	ActiveUsers              int                `json:"activeUsers"`
+	TotalFiles               int                `json:"totalFiles"`
+	TotalFolders             int                `json:"totalFolders"`
+	TrashedItems             int                `json:"trashedItems"`
+	ActiveShares             int                `json:"activeShares"`
+	TotalDriveUsedBytes      int64                 `json:"totalDriveUsedBytes"`
+	TotalTrashBytes          int64                 `json:"totalTrashBytes"`
+	TotalAllocatedQuotaBytes int64                 `json:"totalAllocatedQuotaBytes"`
+	DuplicateSavingsBytes    int64                 `json:"duplicateSavingsBytes"`
+	Backups                  []database.BackupInfo `json:"backups"`
+	Users                    []UserSummary         `json:"users"`
+	RecentFiles              []RecentSystemFile    `json:"recentFiles"`
+}
+
+type CreateUserInput struct {
+	Username    string `json:"username"`
+	Email       string `json:"email"`
+	DisplayName string `json:"displayName"`
+	Password    string `json:"password"`
+	Role        string `json:"role"`
+	QuotaBytes  *int64 `json:"quotaBytes"`
+}
+
+type UpdateUserInput struct {
+	Email         *string `json:"email"`
+	DisplayName   *string `json:"displayName"`
+	Password      *string `json:"password"`
+	Role          *string `json:"role"`
+	QuotaBytes    *int64  `json:"quotaBytes"`
+	IsActive      *bool   `json:"isActive"`
+	UnlockAccount bool    `json:"unlockAccount"`
+}
+
+type Service struct {
+	db  *sql.DB
+	cfg *config.Config
+}
+
+func NewService(db *sql.DB, cfg *config.Config) *Service {
+	return &Service{db: db, cfg: cfg}
+}
+
+func (s *Service) GetStats(ctx context.Context) (*ServerStats, error) {
+	disk, err := storage.GetDiskUsage(s.cfg.DataDir)
+	if err != nil {
+		disk = storage.DiskUsage{}
+	}
+
+	users, err := s.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	stats := &ServerStats{
+		Disk:        disk,
+		TotalUsers:  len(users),
+		Users:       users,
+		RecentFiles: make([]RecentSystemFile, 0),
+	}
+
+	for _, u := range users {
+		if u.IsActive {
+			stats.ActiveUsers++
+		}
+		stats.TotalDriveUsedBytes += u.UsedBytes
+		if u.QuotaBytes > 0 {
+			stats.TotalAllocatedQuotaBytes += u.QuotaBytes
+		}
+	}
+
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM nodes WHERE type = 'FILE' AND is_trashed = 0").Scan(&stats.TotalFiles)
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM nodes WHERE type = 'FOLDER' AND is_trashed = 0").Scan(&stats.TotalFolders)
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM nodes WHERE is_trashed = 1 AND trash_root_item = 1").Scan(&stats.TrashedItems)
+	_ = s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(size_bytes), 0) FROM nodes WHERE type = 'FILE' AND is_trashed = 1").Scan(&stats.TotalTrashBytes)
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM shares WHERE is_active = 1").Scan(&stats.ActiveShares)
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM((cnt - 1) * sz), 0)
+		FROM (
+			SELECT COUNT(1) AS cnt, MAX(size_bytes) AS sz
+			FROM nodes
+			WHERE is_trashed = 0 AND type = 'FILE' AND size_bytes > 0 AND sha256 != ''
+			GROUP BY user_id, sha256
+			HAVING COUNT(1) > 1
+		)
+	`).Scan(&stats.DuplicateSavingsBytes)
+
+	if backups, bErr := database.ListBackups(s.cfg.DataDir); bErr == nil {
+		stats.Backups = backups
+	} else {
+		stats.Backups = []database.BackupInfo{}
+	}
+
+	// Zero-Peek Privacy Shield: Admin dashboard never exposes other users' private filenames.
+	stats.RecentFiles = []RecentSystemFile{}
+
+	return stats, nil
+}
+
+func (s *Service) ListUsers(ctx context.Context) ([]UserSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT u.id, u.username, u.email, u.display_name, u.role, u.quota_bytes, u.used_bytes, u.is_active, u.totp_enabled, u.locked_until, u.created_at, u.updated_at,
+		       (SELECT COUNT(1) FROM nodes n WHERE n.user_id = u.id AND n.type = 'FILE' AND n.is_trashed = 0) AS file_count,
+		       (SELECT COUNT(1) FROM nodes n WHERE n.user_id = u.id AND n.type = 'FOLDER' AND n.is_trashed = 0) AS folder_count,
+		       (SELECT COUNT(1) FROM shares sh WHERE sh.creator_id = u.id AND sh.is_active = 1) AS share_count
+		FROM users u
+		ORDER BY u.created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	now := time.Now().UTC()
+	out := make([]UserSummary, 0)
+	for rows.Next() {
+		var item UserSummary
+		var activeInt, totpInt int
+		var lockedUntil sql.NullString
+		if err := rows.Scan(
+			&item.ID, &item.Username, &item.Email, &item.DisplayName,
+			&item.Role, &item.QuotaBytes, &item.UsedBytes, &activeInt, &totpInt, &lockedUntil,
+			&item.CreatedAt, &item.UpdatedAt,
+			&item.FileCount, &item.FolderCount, &item.ShareCount,
+		); err != nil {
+			return nil, err
+		}
+		item.IsActive = activeInt == 1
+		item.TOTPEnabled = totpInt == 1
+		if lockedUntil.Valid && lockedUntil.String != "" {
+			if t, tErr := time.Parse(time.RFC3339, lockedUntil.String); tErr == nil && t.After(now) {
+				item.IsLocked = true
+			}
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) CreateUser(ctx context.Context, in CreateUserInput) (*UserSummary, error) {
+	username := strings.TrimSpace(in.Username)
+	email := strings.ToLower(strings.TrimSpace(in.Email))
+	displayName := strings.TrimSpace(in.DisplayName)
+	role := strings.ToUpper(strings.TrimSpace(in.Role))
+	if role == "" {
+		role = "USER"
+	}
+
+	if !usernameRegex.MatchString(username) {
+		return nil, errors.New("username harus 3-40 karakter (huruf, angka, titik, garis bawah, atau strip)")
+	}
+	if !strings.Contains(email, "@") || len(email) > 120 {
+		return nil, errors.New("alamat email tidak valid")
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	if role != "ADMIN" && role != "USER" {
+		return nil, errors.New("role harus ADMIN atau USER")
+	}
+
+	quota := s.cfg.DefaultUserQuotaBytes
+	if in.QuotaBytes != nil {
+		if *in.QuotaBytes < 0 {
+			return nil, errors.New("kuota tidak boleh bernilai negatif")
+		}
+		quota = *in.QuotaBytes
+	}
+
+	pwdHash, err := auth.HashPassword(in.Password)
+	if err != nil {
+		return nil, err
+	}
+
+	var dup int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM users WHERE username = ? OR email = ?", username, email).Scan(&dup); err != nil {
+		return nil, err
+	}
+	if dup > 0 {
+		return nil, ErrDuplicateUser
+	}
+
+	userID := id.NewUUID()
+	if err := storage.EnsureUserDirs(s.cfg.DataDir, userID); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO users (id, username, email, display_name, password_hash, role, quota_bytes, used_bytes, is_active, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
+	`, userID, username, email, displayName, pwdHash, role, quota, now, now)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return nil, ErrDuplicateUser
+		}
+		return nil, err
+	}
+
+	return &UserSummary{
+		User: auth.User{
+			ID:          userID,
+			Username:    username,
+			Email:       email,
+			DisplayName: displayName,
+			Role:        role,
+			QuotaBytes:  quota,
+			UsedBytes:   0,
+			IsActive:    true,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+	}, nil
+}
+
+func (s *Service) UpdateUser(ctx context.Context, actorAdminID, targetUserID string, in UpdateUserInput) (*UserSummary, error) {
+	var curr UserSummary
+	var activeInt int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, username, email, display_name, role, quota_bytes, used_bytes, is_active, created_at, updated_at
+		FROM users WHERE id = ?
+	`, targetUserID).Scan(
+		&curr.ID, &curr.Username, &curr.Email, &curr.DisplayName,
+		&curr.Role, &curr.QuotaBytes, &curr.UsedBytes, &activeInt,
+		&curr.CreatedAt, &curr.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUserNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	curr.IsActive = activeInt == 1
+
+	newEmail := curr.Email
+	if in.Email != nil {
+		e := strings.ToLower(strings.TrimSpace(*in.Email))
+		if !strings.Contains(e, "@") {
+			return nil, errors.New("alamat email tidak valid")
+		}
+		newEmail = e
+	}
+
+	newDisplayName := curr.DisplayName
+	if in.DisplayName != nil && strings.TrimSpace(*in.DisplayName) != "" {
+		newDisplayName = strings.TrimSpace(*in.DisplayName)
+	}
+
+	newRole := curr.Role
+	if in.Role != nil {
+		r := strings.ToUpper(strings.TrimSpace(*in.Role))
+		if r != "ADMIN" && r != "USER" {
+			return nil, errors.New("role harus ADMIN atau USER")
+		}
+		newRole = r
+	}
+
+	newQuota := curr.QuotaBytes
+	if in.QuotaBytes != nil {
+		if *in.QuotaBytes < 0 {
+			return nil, errors.New("kuota tidak boleh bernilai negatif")
+		}
+		newQuota = *in.QuotaBytes
+	}
+
+	newActive := curr.IsActive
+	if in.IsActive != nil {
+		newActive = *in.IsActive
+	}
+
+	if actorAdminID == targetUserID && (!newActive || newRole != "ADMIN") {
+		return nil, ErrCannotSelfHarm
+	}
+
+	if curr.Role == "ADMIN" && (!newActive || newRole != "ADMIN") {
+		var otherAdmins int
+		_ = s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM users WHERE role = 'ADMIN' AND is_active = 1 AND id != ?", targetUserID).Scan(&otherAdmins)
+		if otherAdmins == 0 {
+			return nil, ErrLastAdmin
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	newActiveInt := 0
+	if newActive {
+		newActiveInt = 1
+	}
+
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE users
+		SET email = ?, display_name = ?, role = ?, quota_bytes = ?, is_active = ?, updated_at = ?
+		WHERE id = ?
+	`, newEmail, newDisplayName, newRole, newQuota, newActiveInt, now, targetUserID)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return nil, ErrDuplicateUser
+		}
+		return nil, err
+	}
+
+	revokeSessions := !newActive
+	if in.Password != nil && strings.TrimSpace(*in.Password) != "" {
+		pwdHash, err := auth.HashPassword(*in.Password)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.db.ExecContext(ctx, "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", pwdHash, now, targetUserID); err != nil {
+			return nil, err
+		}
+		revokeSessions = true
+	}
+
+	if revokeSessions {
+		_, _ = s.db.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", targetUserID)
+	}
+	if in.UnlockAccount {
+		_, _ = s.db.ExecContext(ctx, "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?", now, targetUserID)
+	}
+
+	users, err := s.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, u := range users {
+		if u.ID == targetUserID {
+			return &u, nil
+		}
+	}
+	return nil, ErrUserNotFound
+}
+
+func (s *Service) DeleteUser(ctx context.Context, actorAdminID, targetUserID string) error {
+	if actorAdminID == targetUserID {
+		return ErrCannotSelfHarm
+	}
+
+	var role string
+	err := s.db.QueryRowContext(ctx, "SELECT role FROM users WHERE id = ?", targetUserID).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrUserNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	if role == "ADMIN" {
+		var otherAdmins int
+		_ = s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM users WHERE role = 'ADMIN' AND is_active = 1 AND id != ?", targetUserID).Scan(&otherAdmins)
+		if otherAdmins == 0 {
+			return ErrLastAdmin
+		}
+	}
+
+	// Collect node IDs to clean up thumbnails
+	var nodeIDs []string
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM nodes WHERE user_id = ?", targetUserID)
+	if err == nil {
+		for rows.Next() {
+			var nid string
+			if rows.Scan(&nid) == nil {
+				nodeIDs = append(nodeIDs, nid)
+			}
+		}
+		rows.Close()
+	}
+
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM users WHERE id = ?", targetUserID); err != nil {
+		return fmt.Errorf("delete user row: %w", err)
+	}
+
+	userDir := filepath.Join(s.cfg.DataDir, "users", targetUserID)
+	_ = os.RemoveAll(userDir)
+	for _, nid := range nodeIDs {
+		_ = os.Remove(filepath.Join(s.cfg.ThumbsDir(), nid+".jpg"))
+	}
+	return nil
+}
+
+func (s *Service) Optimize(ctx context.Context) (map[string]any, error) {
+	return database.OptimizeAndReconcile(ctx, s.db, s.cfg.UploadsDir())
+}
+
+func (s *Service) CreateBackup(ctx context.Context) (*database.BackupInfo, error) {
+	return database.CreateOnlineBackup(ctx, s.db, s.cfg.DataDir, 7)
+}
+
+type FamilyInviteRecord struct {
+	ID         string `json:"id"`
+	Code       string `json:"code"`
+	QuotaBytes int64  `json:"quotaBytes"`
+	MaxUses    int    `json:"maxUses"`
+	UsedCount  int    `json:"usedCount"`
+	ExpiresAt  string `json:"expiresAt"`
+	IsExpired  bool   `json:"isExpired"`
+	IsActive   bool   `json:"isActive"`
+	Note       string `json:"note"`
+	CreatedAt  string `json:"createdAt"`
+}
+
+type CreateInviteInput struct {
+	QuotaBytes    int64  `json:"quotaBytes"`
+	MaxUses       int    `json:"maxUses"`
+	ExpiresInDays int    `json:"expiresInDays"`
+	Note          string `json:"note"`
+}
+
+func (s *Service) ListInvites(ctx context.Context) ([]FamilyInviteRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, code, quota_bytes, max_uses, used_count, expires_at, is_active, note, created_at
+		FROM family_invites
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	now := time.Now().UTC()
+	out := make([]FamilyInviteRecord, 0)
+	for rows.Next() {
+		var r FamilyInviteRecord
+		var activeInt int
+		if err := rows.Scan(&r.ID, &r.Code, &r.QuotaBytes, &r.MaxUses, &r.UsedCount, &r.ExpiresAt, &activeInt, &r.Note, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		r.IsActive = activeInt == 1
+		if exp, tErr := time.Parse(time.RFC3339, r.ExpiresAt); tErr == nil && !exp.After(now) {
+			r.IsExpired = true
+		}
+		if r.UsedCount >= r.MaxUses {
+			r.IsExpired = true
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) CreateInvite(ctx context.Context, adminID string, in CreateInviteInput) (*FamilyInviteRecord, error) {
+	if in.QuotaBytes < 0 {
+		return nil, errors.New("kuota tidak boleh negatif")
+	}
+	maxUses := in.MaxUses
+	if maxUses <= 0 {
+		maxUses = 1
+	}
+	days := in.ExpiresInDays
+	if days <= 0 {
+		days = 7
+	}
+	code, err := generateInviteCode()
+	if err != nil {
+		return nil, err
+	}
+	inviteID := id.NewUUID()
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339)
+	expStr := now.Add(time.Duration(days) * 24 * time.Hour).Format(time.RFC3339)
+	note := strings.TrimSpace(in.Note)
+
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO family_invites (id, code, creator_id, quota_bytes, max_uses, used_count, expires_at, is_active, note, created_at)
+		VALUES (?, ?, ?, ?, ?, 0, ?, 1, ?, ?)
+	`, inviteID, code, adminID, in.QuotaBytes, maxUses, expStr, note, nowStr)
+	if err != nil {
+		return nil, err
+	}
+
+	return &FamilyInviteRecord{
+		ID:         inviteID,
+		Code:       code,
+		QuotaBytes: in.QuotaBytes,
+		MaxUses:    maxUses,
+		UsedCount:  0,
+		ExpiresAt:  expStr,
+		IsExpired:  false,
+		IsActive:   true,
+		Note:       note,
+		CreatedAt:  nowStr,
+	}, nil
+}
+
+func (s *Service) DeleteInvite(ctx context.Context, inviteID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM family_invites WHERE id = ?", inviteID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func generateInviteCode() (string, error) {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	sb.WriteString("FAM-")
+	for i := 0; i < 8; i++ {
+		if i == 4 {
+			sb.WriteByte('-')
+		}
+		sb.WriteByte(alphabet[int(raw[i])%len(alphabet)])
+	}
+	return sb.String(), nil
+}
