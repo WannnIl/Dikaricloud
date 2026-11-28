@@ -5,6 +5,7 @@ import { FileTypeBadge } from '../components/drive/FileTypeBadge';
 import { useToast } from '../contexts/ToastContext';
 import type { ShareRecord } from '../types/api';
 import { formatBytes, formatDateTime } from '../utils/format';
+import { copyToClipboard } from '../utils/clipboard';
 
 export function SharesPage() {
   const { showToast } = useToast();
@@ -30,10 +31,14 @@ export function SharesPage() {
 
   const copyLink = async (s: ShareRecord) => {
     const url = `${window.location.origin}/s/${s.token}`;
-    await navigator.clipboard.writeText(url);
-    setCopiedId(s.id);
-    showToast('success', 'Tautan disalin ke clipboard');
-    setTimeout(() => setCopiedId(null), 1800);
+    const ok = await copyToClipboard(url);
+    if (ok) {
+      setCopiedId(s.id);
+      showToast('success', 'Tautan disalin ke clipboard');
+      setTimeout(() => setCopiedId((prev) => (prev === s.id ? null : prev)), 1800);
+    } else {
+      showToast('error', 'Gagal menyalin tautan ke clipboard');
+    }
   };
 
   const togglePermission = async (s: ShareRecord) => {

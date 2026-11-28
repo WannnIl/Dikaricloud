@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -435,11 +436,26 @@ func (s *Service) GetStoragePoolInfo(ctx context.Context, user *User) StoragePoo
 	var otherUsed int64
 	_ = s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(used_bytes), 0) FROM users WHERE id != ?", user.ID).Scan(&otherUsed)
 
+	var freeInt64 int64
+	if disk.FreeBytes > uint64(math.MaxInt64) {
+		freeInt64 = math.MaxInt64
+	} else {
+		freeInt64 = int64(disk.FreeBytes)
+	}
+
 	totalFamily := user.UsedBytes + otherUsed
-	physicalCeiling := totalFamily + int64(disk.FreeBytes)
+	if totalFamily < 0 {
+		totalFamily = 0
+	}
+	var physicalCeiling int64
+	if freeInt64 > math.MaxInt64-totalFamily {
+		physicalCeiling = math.MaxInt64
+	} else {
+		physicalCeiling = totalFamily + freeInt64
+	}
 
 	effectiveLimit := physicalCeiling
-	effectiveFree := int64(disk.FreeBytes)
+	effectiveFree := freeInt64
 	if user.QuotaBytes > 0 && user.QuotaBytes < physicalCeiling {
 		effectiveLimit = user.QuotaBytes
 		rem := user.QuotaBytes - user.UsedBytes

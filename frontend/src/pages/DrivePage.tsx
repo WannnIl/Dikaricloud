@@ -362,6 +362,7 @@ export function DrivePage() {
       } else {
         await nodesApi.copy(pickerState.ids, targetParentId);
         showToast('success', `${pickerState.ids.length} item berhasil disalin`);
+        await refreshUser();
       }
       setSelectedIds(new Set());
       await fetchNodes();

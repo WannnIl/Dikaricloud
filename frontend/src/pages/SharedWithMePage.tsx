@@ -13,6 +13,7 @@ import {
 import { ApiRequestError, sharedWithMeApi } from '../api/client';
 import { FileTypeBadge } from '../components/drive/FileTypeBadge';
 import { PreviewModal } from '../components/preview/PreviewModal';
+import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import type { DriveNode, SharedWithMeBrowseResult, SharedWithMeItem } from '../types/api';
 import { formatBytes, formatShortDate } from '../utils/format';
@@ -22,6 +23,7 @@ export function SharedWithMePage() {
   const activeShareId = searchParams.get('share') || null;
   const activeFolderId = searchParams.get('folder') || null;
 
+  const { refreshUser } = useAuth();
   const { showToast } = useToast();
 
   const [rootItems, setRootItems] = useState<SharedWithMeItem[]>([]);
@@ -117,6 +119,7 @@ export function SharedWithMePage() {
       setNewFileName('catatan-bersama.md');
       setNewFileContent('');
       showToast('success', 'File bersama dibuat');
+      await refreshUser();
       await loadBrowse(browseData.shareId, browseData.currentFolder.id);
     } catch (err) {
       showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat file');
@@ -131,6 +134,7 @@ export function SharedWithMePage() {
         await sharedWithMeApi.uploadFile(browseData.shareId, browseData.currentFolder.id, f);
       }
       showToast('success', `${files.length} file berhasil diunggah ke folder bersama`);
+      await refreshUser();
       await loadBrowse(browseData.shareId, browseData.currentFolder.id);
     } catch (err) {
       showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal mengunggah file');
@@ -457,6 +461,7 @@ export function SharedWithMePage() {
                 );
                 setPreviewTarget({ ...previewTarget, node: updated });
                 showToast('success', 'Perubahan disimpan ke folder bersama');
+                await refreshUser();
                 if (activeShareId) {
                   await loadBrowse(activeShareId, activeFolderId);
                 }

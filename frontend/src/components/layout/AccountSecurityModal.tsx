@@ -5,6 +5,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import type { SessionInfo } from '../../types/api';
 import { formatDateTime } from '../../utils/format';
+import { copyToClipboard } from '../../utils/clipboard';
 
 interface AccountSecurityModalProps {
   isOpen: boolean;
@@ -222,9 +223,14 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
                   <button
                     type="button"
                     onClick={async () => {
-                      await navigator.clipboard.writeText(recoveryCodes.join('\n'));
-                      setCopiedRecovery(true);
-                      setTimeout(() => setCopiedRecovery(false), 1800);
+                      const ok = await copyToClipboard(recoveryCodes.join('\n'));
+                      if (ok) {
+                        setCopiedRecovery(true);
+                        showToast('success', 'Kode pemulihan disalin ke clipboard');
+                        setTimeout(() => setCopiedRecovery(false), 1800);
+                      } else {
+                        showToast('error', 'Gagal menyalin kode pemulihan ke clipboard');
+                      }
                     }}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-600 text-white text-[11px]"
                   >

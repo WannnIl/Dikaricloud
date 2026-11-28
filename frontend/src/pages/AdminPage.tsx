@@ -24,6 +24,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import type { AuditLogRecord, FamilyInviteRecord, PaginationMeta, ServerStats, UserRole, UserSummary } from '../types/api';
 import { formatBytes, formatDateTime, formatQuota } from '../utils/format';
+import { copyToClipboard } from '../utils/clipboard';
 
 const GB = 1024 * 1024 * 1024;
 
@@ -174,12 +175,12 @@ export function AdminPage() {
 
   const handleCopyInviteLink = async (inv: FamilyInviteRecord) => {
     const link = `${window.location.origin}/login?invite=${encodeURIComponent(inv.code)}`;
-    try {
-      await navigator.clipboard.writeText(link);
+    const ok = await copyToClipboard(link);
+    if (ok) {
       setCopiedInviteId(inv.id);
       showToast('success', `Link undangan ${inv.code} disalin`);
       setTimeout(() => setCopiedInviteId((prev) => (prev === inv.id ? null : prev)), 2000);
-    } catch {
+    } else {
       showToast('error', 'Gagal menyalin link undangan');
     }
   };

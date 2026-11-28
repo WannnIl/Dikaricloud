@@ -28,13 +28,21 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   if (!user) return null;
 
-  const poolTotal = storagePool && storagePool.diskTotalBytes > 0 ? storagePool.diskTotalBytes : 1;
+  const isPersonalQuota =
+    user.quotaBytes > 0 &&
+    (!storagePool || storagePool.diskTotalBytes === 0 || user.quotaBytes < storagePool.diskTotalBytes);
+  const poolTotal = isPersonalQuota
+    ? user.quotaBytes
+    : storagePool && storagePool.diskTotalBytes > 0
+      ? storagePool.diskTotalBytes
+      : 1;
   const selfPct = storagePool
     ? Math.min(100, Math.max(storagePool.userUsedBytes > 0 ? 1 : 0, (storagePool.userUsedBytes / poolTotal) * 100))
-    : 0;
-  const othersPct = storagePool
-    ? Math.min(100 - selfPct, Math.max(storagePool.otherMembersBytes > 0 ? 1 : 0, (storagePool.otherMembersBytes / poolTotal) * 100))
-    : 0;
+    : Math.min(100, Math.max(user.usedBytes > 0 ? 1 : 0, (user.usedBytes / poolTotal) * 100));
+  const othersPct =
+    !isPersonalQuota && storagePool
+      ? Math.min(100 - selfPct, Math.max(storagePool.otherMembersBytes > 0 ? 1 : 0, (storagePool.otherMembersBytes / poolTotal) * 100))
+      : 0;
 
   const navItems = [
     { to: '/drive', label: 'Drive Saya', icon: HardDrive },
@@ -120,7 +128,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </span>
             <span className="font-medium text-zinc-800 dark:text-zinc-200">{formatBytes(user.usedBytes)}</span>
           </div>
-          {storagePool && storagePool.otherMembersBytes > 0 && (
+          {!isPersonalQuota && storagePool && storagePool.otherMembersBytes > 0 && (
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-amber-500" /> Anggota Lain
@@ -134,6 +142,12 @@ export function AppShell({ children }: { children: ReactNode }) {
               <span className="font-medium text-emerald-600 dark:text-emerald-400">
                 {formatBytes(storagePool.effectiveFreeBytes)}
               </span>
+            </div>
+          )}
+          {user.quotaBytes === 0 && storagePool && storagePool.diskTotalBytes > 0 && (
+            <div className="flex items-center justify-between text-[10px] text-zinc-400 dark:text-zinc-500">
+              <span>Kapasitas Disk</span>
+              <span>{formatBytes(storagePool.diskTotalBytes)}</span>
             </div>
           )}
         </div>

@@ -14,6 +14,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { useToast } from '../../contexts/ToastContext';
+import { copyToClipboard } from '../../utils/clipboard';
 import { classifyNodeKind, formatBytes } from '../../utils/format';
 import { FileTypeBadge } from '../drive/FileTypeBadge';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -49,6 +51,7 @@ export function PreviewModal({
   onPrev,
   onNext,
 }: PreviewModalProps) {
+  const { showToast } = useToast();
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -138,9 +141,13 @@ export function PreviewModal({
 
   const handleCopyText = async () => {
     if (!textContent) return;
-    await navigator.clipboard.writeText(textContent);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    const ok = await copyToClipboard(textContent);
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } else {
+      showToast('error', 'Gagal menyalin teks ke clipboard');
+    }
   };
 
   return (

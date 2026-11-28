@@ -1036,3 +1036,129 @@ func TestFamilyMultiUserStoragePoolInvitesAndInternalSharing(t *testing.T) {
 	}
 }
 
+func TestUploadThenPublicShareAndStoragePool(t *testing.T) {
+	_, ts := setupTestApp(t)
+	adminClient := newClient(t)
+
+	// 1. Admin login (quotaBytes = 0 -> Pool Bersama mode)
+	resp, _ := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{
+		"identifier": "admin",
+		"password":   "AdminStrongPass123!",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin login failed: %d", resp.StatusCode)
+	}
+
+	meResp, meBody := doJSON(t, adminClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, nil)
+	if meResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin /auth/me failed: %d %v", meResp.StatusCode, meBody)
+	}
+	adminPool := meBody["data"].(map[string]any)["storagePool"].(map[string]any)
+	if adminPool["diskTotalBytes"].(float64) <= 0 {
+		t.Fatalf("expected diskTotalBytes > 0 in Pool Bersama mode, got %v", adminPool)
+	}
+	if adminPool["effectiveFreeBytes"].(float64) <= 0 {
+		t.Fatalf("expected effectiveFreeBytes > 0 in Pool Bersama mode, got %v", adminPool)
+	}
+
+	// 2. Create capped user 'maya' (512 KiB quota) and verify /auth/me storagePool metrics
+	quotaBytes := int64(512 * 1024)
+	createResp, createBody := doJSON(t, adminClient, http.MethodPost, ts.URL+"/api/v1/admin/users", map[string]any{
+		"username":    "maya",
+		"email":       "maya@drive.local",
+		"displayName": "Maya",
+		"password":    "MayaSecretPass123!",
+		"role":        "USER",
+		"quotaBytes":  quotaBytes,
+	}, nil)
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create maya failed: %d %v", createResp.StatusCode, createBody)
+	}
+
+	mayaClient := newClient(t)
+	loginResp, _ := doJSON(t, mayaClient, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{
+		"identifier": "maya",
+		"password":   "MayaSecretPass123!",
+	}, map[string]string{"X-Forwarded-For": "10.30.0.1"})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("maya login failed: %d", loginResp.StatusCode)
+	}
+
+	mayaMeResp, mayaMeBody := doJSON(t, mayaClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, nil)
+	if mayaMeResp.StatusCode != http.StatusOK {
+		t.Fatalf("maya /auth/me failed: %d %v", mayaMeResp.StatusCode, mayaMeBody)
+	}
+	mayaPool := mayaMeBody["data"].(map[string]any)["storagePool"].(map[string]any)
+	if mayaPool["diskTotalBytes"].(float64) <= 0 {
+		t.Fatalf("expected diskTotalBytes > 0 for capped user, got %v", mayaPool)
+	}
+	if int64(mayaPool["effectiveFreeBytes"].(float64)) > quotaBytes {
+		t.Fatalf("expected effectiveFreeBytes <= quotaBytes (%d), got %v", quotaBytes, mayaPool["effectiveFreeBytes"])
+	}
+
+	// 3. Chunked upload completion followed immediately by POST /api/v1/shares with .000Z expiresAt
+	payload := bytes.Repeat([]byte("SHARE_POOL_TEST_"), 20*1024) // 320 KiB (2 chunks: 256 KiB + 64 KiB)
+	initResp, initBody := doJSON(t, mayaClient, http.MethodPost, ts.URL+"/api/v1/uploads/init", map[string]any{
+		"fileName":  "laporan.txt",
+		"totalSize": len(payload),
+		"mimeType":  "text/plain",
+	}, nil)
+	if initResp.StatusCode != http.StatusCreated {
+		t.Fatalf("init upload failed: %d %v", initResp.StatusCode, initBody)
+	}
+	uploadID := initBody["data"].(map[string]any)["uploadId"].(string)
+
+	for idx, chunk := range [][]byte{payload[:256*1024], payload[256*1024:]} {
+		req, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/api/v1/uploads/%s/chunks/%d", ts.URL, uploadID, idx), bytes.NewReader(chunk))
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		putResp, err := mayaClient.Do(req)
+		if err != nil || putResp.StatusCode != http.StatusOK {
+			t.Fatalf("put chunk %d failed: err=%v resp=%v", idx, err, putResp)
+		}
+		_ = putResp.Body.Close()
+	}
+
+	compResp, compBody := doJSON(t, mayaClient, http.MethodPost, fmt.Sprintf("%s/api/v1/uploads/%s/complete", ts.URL, uploadID), map[string]string{}, nil)
+	if compResp.StatusCode != http.StatusCreated {
+		t.Fatalf("complete upload failed: %d %v", compResp.StatusCode, compBody)
+	}
+	nodeID := compBody["data"].(map[string]any)["id"].(string)
+
+	expiresAtISO := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z")
+	shareResp, shareBody := doJSON(t, mayaClient, http.MethodPost, ts.URL+"/api/v1/shares", map[string]any{
+		"nodeId":     nodeID,
+		"permission": "ALLOW_DOWNLOAD",
+		"expiresAt":  expiresAtISO,
+	}, nil)
+	if shareResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create share with .000Z expiresAt failed: %d %v", shareResp.StatusCode, shareBody)
+	}
+	token := shareBody["data"].(map[string]any)["token"].(string)
+
+	pubResp, pubBody := doJSON(t, newClient(t), http.MethodGet, ts.URL+"/api/v1/public/shares/"+token, nil, nil)
+	if pubResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/public/shares/%s failed: %d %v", token, pubResp.StatusCode, pubBody)
+	}
+	pubData := pubBody["data"].(map[string]any)
+	if pubData["share"].(map[string]any)["token"].(string) != token {
+		t.Fatalf("unexpected public share token: %v", pubData)
+	}
+	if pubData["rootNode"].(map[string]any)["id"].(string) != nodeID {
+		t.Fatalf("unexpected public share rootNode: %v", pubData)
+	}
+
+	// Verify /auth/me reflects updated usedBytes and remaining quota ceiling
+	mayaAfterResp, mayaAfterBody := doJSON(t, mayaClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, nil)
+	if mayaAfterResp.StatusCode != http.StatusOK {
+		t.Fatalf("maya /auth/me after upload failed: %d", mayaAfterResp.StatusCode)
+	}
+	mayaAfterPool := mayaAfterBody["data"].(map[string]any)["storagePool"].(map[string]any)
+	if int64(mayaAfterPool["userUsedBytes"].(float64)) != int64(len(payload)) {
+		t.Fatalf("expected userUsedBytes=%d, got %v", len(payload), mayaAfterPool["userUsedBytes"])
+	}
+	if int64(mayaAfterPool["effectiveFreeBytes"].(float64)) > quotaBytes-int64(len(payload)) {
+		t.Fatalf("expected effectiveFreeBytes <= %d after upload, got %v", quotaBytes-int64(len(payload)), mayaAfterPool["effectiveFreeBytes"])
+	}
+}
+

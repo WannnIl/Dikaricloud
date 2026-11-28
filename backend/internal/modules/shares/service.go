@@ -120,6 +120,14 @@ func NewService(db *sql.DB, cfg *config.Config, nodesSvc *nodes.Service) *Servic
 	return &Service{db: db, cfg: cfg, nodesSvc: nodesSvc}
 }
 
+func parseFlexibleRFC3339(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, s)
+}
+
 func (s *Service) ListUserShares(ctx context.Context, userID string) ([]ShareRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT sh.id, sh.token, sh.node_id, n.name, n.type, n.size_bytes,
@@ -149,7 +157,7 @@ func (s *Service) ListUserShares(ctx context.Context, userID string) ([]ShareRec
 		r.HasPassword = pwdHash != nil && *pwdHash != ""
 		r.IsActive = activeInt == 1
 		if r.ExpiresAt != nil && *r.ExpiresAt != "" {
-			if exp, err := time.Parse(time.RFC3339, *r.ExpiresAt); err == nil && !exp.After(now) {
+			if exp, err := parseFlexibleRFC3339(*r.ExpiresAt); err == nil && !exp.After(now) {
 				r.IsExpired = true
 			}
 		}
@@ -186,7 +194,7 @@ func (s *Service) CreateShare(ctx context.Context, userID string, in CreateShare
 
 	var expiresStr *string
 	if in.ExpiresAt != nil && strings.TrimSpace(*in.ExpiresAt) != "" {
-		expTime, err := time.Parse(time.RFC3339, strings.TrimSpace(*in.ExpiresAt))
+		expTime, err := parseFlexibleRFC3339(*in.ExpiresAt)
 		if err != nil {
 			return nil, errors.New("format tanggal kedaluwarsa harus RFC3339 (ISO-8601)")
 		}
@@ -267,7 +275,7 @@ func (s *Service) UpdateShare(ctx context.Context, userID, shareID string, in Up
 	if in.ClearExpiry {
 		expiresAt = nil
 	} else if in.ExpiresAt != nil && strings.TrimSpace(*in.ExpiresAt) != "" {
-		expTime, err := time.Parse(time.RFC3339, strings.TrimSpace(*in.ExpiresAt))
+		expTime, err := parseFlexibleRFC3339(*in.ExpiresAt)
 		if err != nil {
 			return nil, errors.New("format tanggal kedaluwarsa harus RFC3339 (ISO-8601)")
 		}
@@ -363,7 +371,7 @@ func (s *Service) ResolvePublicShare(ctx context.Context, token string) (*Resolv
 	}
 
 	if rs.ExpiresAt != nil && *rs.ExpiresAt != "" {
-		exp, err := time.Parse(time.RFC3339, *rs.ExpiresAt)
+		exp, err := parseFlexibleRFC3339(*rs.ExpiresAt)
 		if err == nil && !exp.After(time.Now().UTC()) {
 			return nil, ErrShareExpired
 		}

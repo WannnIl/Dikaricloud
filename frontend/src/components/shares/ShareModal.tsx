@@ -11,6 +11,7 @@ import type {
   ShareRecord,
 } from '../../types/api';
 import { formatDateTime } from '../../utils/format';
+import { copyToClipboard } from '../../utils/clipboard';
 
 interface ShareModalProps {
   node: DriveNode | null;
@@ -65,9 +66,11 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
       setPassword('');
       setPermission('ALLOW_DOWNLOAD');
       setExpiryPreset('never');
+      setCustomExpiry('');
       setMaxDownloads('0');
       setTargetRecipient('__FAMILY__');
       setInternalPerm('VIEWER');
+      setCopiedId(null);
       void loadShares();
     }
   }, [node]);
@@ -109,41 +112,68 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
 
   const buildPublicUrl = (token: string) => `${window.location.origin}/s/${token}`;
 
-  const copyShareUrl = async (share: ShareRecord) => {
-    await navigator.clipboard.writeText(buildPublicUrl(share.token));
-    setCopiedId(share.id);
-    showToast('success', 'Tautan publik disalin ke clipboard');
-    setTimeout(() => setCopiedId(null), 2000);
+  const copyShareUrl = async (share: ShareRecord, isNewlyCreated = false) => {
+    const ok = await copyToClipboard(buildPublicUrl(share.token));
+    if (ok) {
+      setCopiedId(share.id);
+      showToast(
+        'success',
+        isNewlyCreated
+          ? 'Tautan publik berhasil dibuat dan disalin ke clipboard'
+          : 'Tautan publik disalin ke clipboard',
+      );
+      setTimeout(() => setCopiedId((prev) => (prev === share.id ? null : prev)), 2000);
+    } else if (isNewlyCreated) {
+      showToast('success', 'Tautan publik berhasil dibuat (salin manual dari Tautan Aktif)');
+    } else {
+      showToast('error', 'Gagal menyalin tautan ke clipboard');
+    }
   };
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
-    setSubmitting(true);
-    try {
-      let expiresAt: string | null = null;
-      const now = Date.now();
-      if (expiryPreset === '1d') expiresAt = new Date(now + 86400_000).toISOString();
-      else if (expiryPreset === '7d') expiresAt = new Date(now + 7 * 86400_000).toISOString();
-      else if (expiryPreset === '30d') expiresAt = new Date(now + 30 * 86400_000).toISOString();
-      else if (expiryPreset === 'custom' && customExpiry) {
-        expiresAt = new Date(customExpiry).toISOString();
-      }
+    const trimmedPwd = password.trim();
+    if (trimmedPwd.length > 0 && trimmedPwd.length < 8) {
+      showToast('error', 'Password tautan minimal harus 8 karakter');
+      return;
+    }
 
+    let expiresAt: string | null = null;
+    const now = Date.now();
+    if (expiryPreset === '1d') expiresAt = new Date(now + 86400_000).toISOString();
+    else if (expiryPreset === '7d') expiresAt = new Date(now + 7 * 86400_000).toISOString();
+    else if (expiryPreset === '30d') expiresAt = new Date(now + 30 * 86400_000).toISOString();
+    else if (expiryPreset === 'custom') {
+      const parsed = new Date(customExpiry);
+      if (!customExpiry || Number.isNaN(parsed.getTime()) || parsed.getTime() <= now) {
+        showToast('error', 'Tanggal kedaluwarsa tidak valid atau sudah lewat');
+        return;
+      }
+      expiresAt = parsed.toISOString();
+    }
+
+    setSubmitting(true);
+    let created: ShareRecord;
+    try {
       const maxDlVal = Number.parseInt(maxDownloads, 10);
-      const created = await sharesApi.create({
+      created = await sharesApi.create({
         nodeId: node.id,
-        password: password.trim() || undefined,
+        password: trimmedPwd || undefined,
         expiresAt,
         permission,
         maxDownloads: Number.isFinite(maxDlVal) && maxDlVal > 0 ? maxDlVal : 0,
       });
+    } catch (err) {
+      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat tautan berbagi');
+      setSubmitting(false);
+      return;
+    }
 
+    try {
       setPassword('');
       await loadShares();
       onChanged();
-      await copyShareUrl(created);
-    } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat tautan berbagi');
+      await copyShareUrl(created, true);
     } finally {
       setSubmitting(false);
     }
