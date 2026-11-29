@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -55,30 +54,25 @@ func ValidateName(raw string) (string, error) {
 	if strings.HasSuffix(name, ".") {
 		return "", ErrInvalidName
 	}
-	if runtime.GOOS == "windows" {
-		base := strings.ToUpper(strings.TrimSuffix(name, filepath.Ext(name)))
-		switch base {
-		case "CON", "PRN", "AUX", "NUL",
-			"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-			"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
-			return "", ErrInvalidName
-		}
+	if !filepath.IsLocal(name) {
+		return "", ErrInvalidName
 	}
 	return name, nil
 }
 
+var uploadNameReplacer = strings.NewReplacer(
+	":", "-",
+	"<", "_",
+	">", "_",
+	"\"", "'",
+	"|", "-",
+	"?", "_",
+	"*", "_",
+)
+
 // SanitizeUploadSegment normalizes characters like ':' from macOS screenshots before ValidateName.
 func SanitizeUploadSegment(raw string) (string, error) {
-	replacer := strings.NewReplacer(
-		":", "-",
-		"<", "_",
-		">", "_",
-		"\"", "'",
-		"|", "-",
-		"?", "_",
-		"*", "_",
-	)
-	cleaned := strings.TrimRight(strings.TrimSpace(replacer.Replace(raw)), ".")
+	cleaned := strings.TrimRight(strings.TrimSpace(uploadNameReplacer.Replace(raw)), ".")
 	return ValidateName(cleaned)
 }
 

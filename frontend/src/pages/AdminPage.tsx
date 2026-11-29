@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   Archive,
@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { ApiRequestError, adminApi } from '../api/client';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import type { AuditLogRecord, FamilyInviteRecord, PaginationMeta, ServerStats, UserRole, UserSummary } from '../types/api';
@@ -27,6 +28,18 @@ import { formatBytes, formatDateTime, formatQuota } from '../utils/format';
 import { copyToClipboard } from '../utils/clipboard';
 
 const GB = 1024 * 1024 * 1024;
+type AdminActionKind = 'deleteUser' | 'deleteInvite' | 'unlock';
+interface AdminAction {
+  kind: AdminActionKind;
+  id: string;
+  name: string;
+}
+
+const actionLabels = {
+  deleteUser: 'Hapus akun',
+  deleteInvite: 'Hapus undangan',
+  unlock: 'Buka kunci akun',
+};
 
 export function AdminPage() {
   const { user: currentUser, refreshUser } = useAuth();
@@ -39,6 +52,10 @@ export function AdminPage() {
   const [loadingStats, setLoadingStats] = useState(true);
   const [runningOptimize, setRunningOptimize] = useState(false);
   const [runningBackup, setRunningBackup] = useState(false);
+  const [action, setAction] = useState<AdminAction | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const submittingAction = useRef(false);
 
   // Create User Modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -162,17 +179,6 @@ export function AdminPage() {
     }
   };
 
-  const handleDeleteInvite = async (inv: FamilyInviteRecord) => {
-    if (!window.confirm(`Hapus kode undangan ${inv.code}?`)) return;
-    try {
-      await adminApi.deleteInvite(inv.id);
-      showToast('info', `Undangan ${inv.code} dihapus`);
-      await loadStats();
-    } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal menghapus undangan');
-    }
-  };
-
   const handleCopyInviteLink = async (inv: FamilyInviteRecord) => {
     const link = `${window.location.origin}/login?invite=${encodeURIComponent(inv.code)}`;
     const ok = await copyToClipboard(link);
@@ -214,25 +220,37 @@ export function AdminPage() {
     }
   };
 
-  const handleDeleteUser = async (u: UserSummary) => {
-    if (!window.confirm(`Hapus permanen akun @${u.username} beserta seluruh file miliknya?`)) return;
-    try {
-      await adminApi.deleteUser(u.id);
-      showToast('info', `Akun @${u.username} telah dihapus`);
-      setEditingUser(null);
-      await loadStats();
-    } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal menghapus pengguna');
-    }
+  const requestAction = (kind: AdminActionKind, id: string, name: string) => {
+    setActionError('');
+    setAction({ kind, id, name });
   };
 
-  const handleUnlockUser = async (u: UserSummary) => {
+  const confirmAction = async () => {
+    if (!action || submittingAction.current) return;
+    submittingAction.current = true;
+    setActionBusy(true);
+    setActionError('');
     try {
-      await adminApi.updateUser(u.id, { unlockAccount: true });
-      showToast('success', `Kunci akun @${u.username} dibuka`);
-      await loadStats();
+      if (action.kind === 'deleteInvite') {
+        await adminApi.deleteInvite(action.id);
+        setInvites((previous) => previous.filter((invite) => invite.id !== action.id));
+        showToast('success', `Undangan ${action.name} dihapus.`);
+      } else if (action.kind === 'deleteUser') {
+        await adminApi.deleteUser(action.id);
+        setEditingUser(null);
+        showToast('success', `Akun @${action.name} dihapus.`);
+      } else {
+        await adminApi.updateUser(action.id, { unlockAccount: true });
+        setEditingUser((previous) => previous?.id === action.id ? { ...previous, isLocked: false } : previous);
+        showToast('success', `Kunci akun @${action.name} dibuka.`);
+      }
+      setAction(null);
+      void loadStats();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuka kunci akun');
+      setActionError(err instanceof ApiRequestError ? err.message : 'Permintaan gagal. Silakan coba lagi.');
+    } finally {
+      setActionBusy(false);
+      submittingAction.current = false;
     }
   };
 
@@ -454,7 +472,7 @@ export function AdminPage() {
                               {u.isLocked && (
                                 <button
                                   type="button"
-                                  onClick={() => void handleUnlockUser(u)}
+                                  onClick={() => requestAction('unlock', u.id, u.username)}
                                   title="Klik untuk membuka kunci akun"
                                   className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold hover:bg-amber-500/25"
                                 >
@@ -586,7 +604,7 @@ export function AdminPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => void handleDeleteInvite(inv)}
+                                  onClick={() => requestAction('deleteInvite', inv.id, inv.code)}
                                   aria-label={`Hapus undangan ${inv.code}`}
                                   className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
                                 >
@@ -1040,10 +1058,7 @@ export function AdminPage() {
                 </span>
                 <button
                   type="button"
-                  onClick={async () => {
-                    await handleUnlockUser(editingUser);
-                    setEditingUser(null);
-                  }}
+                  onClick={() => requestAction('unlock', editingUser.id, editingUser.username)}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-600 text-white font-medium shrink-0"
                 >
                   <Unlock className="w-3 h-3" /> Buka Kunci
@@ -1107,7 +1122,7 @@ export function AdminPage() {
               {editingUser.id !== currentUser?.id ? (
                 <button
                   type="button"
-                  onClick={() => void handleDeleteUser(editingUser)}
+                  onClick={() => requestAction('deleteUser', editingUser.id, editingUser.username)}
                   className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 hover:underline"
                 >
                   <Trash2 className="w-3.5 h-3.5" /> Hapus Akun
@@ -1133,6 +1148,24 @@ export function AdminPage() {
             </div>
           </form>
         </div>
+      )}
+      {action && (
+        <ConfirmDialog
+          title={`${actionLabels[action.kind]}?`}
+          description={
+            action.kind === 'deleteUser'
+              ? `Akun @${action.name} dan seluruh file miliknya akan dihapus permanen. Tindakan ini tidak dapat dibatalkan.`
+              : action.kind === 'deleteInvite'
+                ? `Kode ${action.name} dan tautan undangannya tidak dapat digunakan lagi untuk mendaftar.`
+                : `Pengguna @${action.name} dapat mencoba masuk lagi setelah kunci dibuka.`
+          }
+          confirmLabel={actionLabels[action.kind]}
+          danger={action.kind !== 'unlock'}
+          busy={actionBusy}
+          error={actionError}
+          onConfirm={() => void confirmAction()}
+          onCancel={() => { if (!submittingAction.current) setAction(null); }}
+        />
       )}
     </div>
   );

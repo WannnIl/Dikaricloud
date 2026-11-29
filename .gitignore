@@ -1,6 +1,8 @@
 # Dependencies & Build Outputs
 node_modules/
 frontend/dist/
+/frontend/node_modules/
+/frontend/tsconfig.tsbuildinfo
 backend/var/
 var/
 *.tsbuildinfo

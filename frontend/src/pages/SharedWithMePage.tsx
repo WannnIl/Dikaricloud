@@ -19,6 +19,11 @@ import type { DriveNode, SharedWithMeBrowseResult, SharedWithMeItem } from '../t
 import { formatBytes, formatShortDate } from '../utils/format';
 
 export function SharedWithMePage() {
+  const [params] = useSearchParams();
+  return <SharedFolderView key={JSON.stringify([params.get('share'), params.get('folder')])} />;
+}
+
+function SharedFolderView() {
   const [searchParams, setSearchParams] = useSearchParams();
   const activeShareId = searchParams.get('share') || null;
   const activeFolderId = searchParams.get('folder') || null;
@@ -29,6 +34,7 @@ export function SharedWithMePage() {
   const [rootItems, setRootItems] = useState<SharedWithMeItem[]>([]);
   const [browseData, setBrowseData] = useState<SharedWithMeBrowseResult | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
 
   const [previewTarget, setPreviewTarget] = useState<{
     shareId: string;
@@ -41,36 +47,38 @@ export function SharedWithMePage() {
   const [createFileOpen, setCreateFileOpen] = useState(false);
   const [newFileName, setNewFileName] = useState('catatan-bersama.md');
   const [newFileContent, setNewFileContent] = useState('');
-  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ completed: number; total: number } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const loadRoot = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const list = await sharedWithMeApi.list();
       setRootItems(list);
-    } catch {
-      showToast('error', 'Gagal memuat item yang dibagikan kepada Anda');
+    } catch (err) {
+      setLoadError(err instanceof ApiRequestError ? err.message : 'Gagal memuat item yang dibagikan kepada Anda.');
     } finally {
       setLoading(false);
     }
-  }, [showToast]);
+  }, []);
 
   const loadBrowse = useCallback(
     async (shareId: string, folderId: string | null) => {
       setLoading(true);
+      setLoadError('');
       try {
         const res = await sharedWithMeApi.browse(shareId, folderId);
         setBrowseData(res);
       } catch (err) {
-        showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuka folder bersama');
-        setSearchParams({});
+        setBrowseData(null);
+        setLoadError(err instanceof ApiRequestError ? err.message : 'Gagal membuka folder bersama.');
       } finally {
         setLoading(false);
       }
     },
-    [setSearchParams, showToast]
+    []
   );
 
   useEffect(() => {
@@ -126,20 +134,25 @@ export function SharedWithMePage() {
     }
   };
 
-  const handleUploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !browseData) return;
-    setUploading(true);
+  const handleUploadFiles = async (files: File[]) => {
+    if (!files.length || !browseData || uploadProgress) return;
+    let completed = 0;
+    setUploadProgress({ completed, total: files.length });
     try {
-      for (const f of Array.from(files)) {
+      for (const f of files) {
         await sharedWithMeApi.uploadFile(browseData.shareId, browseData.currentFolder.id, f);
+        completed++;
+        setUploadProgress({ completed, total: files.length });
       }
-      showToast('success', `${files.length} file berhasil diunggah ke folder bersama`);
-      await refreshUser();
-      await loadBrowse(browseData.shareId, browseData.currentFolder.id);
+      showToast('success', `${completed} file diunggah ke “${browseData.currentFolder.name}”.`);
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal mengunggah file');
+      const reason = err instanceof ApiRequestError ? err.message : 'Koneksi terputus.';
+      showToast('error', `${completed} dari ${files.length} file selesai. Unggahan berhenti pada “${files[completed].name}”. ${reason}`);
     } finally {
-      setUploading(false);
+      setUploadProgress(null);
+      if (completed > 0) {
+        await Promise.all([refreshUser(), loadBrowse(browseData.shareId, browseData.currentFolder.id)]);
+      }
     }
   };
 
@@ -200,7 +213,7 @@ export function SharedWithMePage() {
                     multiple
                     className="hidden"
                     onChange={(e) => {
-                      void handleUploadFiles(e.target.files);
+                      void handleUploadFiles(Array.from(e.target.files || []));
                       e.target.value = '';
                     }}
                   />
@@ -220,11 +233,11 @@ export function SharedWithMePage() {
                   </button>
                   <button
                     type="button"
-                    disabled={uploading}
+                    disabled={Boolean(uploadProgress)}
                     onClick={() => fileInputRef.current?.click()}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-medium"
                   >
-                    <Upload className="w-4 h-4" /> {uploading ? 'Mengunggah...' : 'Upload File'}
+                    <Upload className="w-4 h-4" /> {uploadProgress ? `Mengunggah · ${uploadProgress.completed}/${uploadProgress.total}` : 'Unggah file'}
                   </button>
                 </>
               )}
@@ -245,6 +258,12 @@ export function SharedWithMePage() {
           {Array.from({ length: 4 }).map((_, i) => (
             <div key={i} className="h-14 rounded-lg bg-zinc-200/60 dark:bg-zinc-900 animate-pulse" />
           ))}
+        </div>
+      ) : loadError ? (
+        <div role="alert" className="rounded-xl border border-rose-200 p-4 text-sm dark:border-rose-900">
+          {loadError}
+          <button type="button" onClick={() => void (activeShareId ? loadBrowse(activeShareId, activeFolderId) : loadRoot())}
+            className="ml-2 font-semibold text-sky-700 underline dark:text-sky-400">Coba lagi</button>
         </div>
       ) : !activeShareId ? (
         rootItems.length === 0 ? (

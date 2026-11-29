@@ -47,13 +47,13 @@ type RecentSystemFile struct {
 }
 
 type ServerStats struct {
-	Disk                     storage.DiskUsage  `json:"disk"`
-	TotalUsers               int                `json:"totalUsers"`
-	ActiveUsers              int                `json:"activeUsers"`
-	TotalFiles               int                `json:"totalFiles"`
-	TotalFolders             int                `json:"totalFolders"`
-	TrashedItems             int                `json:"trashedItems"`
-	ActiveShares             int                `json:"activeShares"`
+	Disk                     storage.DiskUsage     `json:"disk"`
+	TotalUsers               int                   `json:"totalUsers"`
+	ActiveUsers              int                   `json:"activeUsers"`
+	TotalFiles               int                   `json:"totalFiles"`
+	TotalFolders             int                   `json:"totalFolders"`
+	TrashedItems             int                   `json:"trashedItems"`
+	ActiveShares             int                   `json:"activeShares"`
 	TotalDriveUsedBytes      int64                 `json:"totalDriveUsedBytes"`
 	TotalTrashBytes          int64                 `json:"totalTrashBytes"`
 	TotalAllocatedQuotaBytes int64                 `json:"totalAllocatedQuotaBytes"`
@@ -148,14 +148,22 @@ func (s *Service) GetStats(ctx context.Context) (*ServerStats, error) {
 }
 
 func (s *Service) ListUsers(ctx context.Context) ([]UserSummary, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return s.listUsers(ctx, "")
+}
+
+func (s *Service) listUsers(ctx context.Context, userID string) ([]UserSummary, error) {
+	query := `
 		SELECT u.id, u.username, u.email, u.display_name, u.role, u.quota_bytes, u.used_bytes, u.is_active, u.totp_enabled, u.locked_until, u.created_at, u.updated_at,
 		       (SELECT COUNT(1) FROM nodes n WHERE n.user_id = u.id AND n.type = 'FILE' AND n.is_trashed = 0) AS file_count,
 		       (SELECT COUNT(1) FROM nodes n WHERE n.user_id = u.id AND n.type = 'FOLDER' AND n.is_trashed = 0) AS folder_count,
 		       (SELECT COUNT(1) FROM shares sh WHERE sh.creator_id = u.id AND sh.is_active = 1) AS share_count
-		FROM users u
-		ORDER BY u.created_at ASC
-	`)
+		FROM users u`
+	var args []any
+	if userID != "" {
+		query += " WHERE u.id = ?"
+		args = append(args, userID)
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY u.created_at ASC", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -264,9 +272,22 @@ func (s *Service) CreateUser(ctx context.Context, in CreateUserInput) (*UserSumm
 }
 
 func (s *Service) UpdateUser(ctx context.Context, actorAdminID, targetUserID string, in UpdateUserInput) (*UserSummary, error) {
+	var passwordHash *string
+	if in.Password != nil && strings.TrimSpace(*in.Password) != "" {
+		hash, err := auth.HashPassword(*in.Password)
+		if err != nil {
+			return nil, err
+		}
+		passwordHash = &hash
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	var curr UserSummary
 	var activeInt int
-	err := s.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT id, username, email, display_name, role, quota_bytes, used_bytes, is_active, created_at, updated_at
 		FROM users WHERE id = ?
 	`, targetUserID).Scan(
@@ -285,7 +306,7 @@ func (s *Service) UpdateUser(ctx context.Context, actorAdminID, targetUserID str
 	newEmail := curr.Email
 	if in.Email != nil {
 		e := strings.ToLower(strings.TrimSpace(*in.Email))
-		if !strings.Contains(e, "@") {
+		if !strings.Contains(e, "@") || len(e) > 120 {
 			return nil, errors.New("alamat email tidak valid")
 		}
 		newEmail = e
@@ -324,7 +345,9 @@ func (s *Service) UpdateUser(ctx context.Context, actorAdminID, targetUserID str
 
 	if curr.Role == "ADMIN" && (!newActive || newRole != "ADMIN") {
 		var otherAdmins int
-		_ = s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM users WHERE role = 'ADMIN' AND is_active = 1 AND id != ?", targetUserID).Scan(&otherAdmins)
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(1) FROM users WHERE role = 'ADMIN' AND is_active = 1 AND id != ?", targetUserID).Scan(&otherAdmins); err != nil {
+			return nil, err
+		}
 		if otherAdmins == 0 {
 			return nil, ErrLastAdmin
 		}
@@ -336,11 +359,12 @@ func (s *Service) UpdateUser(ctx context.Context, actorAdminID, targetUserID str
 		newActiveInt = 1
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE users
-		SET email = ?, display_name = ?, role = ?, quota_bytes = ?, is_active = ?, updated_at = ?
+		SET email = ?, display_name = ?, role = ?, quota_bytes = ?, is_active = ?, updated_at = ?,
+		    password_hash = COALESCE(?, password_hash)
 		WHERE id = ?
-	`, newEmail, newDisplayName, newRole, newQuota, newActiveInt, now, targetUserID)
+	`, newEmail, newDisplayName, newRole, newQuota, newActiveInt, now, passwordHash, targetUserID)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, ErrDuplicateUser
@@ -348,33 +372,25 @@ func (s *Service) UpdateUser(ctx context.Context, actorAdminID, targetUserID str
 		return nil, err
 	}
 
-	revokeSessions := !newActive
-	if in.Password != nil && strings.TrimSpace(*in.Password) != "" {
-		pwdHash, err := auth.HashPassword(*in.Password)
-		if err != nil {
+	if !newActive || passwordHash != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", targetUserID); err != nil {
 			return nil, err
 		}
-		if _, err := s.db.ExecContext(ctx, "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", pwdHash, now, targetUserID); err != nil {
-			return nil, err
-		}
-		revokeSessions = true
-	}
-
-	if revokeSessions {
-		_, _ = s.db.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", targetUserID)
 	}
 	if in.UnlockAccount {
-		_, _ = s.db.ExecContext(ctx, "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?", now, targetUserID)
+		if _, err := tx.ExecContext(ctx, "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?", now, targetUserID); err != nil {
+			return nil, err
+		}
 	}
-
-	users, err := s.ListUsers(ctx)
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	users, err := s.listUsers(ctx, targetUserID)
 	if err != nil {
 		return nil, err
 	}
-	for _, u := range users {
-		if u.ID == targetUserID {
-			return &u, nil
-		}
+	if len(users) > 0 {
+		return &users[0], nil
 	}
 	return nil, ErrUserNotFound
 }
@@ -384,8 +400,13 @@ func (s *Service) DeleteUser(ctx context.Context, actorAdminID, targetUserID str
 		return ErrCannotSelfHarm
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	var role string
-	err := s.db.QueryRowContext(ctx, "SELECT role FROM users WHERE id = ?", targetUserID).Scan(&role)
+	err = tx.QueryRowContext(ctx, "SELECT role FROM users WHERE id = ?", targetUserID).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrUserNotFound
 	}
@@ -395,35 +416,55 @@ func (s *Service) DeleteUser(ctx context.Context, actorAdminID, targetUserID str
 
 	if role == "ADMIN" {
 		var otherAdmins int
-		_ = s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM users WHERE role = 'ADMIN' AND is_active = 1 AND id != ?", targetUserID).Scan(&otherAdmins)
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(1) FROM users WHERE role = 'ADMIN' AND is_active = 1 AND id != ?", targetUserID).Scan(&otherAdmins); err != nil {
+			return err
+		}
 		if otherAdmins == 0 {
 			return ErrLastAdmin
 		}
 	}
 
-	// Collect node IDs to clean up thumbnails
-	var nodeIDs []string
-	rows, err := s.db.QueryContext(ctx, "SELECT id FROM nodes WHERE user_id = ?", targetUserID)
-	if err == nil {
-		for rows.Next() {
-			var nid string
-			if rows.Scan(&nid) == nil {
-				nodeIDs = append(nodeIDs, nid)
-			}
-		}
-		rows.Close()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, 'thumb' FROM nodes WHERE user_id = ? AND thumb_status != 'NONE'
+		UNION ALL
+		SELECT id, 'upload' FROM upload_sessions WHERE user_id = ?
+	`, targetUserID, targetUserID)
+	if err != nil {
+		return err
 	}
-
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM users WHERE id = ?", targetUserID); err != nil {
+	var files []string
+	for rows.Next() {
+		var id, kind string
+		if err := rows.Scan(&id, &kind); err != nil {
+			rows.Close()
+			return err
+		}
+		if kind == "upload" {
+			files = append(files, filepath.Join(s.cfg.UploadsDir(), id+".part"))
+		} else {
+			files = append(files, filepath.Join(s.cfg.ThumbsDir(), id+".jpg"))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM users WHERE id = ?", targetUserID); err != nil {
 		return fmt.Errorf("delete user row: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 
 	userDir := filepath.Join(s.cfg.DataDir, "users", targetUserID)
-	_ = os.RemoveAll(userDir)
-	for _, nid := range nodeIDs {
-		_ = os.Remove(filepath.Join(s.cfg.ThumbsDir(), nid+".jpg"))
+	cleanupErr := os.RemoveAll(userDir)
+	for _, file := range files {
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
 	}
-	return nil
+	return cleanupErr
 }
 
 func (s *Service) Optimize(ctx context.Context) (map[string]any, error) {

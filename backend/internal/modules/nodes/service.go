@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"dikaricloud/backend/internal/config"
 	"dikaricloud/backend/internal/media"
@@ -25,7 +27,20 @@ var (
 	ErrNotAFolder    = errors.New("target bukan merupakan folder")
 	ErrCyclicMove    = errors.New("tidak dapat memindahkan folder ke dalam dirinya sendiri atau subfoldernya")
 	ErrQuotaExceeded = errors.New("kuota penyimpanan Anda tidak mencukupi")
+	ErrTextTooLarge  = errors.New("ukuran file teks maksimal 5 MB")
+	ErrNodeChanged   = errors.New("item berubah saat diproses, muat ulang dan coba lagi")
 )
+
+type partialCopyError struct {
+	count int
+	cause error
+}
+
+func (e *partialCopyError) Error() string {
+	return fmt.Sprintf("Penyalinan terhenti (%s). %d item sudah tersimpan di folder tujuan.", e.cause.Error(), e.count)
+}
+
+func (e *partialCopyError) Unwrap() error { return e.cause }
 
 type Node struct {
 	ID                string  `json:"id"`
@@ -54,14 +69,15 @@ type Breadcrumb struct {
 }
 
 type ListParams struct {
-	UserID    string
-	ParentID  string
-	Query     string
-	Category  string // "", "folder", "image", "video", "audio", "doc", "archive"
-	SortBy    string // "name", "size", "updatedAt", "createdAt"
-	SortOrder string // "asc", "desc"
-	Page      int
-	PageSize  int
+	ChildrenOnly bool
+	UserID       string
+	ParentID     string
+	Query        string
+	Category     string // "", "folder", "image", "video", "audio", "doc", "archive"
+	SortBy       string // "name", "size", "updatedAt", "createdAt"
+	SortOrder    string // "asc", "desc"
+	Page         int
+	PageSize     int
 }
 
 type ListResult struct {
@@ -162,7 +178,7 @@ func (s *Service) ListNodes(ctx context.Context, p ListParams) (*ListResult, res
 	args := []any{p.UserID}
 
 	hasSearchOrFilter := strings.TrimSpace(p.Query) != "" || strings.TrimSpace(p.Category) != ""
-	if !hasSearchOrFilter {
+	if p.ChildrenOnly || !hasSearchOrFilter {
 		if currentFolder == nil {
 			conds = append(conds, "n.parent_id IS NULL")
 		} else {
@@ -172,7 +188,7 @@ func (s *Service) ListNodes(ctx context.Context, p ListParams) (*ListResult, res
 	} else if currentFolder != nil {
 		prefix := currentFolder.RelPath + "/"
 		conds = append(conds, "SUBSTR(n.rel_path, 1, ?) = ?")
-		args = append(args, len(prefix), prefix)
+		args = append(args, utf8.RuneCountInString(prefix), prefix)
 	}
 
 	if q := strings.TrimSpace(p.Query); q != "" {
@@ -221,7 +237,7 @@ func (s *Service) ListNodes(ctx context.Context, p ListParams) (*ListResult, res
 		orderDir = "DESC"
 	}
 
-	orderSQL := fmt.Sprintf("ORDER BY CASE WHEN n.type = 'FOLDER' THEN 0 ELSE 1 END ASC, %s %s", orderCol, orderDir)
+	orderSQL := fmt.Sprintf("ORDER BY CASE WHEN n.type = 'FOLDER' THEN 0 ELSE 1 END ASC, %s %s, n.id ASC", orderCol, orderDir)
 	offset := (p.Page - 1) * p.PageSize
 	queryArgs := append(append([]any{}, args...), p.PageSize, offset)
 
@@ -265,15 +281,15 @@ func (s *Service) ListNodes(ctx context.Context, p ListParams) (*ListResult, res
 	}
 
 	return &ListResult{
-			Items:         items,
-			Breadcrumbs:   breadcrumbs,
-			CurrentFolder: currentFolder,
-		}, response.PaginationMeta{
-			Page:       p.Page,
-			PageSize:   p.PageSize,
-			TotalItems: total,
-			TotalPages: totalPages,
-		}, nil
+		Items:         items,
+		Breadcrumbs:   breadcrumbs,
+		CurrentFolder: currentFolder,
+	}, response.PaginationMeta{
+		Page:       p.Page,
+		PageSize:   p.PageSize,
+		TotalItems: total,
+		TotalPages: totalPages,
+	}, nil
 }
 
 func (s *Service) ListRecent(ctx context.Context, userID string, limit int) ([]Node, error) {
@@ -498,21 +514,19 @@ func (s *Service) RenameNode(ctx context.Context, userID, nodeID, rawNewName str
 		newExt = strings.ToLower(filepath.Ext(newName))
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 		UPDATE nodes SET name = ?, rel_path = ?, extension = ?, updated_at = ?
-		WHERE id = ? AND user_id = ?
-	`, newName, newRelPath, newExt, now, node.ID, userID); err != nil {
+		WHERE id = ? AND user_id = ? AND is_trashed = 0 AND rel_path = ?
+	`, newName, newRelPath, newExt, now, node.ID, userID, node.RelPath)
+	if err != nil {
 		return nil, err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return nil, ErrNodeChanged
 	}
 
 	if node.Type == "FOLDER" {
-		oldPrefix := node.RelPath + "/"
-		newPrefix := newRelPath + "/"
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE nodes
-			SET rel_path = ? || SUBSTR(rel_path, ?), updated_at = ?
-			WHERE user_id = ? AND is_trashed = 0 AND SUBSTR(rel_path, 1, ?) = ?
-		`, newPrefix, len(oldPrefix)+1, now, userID, len(oldPrefix), oldPrefix); err != nil {
+		if err := updateDescendantPaths(ctx, tx, userID, node.ID, newRelPath, now); err != nil {
 			return nil, err
 		}
 	}
@@ -597,24 +611,28 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 			return nil, err
 		}
 
-		_, err = tx.ExecContext(ctx, `
+		result, err := tx.ExecContext(ctx, `
+			WITH RECURSIVE ancestors(id, parent_id) AS (
+				SELECT id, parent_id FROM nodes WHERE id = ? AND user_id = ? AND is_trashed = 0
+				UNION
+				SELECT n.id, n.parent_id FROM nodes n JOIN ancestors a ON a.parent_id = n.id WHERE n.user_id = ?
+			)
 			UPDATE nodes SET parent_id = ?, rel_path = ?, updated_at = ?
-			WHERE id = ? AND user_id = ?
-		`, dstParentID, newRelPath, now, n.ID, userID)
+			WHERE id = ? AND user_id = ? AND is_trashed = 0 AND rel_path = ?
+			  AND (? IS NULL OR EXISTS (SELECT 1 FROM nodes dest WHERE dest.id = ? AND dest.user_id = ? AND dest.is_trashed = 0 AND dest.rel_path = ?))
+			  AND id NOT IN (SELECT id FROM ancestors)
+		`, dstParentID, userID, userID, dstParentID, newRelPath, now, n.ID, userID, n.RelPath, dstParentID, dstParentID, userID, dstParentRel)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
 		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			_ = tx.Rollback()
+			return nil, ErrNodeChanged
+		}
 
 		if n.Type == "FOLDER" {
-			oldPrefix := n.RelPath + "/"
-			newPrefix := newRelPath + "/"
-			_, err = tx.ExecContext(ctx, `
-				UPDATE nodes
-				SET rel_path = ? || SUBSTR(rel_path, ?), updated_at = ?
-				WHERE user_id = ? AND is_trashed = 0 AND SUBSTR(rel_path, 1, ?) = ?
-			`, newPrefix, len(oldPrefix)+1, now, userID, len(oldPrefix), oldPrefix)
-			if err != nil {
+			if err := updateDescendantPaths(ctx, tx, userID, n.ID, newRelPath, now); err != nil {
 				_ = tx.Rollback()
 				return nil, err
 			}
@@ -637,6 +655,19 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 	}
 
 	return moved, nil
+}
+
+func updateDescendantPaths(ctx context.Context, tx *sql.Tx, userID, folderID, newPath, now string) error {
+	_, err := tx.ExecContext(ctx, `
+		WITH RECURSIVE subtree(id, new_path) AS (
+			SELECT id, ? || '/' || name FROM nodes WHERE user_id = ? AND parent_id = ? AND is_trashed = 0
+			UNION ALL
+			SELECT c.id, p.new_path || '/' || c.name FROM nodes c JOIN subtree p ON c.parent_id = p.id
+			WHERE c.user_id = ? AND c.is_trashed = 0
+		)
+		UPDATE nodes SET rel_path = s.new_path, updated_at = ? FROM subtree s WHERE nodes.id = s.id
+	`, newPath, userID, folderID, userID, now)
+	return err
 }
 
 func (s *Service) CopyNodes(ctx context.Context, userID string, nodeIDs []string, targetParentID *string) ([]Node, error) {
@@ -688,9 +719,13 @@ func (s *Service) CopyNodes(ctx context.Context, userID string, nodeIDs []string
 	}
 
 	copied := make([]Node, 0, len(srcNodes))
+	committed := 0
 	for _, n := range srcNodes {
-		cloned, err := s.cloneNodeRecursive(ctx, userID, &n, dstParentID, dstParentRel)
+		cloned, err := s.cloneNodeRecursive(ctx, userID, &n, dstParentID, dstParentRel, &committed)
 		if err != nil {
+			if committed > 0 {
+				return nil, &partialCopyError{count: committed, cause: err}
+			}
 			return nil, err
 		}
 		copied = append(copied, *cloned)
@@ -703,31 +738,71 @@ func (s *Service) CheckQuotaAvailable(ctx context.Context, userID string, additi
 	if additionalBytes <= 0 {
 		return nil
 	}
-	var quota, used int64
-	if err := s.db.QueryRowContext(ctx, "SELECT quota_bytes, used_bytes FROM users WHERE id = ?", userID).Scan(&quota, &used); err != nil {
+	available, err := s.AvailableUploadBytes(ctx, userID)
+	if err != nil {
 		return err
 	}
-	var reserved int64
-	nowStr := time.Now().UTC().Format(time.RFC3339)
-	_ = s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE user_id = ? AND expires_at > ?", userID, nowStr).Scan(&reserved)
-
-	if quota > 0 && used+reserved+additionalBytes > quota {
+	if additionalBytes > available {
 		return ErrQuotaExceeded
-	}
-
-	// Also enforce real-time shared physical disk free space (with 64 MiB filesystem safety margin)
-	if disk, dErr := storage.GetDiskUsage(s.cfg.DataDir); dErr == nil && disk.FreeBytes > 0 {
-		const safetyMargin uint64 = 64 * 1024 * 1024
-		if uint64(reserved+additionalBytes)+safetyMargin > disk.FreeBytes {
-			return ErrQuotaExceeded
-		}
 	}
 	return nil
 }
 
+func (s *Service) AvailableUploadBytes(ctx context.Context, userID string) (int64, error) {
+	var quota, used, reserved int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT quota_bytes, used_bytes, (SELECT COALESCE(SUM(total_size), 0)
+			FROM upload_sessions WHERE user_id = u.id AND expires_at > ?)
+		FROM users u WHERE u.id = ?
+	`, time.Now().UTC().Format(time.RFC3339), userID).Scan(&quota, &used, &reserved)
+	if err != nil {
+		return 0, err
+	}
+	available := int64(math.MaxInt64)
+	if quota > 0 {
+		available = max(quota-used, 0)
+	}
+	disk, err := storage.GetDiskUsage(s.cfg.DataDir)
+	if err != nil {
+		return 0, err
+	}
+	const safetyMargin = 64 << 20
+	available = min(available, max(int64(min(disk.FreeBytes, uint64(math.MaxInt64)))-safetyMargin, 0))
+	return max(available-reserved, 0), nil
+}
+
+// ChargeQuota applies the size change under the same write transaction as the node.
+// A completed upload must release its own reservation in this transaction first.
+func ChargeQuota(ctx context.Context, tx *sql.Tx, userID string, delta int64) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	result, err := tx.ExecContext(ctx, `
+		UPDATE users SET used_bytes = MAX(0, used_bytes + ?), updated_at = ?
+		WHERE id = ? AND (? <= 0 OR quota_bytes = 0 OR ? <= quota_bytes - used_bytes -
+			(SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE user_id = ? AND expires_at > ?))
+	`, delta, now, userID, delta, delta, userID, now)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return ErrQuotaExceeded
+	}
+	return err
+}
+
 func (s *Service) FindUniqueSiblingName(ctx context.Context, userID string, parentID *string, desiredName, copySuffix string) (string, error) {
-	if err := s.checkSiblingConflict(ctx, userID, parentID, desiredName, ""); err == nil {
+	return FindUniqueSiblingName(ctx, s.db, userID, parentID, desiredName, copySuffix)
+}
+
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func FindUniqueSiblingName(ctx context.Context, db rowQuerier, userID string, parentID *string, desiredName, copySuffix string) (string, error) {
+	if err := checkSiblingConflict(ctx, db, userID, parentID, desiredName, ""); err == nil {
 		return desiredName, nil
+	} else if !errors.Is(err, ErrNameConflict) {
+		return "", err
 	}
 	ext := path.Ext(desiredName)
 	base := strings.TrimSuffix(desiredName, ext)
@@ -742,14 +817,16 @@ func (s *Service) FindUniqueSiblingName(ctx context.Context, userID string, pare
 		} else {
 			candidate = fmt.Sprintf("%s (%d)%s", base, i, ext)
 		}
-		if err := s.checkSiblingConflict(ctx, userID, parentID, candidate, ""); err == nil {
+		if err := checkSiblingConflict(ctx, db, userID, parentID, candidate, ""); err == nil {
 			return candidate, nil
+		} else if !errors.Is(err, ErrNameConflict) {
+			return "", err
 		}
 	}
 	return "", ErrNameConflict
 }
 
-func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *Node, dstParentID *string, dstParentRel string) (*Node, error) {
+func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *Node, dstParentID *string, dstParentRel string, committed *int) (*Node, error) {
 	targetName, err := s.FindUniqueSiblingName(ctx, userID, dstParentID, src.Name, "Copy")
 	if err != nil {
 		return nil, err
@@ -772,36 +849,52 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 	newID := id.NewUUID()
 
 	if src.Type == "FILE" {
-		if err := storage.CopyPath(srcDisk, dstDisk); err != nil {
+		tempPath := filepath.Join(s.cfg.UploadsDir(), "copy-"+newID)
+		defer os.Remove(tempPath)
+		if err := storage.CopyPath(srcDisk, tempPath); err != nil {
 			return nil, err
 		}
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
-			_ = os.Remove(dstDisk)
+			return nil, err
+		}
+		defer tx.Rollback()
+		if err := ChargeQuota(ctx, tx, userID, src.SizeBytes); err != nil {
 			return nil, err
 		}
 		thumbStatus := src.ThumbStatus
 		if thumbStatus == "PENDING" {
 			thumbStatus = "NONE"
 		}
-		_, err = tx.ExecContext(ctx, `
+		result, err := tx.ExecContext(ctx, `
 			INSERT INTO nodes (id, user_id, parent_id, name, type, rel_path, size_bytes, mime_type, extension, sha256, thumb_status, is_trashed, created_at, updated_at)
-			VALUES (?, ?, ?, ?, 'FILE', ?, ?, ?, ?, ?, ?, 0, ?, ?)
-		`, newID, userID, dstParentID, targetName, newRelPath, src.SizeBytes, src.MimeType, src.Extension, src.SHA256, thumbStatus, now, now)
+			SELECT ?, ?, ?, ?, 'FILE', ?, ?, ?, ?, ?, ?, 0, ?, ?
+			FROM nodes WHERE id = ? AND user_id = ? AND is_trashed = 0 AND rel_path = ? AND size_bytes = ? AND sha256 = ?
+			  AND (? IS NULL OR EXISTS (
+				SELECT 1 FROM nodes dest WHERE dest.id = ? AND dest.user_id = ? AND dest.is_trashed = 0 AND dest.rel_path = ?))
+		`, newID, userID, dstParentID, targetName, newRelPath, src.SizeBytes, src.MimeType, src.Extension, src.SHA256, thumbStatus, now, now,
+			src.ID, userID, src.RelPath, src.SizeBytes, src.SHA256, dstParentID, dstParentID, userID, dstParentRel)
 		if err != nil {
-			_ = tx.Rollback()
-			_ = os.Remove(dstDisk)
+			if strings.Contains(strings.ToLower(err.Error()), "unique") {
+				return nil, ErrNameConflict
+			}
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE users SET used_bytes = used_bytes + ?, updated_at = ? WHERE id = ?", src.SizeBytes, now, userID); err != nil {
-			_ = tx.Rollback()
-			_ = os.Remove(dstDisk)
+		count, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if count == 0 {
+			return nil, ErrNodeChanged
+		}
+		if err := storage.AtomicMove(tempPath, dstDisk); err != nil {
 			return nil, err
 		}
 		if err := tx.Commit(); err != nil {
 			_ = os.Remove(dstDisk)
 			return nil, err
 		}
+		(*committed)++
 		if src.ThumbStatus == "READY" && s.thumbs != nil {
 			s.thumbs.CopyThumb(src.ID, newID)
 		}
@@ -820,6 +913,7 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 		return nil, err
 	}
 
+	(*committed)++
 	// Clone direct active children recursively
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, user_id, parent_id, name, type, rel_path, size_bytes, mime_type, extension, sha256, thumb_status, created_at, updated_at
@@ -832,15 +926,21 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 	children := make([]Node, 0)
 	for rows.Next() {
 		var c Node
-		if err := rows.Scan(&c.ID, &c.UserID, &c.ParentID, &c.Name, &c.Type, &c.RelPath, &c.SizeBytes, &c.MimeType, &c.Extension, &c.SHA256, &c.ThumbStatus, &c.CreatedAt, &c.UpdatedAt); err == nil {
-			children = append(children, c)
+		if err := rows.Scan(&c.ID, &c.UserID, &c.ParentID, &c.Name, &c.Type, &c.RelPath, &c.SizeBytes, &c.MimeType, &c.Extension, &c.SHA256, &c.ThumbStatus, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, err
 		}
+		children = append(children, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	rows.Close()
 
 	parentRef := newID
 	for i := range children {
-		if _, err := s.cloneNodeRecursive(ctx, userID, &children[i], &parentRef, newRelPath); err != nil {
+		if _, err := s.cloneNodeRecursive(ctx, userID, &children[i], &parentRef, newRelPath, committed); err != nil {
 			return nil, err
 		}
 	}
@@ -858,7 +958,7 @@ func (s *Service) calcSubtreeBytes(ctx context.Context, userID string, n *Node) 
 		SELECT COALESCE(SUM(size_bytes), 0)
 		FROM nodes
 		WHERE user_id = ? AND is_trashed = 0 AND type = 'FILE' AND SUBSTR(rel_path, 1, ?) = ?
-	`, userID, len(prefix), prefix).Scan(&total)
+	`, userID, utf8.RuneCountInString(prefix), prefix).Scan(&total)
 	return total, err
 }
 
@@ -898,21 +998,17 @@ func (s *Service) loadUniqueTopLevelNodes(ctx context.Context, userID string, no
 }
 
 func (s *Service) checkSiblingConflict(ctx context.Context, userID string, parentID *string, name, excludeNodeID string) error {
+	return checkSiblingConflict(ctx, s.db, userID, parentID, name, excludeNodeID)
+}
+
+func checkSiblingConflict(ctx context.Context, db rowQuerier, userID string, parentID *string, name, excludeNodeID string) error {
 	var existingID string
-	var err error
-	if parentID == nil || *parentID == "" {
-		err = s.db.QueryRowContext(ctx, `
-			SELECT id FROM nodes
-			WHERE user_id = ? AND parent_id IS NULL AND is_trashed = 0 AND name = ? COLLATE NOCASE AND id != ?
-			LIMIT 1
-		`, userID, name, excludeNodeID).Scan(&existingID)
-	} else {
-		err = s.db.QueryRowContext(ctx, `
-			SELECT id FROM nodes
-			WHERE user_id = ? AND parent_id = ? AND is_trashed = 0 AND name = ? COLLATE NOCASE AND id != ?
-			LIMIT 1
-		`, userID, *parentID, name, excludeNodeID).Scan(&existingID)
-	}
+	err := db.QueryRowContext(ctx, `
+		SELECT id FROM nodes
+		WHERE user_id = ? AND COALESCE(parent_id, 'ROOT') = COALESCE(NULLIF(?, ''), 'ROOT')
+		  AND is_trashed = 0 AND name = ? COLLATE NOCASE AND id != ?
+		LIMIT 1
+	`, userID, parentID, name, excludeNodeID).Scan(&existingID)
 	if err == nil && existingID != "" {
 		return ErrNameConflict
 	}
@@ -964,30 +1060,40 @@ func (s *Service) CreateTextFile(ctx context.Context, userID string, parentID *s
 		return nil, err
 	}
 	if len(content) > 5*1024*1024 {
-		return nil, errors.New("ukuran file teks maksimal 5 MB")
-	}
-
-	var parentRel string
-	var normalizedParentID *string
-	if parentID != nil && strings.TrimSpace(*parentID) != "" {
-		pid := strings.TrimSpace(*parentID)
-		pNode, err := s.GetActiveNode(ctx, userID, pid)
-		if err != nil {
-			return nil, err
-		}
-		if pNode.Type != "FOLDER" {
-			return nil, ErrNotAFolder
-		}
-		parentRel = pNode.RelPath
-		normalizedParentID = &pNode.ID
-	}
-
-	if err := s.checkSiblingConflict(ctx, userID, normalizedParentID, name, ""); err != nil {
-		return nil, err
+		return nil, ErrTextTooLarge
 	}
 
 	sizeBytes := int64(len(content))
 	if err := s.CheckQuotaAvailable(ctx, userID, sizeBytes); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := ChargeQuota(ctx, tx, userID, sizeBytes); err != nil {
+		return nil, err
+	}
+	var parentRel string
+	var normalizedParentID *string
+	if parentID != nil && strings.TrimSpace(*parentID) != "" {
+		pid := strings.TrimSpace(*parentID)
+		var parentType string
+		err := tx.QueryRowContext(ctx, "SELECT rel_path, type FROM nodes WHERE id = ? AND user_id = ? AND is_trashed = 0", pid, userID).Scan(&parentRel, &parentType)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNodeNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if parentType != "FOLDER" {
+			return nil, ErrNotAFolder
+		}
+		normalizedParentID = &pid
+	}
+
+	if err := checkSiblingConflict(ctx, tx, userID, normalizedParentID, name, ""); err != nil {
 		return nil, err
 	}
 
@@ -1000,38 +1106,34 @@ func (s *Service) CreateTextFile(ctx context.Context, userID string, parentID *s
 		return nil, err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(diskPath), 0o750); err != nil {
+	f, err := os.OpenFile(diskPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	if errors.Is(err, os.ErrExist) {
+		return nil, ErrNameConflict
+	}
+	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(diskPath, []byte(content), 0o640); err != nil {
+	_, writeErr := f.WriteString(content)
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		_ = os.Remove(diskPath)
 		return nil, err
 	}
 
 	realMime, ext := storage.DetectMimeAndExt(diskPath, name)
-	shaHex, _ := storage.ComputeFileSHA256(diskPath)
+	shaHex := id.SHA256Hex(content)
 	now := time.Now().UTC().Format(time.RFC3339)
 	nodeID := id.NewUUID()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		_ = os.Remove(diskPath)
-		return nil, err
-	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO nodes (id, user_id, parent_id, name, type, rel_path, size_bytes, mime_type, extension, sha256, thumb_status, is_trashed, created_at, updated_at)
 		VALUES (?, ?, ?, ?, 'FILE', ?, ?, ?, ?, ?, 'NONE', 0, ?, ?)
 	`, nodeID, userID, normalizedParentID, name, relPath, sizeBytes, realMime, ext, shaHex, now, now)
 	if err != nil {
-		_ = tx.Rollback()
 		_ = os.Remove(diskPath)
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, ErrNameConflict
 		}
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE users SET used_bytes = used_bytes + ?, updated_at = ? WHERE id = ?", sizeBytes, now, userID); err != nil {
-		_ = tx.Rollback()
-		_ = os.Remove(diskPath)
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1044,7 +1146,7 @@ func (s *Service) CreateTextFile(ctx context.Context, userID string, parentID *s
 
 func (s *Service) UpdateTextContent(ctx context.Context, userID, nodeID, content string) (*Node, error) {
 	if len(content) > 5*1024*1024 {
-		return nil, errors.New("ukuran konten teks maksimal 5 MB")
+		return nil, ErrTextTooLarge
 	}
 	node, err := s.GetActiveNode(ctx, userID, nodeID)
 	if err != nil {
@@ -1069,38 +1171,49 @@ func (s *Service) UpdateTextContent(ctx context.Context, userID, nodeID, content
 	if err != nil {
 		return nil, err
 	}
-	tmpPath := diskPath + ".tmp-" + id.NewUUID()[:8]
+	tmpPath := filepath.Join(s.cfg.UploadsDir(), "text-"+id.NewUUID())
+	defer os.Remove(tmpPath)
 	if err := os.WriteFile(tmpPath, []byte(content), 0o640); err != nil {
 		return nil, err
 	}
-	if err := storage.AtomicMove(tmpPath, diskPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, err
-	}
-
-	shaHex, _ := storage.ComputeFileSHA256(diskPath)
+	shaHex := id.SHA256Hex(content)
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 		UPDATE nodes SET size_bytes = ?, sha256 = ?, updated_at = ?
-		WHERE id = ? AND user_id = ?
-	`, newSize, shaHex, now, node.ID, userID); err != nil {
-		_ = tx.Rollback()
+		WHERE id = ? AND user_id = ? AND is_trashed = 0 AND rel_path = ? AND size_bytes = ? AND sha256 = ?
+	`, newSize, shaHex, now, node.ID, userID, node.RelPath, node.SizeBytes, node.SHA256)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE users SET used_bytes = MAX(0, used_bytes + ?), updated_at = ? WHERE id = ?
-	`, delta, now, userID); err != nil {
-		_ = tx.Rollback()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected != 1 {
+		return nil, ErrNodeChanged
+	}
+	if err := ChargeQuota(ctx, tx, userID, delta); err != nil {
+		return nil, err
+	}
+	backupPath := tmpPath + ".bak"
+	if err := storage.AtomicMove(diskPath, backupPath); err != nil {
+		return nil, err
+	}
+	if err := storage.AtomicMove(tmpPath, diskPath); err != nil {
+		_ = storage.AtomicMove(backupPath, diskPath)
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
+		_ = storage.AtomicMove(backupPath, diskPath)
 		return nil, err
 	}
+	_ = os.Remove(backupPath)
 
 	return s.GetActiveNode(ctx, userID, node.ID)
 }

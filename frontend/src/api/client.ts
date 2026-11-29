@@ -24,6 +24,7 @@ import type {
   UserRole,
   UserSummary,
 } from '../types/api';
+import type { UploadEntry } from '../utils/uploadPlan';
 
 export class ApiRequestError extends Error {
   status: number;
@@ -146,6 +147,7 @@ export const authApi = {
 };
 
 export interface ListNodesQuery {
+  scope?: 'children';
   parentId?: string | null;
   q?: string;
   type?: string;
@@ -156,8 +158,9 @@ export interface ListNodesQuery {
 }
 
 export const nodesApi = {
-  list: async (query: ListNodesQuery) => {
+  list: async (query: ListNodesQuery, signal?: AbortSignal) => {
     const params = new URLSearchParams();
+    if (query.scope) params.set('scope', query.scope);
     if (query.parentId) params.set('parentId', query.parentId);
     if (query.q) params.set('q', query.q);
     if (query.type) params.set('type', query.type);
@@ -166,7 +169,7 @@ export const nodesApi = {
     if (query.page) params.set('page', String(query.page));
     if (query.pageSize) params.set('pageSize', String(query.pageSize));
     const qs = params.toString();
-    return requestRaw<NodeListResult>(`/api/v1/nodes${qs ? `?${qs}` : ''}`);
+    return requestRaw<NodeListResult>(`/api/v1/nodes${qs ? `?${qs}` : ''}`, { signal });
   },
   recent: (limit = 12) => apiFetch<DriveNode[]>(`/api/v1/nodes/recent?limit=${limit}`),
   duplicates: () => apiFetch<{ groups: DuplicateGroup[]; totalWastedBytes: number }>('/api/v1/nodes/duplicates'),
@@ -230,6 +233,15 @@ export const nodesApi = {
 };
 
 export const uploadsApi = {
+  batch: (parentId: string | null, entries: UploadEntry[], signal: AbortSignal) => {
+    const body = new FormData();
+    const files = entries.map(({ id, relativePath, file, directory }) => ({ id, relativePath, size: file.size, directory }));
+    body.append('manifest', JSON.stringify({ parentId, files }));
+    for (const { file } of entries) body.append('file', file, file.name);
+    return apiFetch<{ results: { id: string; nodeId?: string; error?: string }[] }>('/api/v1/uploads/batch', {
+      method: 'POST', body, signal,
+    });
+  },
   init: (payload: {
     fileName: string;
     relativePath?: string;
@@ -258,22 +270,9 @@ export const uploadsApi = {
     if (sha256Hex) {
       headers['X-Chunk-SHA256'] = sha256Hex;
     }
-    const res = await fetch(`/api/v1/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`, {
-      method: 'PUT',
-      credentials: 'include',
-      headers,
-      body: blob,
-      signal,
+    return apiFetch<UploadSessionStatus>(`/api/v1/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`, {
+      method: 'PUT', headers, body: blob, signal,
     });
-    const json = (await res.json().catch(() => null)) as RawEnvelope<UploadSessionStatus> | null;
-    if (!res.ok || !json) {
-      throw new ApiRequestError(
-        res.status,
-        json?.error?.code || 'CHUNK_UPLOAD_FAILED',
-        json?.error?.message || `Gagal mengunggah chunk #${index}`
-      );
-    }
-    return json.data;
   },
   complete: (uploadId: string, conflictPolicy: 'rename' | 'overwrite' = 'rename') =>
     apiFetch<DriveNode>(`/api/v1/uploads/${encodeURIComponent(uploadId)}/complete`, {
@@ -288,15 +287,29 @@ export const uploadsApi = {
 
 export const trashApi = {
   list: () => apiFetch<TrashItem[]>('/api/v1/trash'),
-  restore: (nodeIds: string[]) =>
-    apiFetch<DriveNode[]>('/api/v1/trash/restore', {
-      method: 'POST',
-      body: JSON.stringify({ nodeIds }),
-    }),
-  deletePermanent: (ids: string[]) =>
-    apiFetch<{ deletedCount: number; freedBytes: number }>(`/api/v1/trash?ids=${encodeURIComponent(ids.join(','))}`, {
-      method: 'DELETE',
-    }),
+  restore: async (nodeIds: string[]) => {
+    const restored: DriveNode[] = [];
+    // Keep each JSON body within the server limit and preserve parent-first ordering.
+    for (let start = 0; start < nodeIds.length; start += 500) {
+      const batch = await apiFetch<DriveNode[]>('/api/v1/trash/restore', {
+        method: 'POST',
+        body: JSON.stringify({ nodeIds: nodeIds.slice(start, start + 500) }),
+      });
+      restored.push(...batch);
+    }
+    return restored;
+  },
+  deletePermanent: async (ids: string[]) => {
+    const total = { deletedCount: 0, freedBytes: 0 };
+    // The deployed DELETE endpoint takes IDs in the URL. Keep each URL under 4 KiB.
+    for (let start = 0; start < ids.length; start += 80) {
+      const query = new URLSearchParams({ ids: ids.slice(start, start + 80).join(',') });
+      const result = await apiFetch<typeof total>(`/api/v1/trash?${query}`, { method: 'DELETE' });
+      total.deletedCount += result.deletedCount;
+      total.freedBytes += result.freedBytes;
+    }
+    return total;
+  },
   emptyTrash: () =>
     apiFetch<{ deletedCount: number; freedBytes: number }>('/api/v1/trash?all=true', {
       method: 'DELETE',

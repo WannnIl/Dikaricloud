@@ -14,7 +14,7 @@ RUN npm run build
 # ==============================================================================
 # Stage 2: Build Static Go Backend Binary (CGO-Free Pure Go SQLite WAL)
 # ==============================================================================
-FROM golang:1.24-alpine AS backend-builder
+FROM golang:1.27-alpine AS backend-builder
 
 WORKDIR /src/backend
 COPY backend/go.mod backend/go.sum ./

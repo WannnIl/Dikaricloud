@@ -115,7 +115,7 @@ PGID=1000
 HOST_CONFIG_PATH=/opt/dikaricloud/config
 HOST_DATA_PATH=/mnt/dikaricloud-data
 INITIAL_ADMIN_USER=admin
-INITIAL_ADMIN_PASSWORD=PasswordAdminSangatKuat123!
+INITIAL_ADMIN_PASSWORD=
 ```
 
 Jalankan build & start container:

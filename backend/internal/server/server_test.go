@@ -1162,3 +1162,654 @@ func TestUploadThenPublicShareAndStoragePool(t *testing.T) {
 	}
 }
 
+func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
+	_, ts := setupTestApp(t)
+	noCookieClient := &http.Client{}
+
+	// 1. Login returns JSON "token" AND preserves dikaricloud_session Set-Cookie
+	loginResp, loginBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{
+		"identifier": "admin",
+		"password":   "AdminStrongPass123!",
+	}, nil)
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
+	}
+	loginData, ok := loginBody["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected data object in login response: %v", loginBody)
+	}
+	adminToken, _ := loginData["token"].(string)
+	if adminToken == "" {
+		t.Fatalf("expected non-empty token in login JSON data, got %v", loginData)
+	}
+	hasSessionCookie := false
+	for _, c := range loginResp.Cookies() {
+		if c.Name == "dikaricloud_session" && c.Value == adminToken {
+			hasSessionCookie = true
+		}
+	}
+	if !hasSessionCookie {
+		t.Fatalf("expected Set-Cookie dikaricloud_session matching token to be preserved")
+	}
+
+	// 2. Bearer auth on protected routes
+	unauthMe, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, nil)
+	if unauthMe.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", unauthMe.StatusCode)
+	}
+	badBearerMe, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, map[string]string{
+		"Authorization": "Bearer bad-token-12345",
+	})
+	if badBearerMe.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with invalid Bearer token, got %d", badBearerMe.StatusCode)
+	}
+	okBearerMe, meBody := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, map[string]string{
+		"Authorization": "Bearer " + adminToken,
+	})
+	if okBearerMe.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/me with Bearer token, got %d %v", okBearerMe.StatusCode, meBody)
+	}
+
+	// Regression: explicit Authorization header must fail closed without falling back to valid session cookie
+	cookieOnlyMe, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, map[string]string{
+		"Cookie": "dikaricloud_session=" + adminToken,
+	})
+	if cookieOnlyMe.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/me with cookie alone, got %d", cookieOnlyMe.StatusCode)
+	}
+	authHeaderCases := []struct {
+		name       string
+		authHeader string
+		wantStatus int
+	}{
+		{name: "empty bearer with trailing space", authHeader: "Bearer ", wantStatus: http.StatusUnauthorized},
+		{name: "empty bearer without trailing space", authHeader: "Bearer", wantStatus: http.StatusUnauthorized},
+		{name: "non-bearer basic scheme", authHeader: "Basic dXNlcjpwYXNz", wantStatus: http.StatusUnauthorized},
+		{name: "invalid bearer token", authHeader: "Bearer invalidtoken", wantStatus: http.StatusUnauthorized},
+		{name: "case-insensitive bearer with valid token", authHeader: "bearer " + adminToken, wantStatus: http.StatusOK},
+	}
+	for _, tc := range authHeaderCases {
+		resp, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, map[string]string{
+			"Cookie":        "dikaricloud_session=" + adminToken,
+			"Authorization": tc.authHeader,
+		})
+		if resp.StatusCode != tc.wantStatus {
+			t.Fatalf("case %q (Authorization=%q + valid cookie): expected %d, got %d", tc.name, tc.authHeader, tc.wantStatus, resp.StatusCode)
+		}
+	}
+
+	adminBearerHeaders := map[string]string{
+		"Authorization":    "Bearer " + adminToken,
+		"X-Requested-With": "DikaricloudMobile",
+	}
+	fldResp, fldBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/nodes/folders", map[string]any{
+		"name": "MobileFolder",
+	}, adminBearerHeaders)
+	if fldResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating folder via Bearer, got %d %v", fldResp.StatusCode, fldBody)
+	}
+
+	// 3. Register-invite returns JSON "token" AND works via Bearer
+	invResp, invBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/admin/invites", map[string]any{
+		"quotaBytes":    0,
+		"maxUses":       1,
+		"expiresInDays": 7,
+		"note":          "Mobile Invite",
+	}, adminBearerHeaders)
+	if invResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create invite failed: %d %v", invResp.StatusCode, invBody)
+	}
+	inviteCode := invBody["data"].(map[string]any)["code"].(string)
+
+	regResp, regBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/auth/register-invite", map[string]string{
+		"inviteCode":  inviteCode,
+		"username":    "mobileuser",
+		"email":       "mobile@family.local",
+		"displayName": "Mobile User",
+		"password":    "MobilePass123!",
+	}, map[string]string{
+		"X-Requested-With": "DikaricloudMobile",
+		"X-Forwarded-For":  "10.50.0.1",
+	})
+	if regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("register-invite failed: %d %v", regResp.StatusCode, regBody)
+	}
+	regData := regBody["data"].(map[string]any)
+	regToken, _ := regData["token"].(string)
+	if regToken == "" {
+		t.Fatalf("expected non-empty token in register-invite JSON data")
+	}
+	hasRegCookie := false
+	for _, c := range regResp.Cookies() {
+		if c.Name == "dikaricloud_session" && c.Value == regToken {
+			hasRegCookie = true
+		}
+	}
+	if !hasRegCookie {
+		t.Fatalf("expected Set-Cookie preserved on register-invite")
+	}
+
+	regMeResp, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, map[string]string{
+		"Authorization": "Bearer " + regToken,
+	})
+	if regMeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/me with register-invite Bearer token, got %d", regMeResp.StatusCode)
+	}
+
+	// 4. Multi-session isCurrent, revokeOtherSessions, and logout via Bearer
+	loginWithUser := func(ip string) string {
+		r, b := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{
+			"identifier": "mobileuser",
+			"password":   "MobilePass123!",
+		}, map[string]string{
+			"X-Requested-With": "DikaricloudMobile",
+			"X-Forwarded-For":  ip,
+		})
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("mobileuser login failed: %d %v", r.StatusCode, b)
+		}
+		return b["data"].(map[string]any)["token"].(string)
+	}
+
+	tok1 := regToken
+	tok2 := loginWithUser("10.50.0.2")
+	tok3 := loginWithUser("10.50.0.3")
+
+	sessResp, sessBody := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/sessions", nil, map[string]string{
+		"Authorization": "Bearer " + tok2,
+	})
+	if sessResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /auth/sessions failed: %d %v", sessResp.StatusCode, sessBody)
+	}
+	sessions := sessBody["data"].([]any)
+	if len(sessions) != 3 {
+		t.Fatalf("expected 3 sessions, got %d", len(sessions))
+	}
+	currentCount := 0
+	for _, raw := range sessions {
+		s := raw.(map[string]any)
+		if s["isCurrent"] == true {
+			currentCount++
+		}
+	}
+	if currentCount != 1 {
+		t.Fatalf("expected exactly 1 session with isCurrent=true, got %d", currentCount)
+	}
+
+	// Change password with revokeOtherSessions=true using tok2
+	pwResp, pwBody := doJSON(t, noCookieClient, http.MethodPatch, ts.URL+"/api/v1/auth/password", map[string]any{
+		"currentPassword":     "MobilePass123!",
+		"newPassword":         "MobilePassUpdated456!",
+		"revokeOtherSessions": true,
+	}, map[string]string{
+		"Authorization":    "Bearer " + tok2,
+		"X-Requested-With": "DikaricloudMobile",
+	})
+	if pwResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH /auth/password failed: %d %v", pwResp.StatusCode, pwBody)
+	}
+
+	for _, revokedTok := range []string{tok1, tok3} {
+		r, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, map[string]string{
+			"Authorization": "Bearer " + revokedTok,
+		})
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for revoked sibling session, got %d", r.StatusCode)
+		}
+	}
+	stillAlive, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, map[string]string{
+		"Authorization": "Bearer " + tok2,
+	})
+	if stillAlive.StatusCode != http.StatusOK {
+		t.Fatalf("expected current session tok2 to remain valid (200), got %d", stillAlive.StatusCode)
+	}
+
+	// Logout tok2 -> revoked
+	logoutResp, _ := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/auth/logout", nil, map[string]string{
+		"Authorization":    "Bearer " + tok2,
+		"X-Requested-With": "DikaricloudMobile",
+	})
+	if logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /auth/logout failed: %d", logoutResp.StatusCode)
+	}
+	afterLogout, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, map[string]string{
+		"Authorization": "Bearer " + tok2,
+	})
+	if afterLogout.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", afterLogout.StatusCode)
+	}
+
+	// 5. Public share unlock returns "grant" and X-Share-Grant works across public share endpoints
+	folderID := fldBody["data"].(map[string]any)["id"].(string)
+	fileResp, fileBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": folderID,
+		"name":     "mobile-share.txt",
+		"content":  "Halo dari mobile share grant test!",
+	}, adminBearerHeaders)
+	if fileResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create file failed: %d %v", fileResp.StatusCode, fileBody)
+	}
+	fileID := fileBody["data"].(map[string]any)["id"].(string)
+
+	// Upload a small PNG into MobileFolder using Bearer token so /stream returns 200/206
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			img.Set(x, y, color.RGBA{R: 10, G: 150, B: 200, A: 255})
+		}
+	}
+	_ = png.Encode(&pngBuf, img)
+	pngBytes := pngBuf.Bytes()
+	upInitResp, upInitBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/uploads/init", map[string]any{
+		"parentId":  folderID,
+		"fileName":  "mobile-photo.png",
+		"totalSize": len(pngBytes),
+		"mimeType":  "image/png",
+	}, adminBearerHeaders)
+	if upInitResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload init via Bearer failed: %d %v", upInitResp.StatusCode, upInitBody)
+	}
+	upID := upInitBody["data"].(map[string]any)["uploadId"].(string)
+	chunkReq, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/api/v1/uploads/%s/chunks/0", ts.URL, upID), bytes.NewReader(pngBytes))
+	chunkReq.Header.Set("Content-Type", "application/octet-stream")
+	chunkReq.Header.Set("Authorization", "Bearer "+adminToken)
+	chunkReq.Header.Set("X-Requested-With", "DikaricloudMobile")
+	chunkResp, chunkErr := noCookieClient.Do(chunkReq)
+	if chunkErr != nil || chunkResp.StatusCode != http.StatusOK {
+		t.Fatalf("upload chunk via Bearer failed: err=%v resp=%v", chunkErr, chunkResp)
+	}
+	_ = chunkResp.Body.Close()
+	upCompResp, upCompBody := doJSON(t, noCookieClient, http.MethodPost, fmt.Sprintf("%s/api/v1/uploads/%s/complete", ts.URL, upID), map[string]string{}, adminBearerHeaders)
+	if upCompResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload complete via Bearer failed: %d %v", upCompResp.StatusCode, upCompBody)
+	}
+	pngID := upCompBody["data"].(map[string]any)["id"].(string)
+
+	shareResp, shareBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/shares", map[string]any{
+		"nodeId":     folderID,
+		"password":   "SharePass999!",
+		"permission": "ALLOW_DOWNLOAD",
+	}, adminBearerHeaders)
+	if shareResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create share failed: %d %v", shareResp.StatusCode, shareBody)
+	}
+	shareToken := shareBody["data"].(map[string]any)["token"].(string)
+
+	lockedGet, lockedBody := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/public/shares/"+shareToken, nil, nil)
+	if lockedGet.StatusCode != http.StatusOK || lockedBody["data"].(map[string]any)["requiresPassword"] != true {
+		t.Fatalf("expected requiresPassword=true, got %d %v", lockedGet.StatusCode, lockedBody)
+	}
+	noGrantPreview, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/public/shares/"+shareToken+"/preview-text?nodeId="+fileID, nil, nil)
+	if noGrantPreview.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 SHARE_PASSWORD_REQUIRED without grant, got %d", noGrantPreview.StatusCode)
+	}
+
+	unlockResp, unlockBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/public/shares/"+shareToken+"/unlock", map[string]string{
+		"password": "SharePass999!",
+	}, map[string]string{
+		"X-Requested-With": "DikaricloudMobile",
+		"X-Forwarded-For":  "10.50.0.99",
+	})
+	if unlockResp.StatusCode != http.StatusOK {
+		t.Fatalf("unlock share failed: %d %v", unlockResp.StatusCode, unlockBody)
+	}
+	unlockData := unlockBody["data"].(map[string]any)
+	if unlockData["unlocked"] != true {
+		t.Fatalf("expected unlocked=true, got %v", unlockData)
+	}
+	grant, _ := unlockData["grant"].(string)
+	if grant == "" {
+		t.Fatalf("expected non-empty grant in unlock JSON data, got %v", unlockData)
+	}
+	hasShareCookie := false
+	for _, c := range unlockResp.Cookies() {
+		if strings.HasPrefix(c.Name, "dikaricloud_sh_") && c.Value == grant {
+			hasShareCookie = true
+		}
+	}
+	if !hasShareCookie {
+		t.Fatalf("expected dikaricloud_sh_* cookie preserved on unlock")
+	}
+
+	grantHeaders := map[string]string{
+		"X-Share-Grant": grant,
+	}
+	unlockedGet, unlockedBody := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/public/shares/"+shareToken, nil, grantHeaders)
+	if unlockedGet.StatusCode != http.StatusOK || unlockedBody["data"].(map[string]any)["requiresPassword"] != false {
+		t.Fatalf("expected unlocked public share get with X-Share-Grant, got %d %v", unlockedGet.StatusCode, unlockedBody)
+	}
+
+	for _, ep := range []string{
+		"/preview-text?nodeId=" + fileID,
+		"/stream?nodeId=" + pngID,
+		"/download?nodeId=" + fileID,
+	} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/public/shares/"+shareToken+ep, nil)
+		req.Header.Set("X-Share-Grant", grant)
+		r, err := noCookieClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s with X-Share-Grant failed: %v", ep, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK && r.StatusCode != http.StatusPartialContent {
+			t.Fatalf("expected 200/206 on %s with X-Share-Grant, got %d", ep, r.StatusCode)
+		}
+	}
+
+	// Tampered grant must be rejected (403)
+	tamperedResp, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/public/shares/"+shareToken+"/preview-text?nodeId="+fileID, nil, map[string]string{
+		"X-Share-Grant": "tampered.grant.value",
+	})
+	if tamperedResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for tampered X-Share-Grant, got %d", tamperedResp.StatusCode)
+	}
+
+	// 6. CORS Preflight includes Authorization and X-Share-Grant
+	corsTmp := t.TempDir()
+	corsApp, err := server.NewApp(&config.Config{
+		AppEnv:               "test",
+		Host:                 "127.0.0.1",
+		Port:                 0,
+		ConfigDir:            filepath.Join(corsTmp, "config"),
+		DataDir:              filepath.Join(corsTmp, "data"),
+		FrontendDistDir:      filepath.Join(corsTmp, "dist"),
+		AppSecret:            "super-secret-test-hmac-key-at-least-32-bytes-long",
+		CookieName:           "dikaricloud_session",
+		CORSAllowedOrigins:   []string{"http://localhost:8081"},
+		SessionTTL:           time.Hour,
+		ChunkSizeBytes:       256 * 1024,
+		MaxChunkSizeBytes:    1024 * 1024,
+		UploadSessionTTL:     time.Hour,
+		ThumbnailWorkers:     1,
+		InitialAdminUser:     "admin",
+		InitialAdminEmail:    "admin@dikaricloud.local",
+		InitialAdminPassword: "AdminStrongPass123!",
+	})
+	if err != nil {
+		t.Fatalf("NewApp for CORS test failed: %v", err)
+	}
+	corsTS := httptest.NewServer(corsApp.Router())
+	defer func() {
+		corsTS.Close()
+		_ = corsApp.Close()
+	}()
+
+	optReq, _ := http.NewRequest(http.MethodOptions, corsTS.URL+"/api/v1/auth/me", nil)
+	optReq.Header.Set("Origin", "http://localhost:8081")
+	optResp, err := noCookieClient.Do(optReq)
+	if err != nil {
+		t.Fatalf("OPTIONS request failed: %v", err)
+	}
+	_ = optResp.Body.Close()
+	if optResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on CORS preflight, got %d", optResp.StatusCode)
+	}
+	allowHeaders := optResp.Header.Get("Access-Control-Allow-Headers")
+	if !strings.Contains(allowHeaders, "Authorization") || !strings.Contains(allowHeaders, "X-Share-Grant") {
+		t.Fatalf("expected Access-Control-Allow-Headers to include Authorization and X-Share-Grant, got %q", allowHeaders)
+	}
+}
+
+func TestCreateTextFileSizeValidation(t *testing.T) {
+	app, _ := setupTestApp(t)
+	ts := httptest.NewServer(app.Router())
+	defer ts.Close()
+
+	client := &http.Client{}
+	loginResp, loginBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]any{
+		"identifier": "admin",
+		"password":   "AdminStrongPass123!",
+	}, map[string]string{
+		"X-Requested-With": "DikaricloudMobile",
+		"X-Forwarded-For":  "10.60.0.10",
+	})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
+	}
+	token, _ := loginBody["data"].(map[string]any)["token"].(string)
+	if token == "" {
+		t.Fatalf("expected bearer token in login response, got %v", loginBody)
+	}
+	headers := map[string]string{
+		"Authorization":    "Bearer " + token,
+		"X-Requested-With": "DikaricloudMobile",
+	}
+
+	// 1. Over 5 MiB text content must return 422 VALIDATION_ERROR (T2-A3-03)
+	over5M := strings.Repeat("A", 5*1024*1024+1)
+	resp422, body422 := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": nil,
+		"name":     "too-big.txt",
+		"content":  over5M,
+	}, headers)
+	if resp422.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for >5 MiB text content, got %d %v", resp422.StatusCode, body422)
+	}
+	errObj422, _ := body422["error"].(map[string]any)
+	if errObj422["code"] != "VALIDATION_ERROR" {
+		t.Fatalf("expected error code VALIDATION_ERROR, got %v", body422)
+	}
+
+	// 2. Over 6 MiB JSON body must return 400 INVALID_JSON
+	over6M := strings.Repeat("B", 6*1024*1024+64)
+	resp400, body400 := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": nil,
+		"name":     "way-too-big.txt",
+		"content":  over6M,
+	}, headers)
+	if resp400.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >6 MiB JSON body, got %d %v", resp400.StatusCode, body400)
+	}
+	errObj400, _ := body400["error"].(map[string]any)
+	if errObj400["code"] != "INVALID_JSON" {
+		t.Fatalf("expected error code INVALID_JSON, got %v", body400)
+	}
+}
+
+func TestTrashPurgeParentPreservesIndependentlyTrashedChildAndQuota(t *testing.T) {
+	app, _ := setupTestApp(t)
+	ts := httptest.NewServer(app.Router())
+	defer ts.Close()
+
+	client := &http.Client{}
+	loginResp, loginBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]any{
+		"identifier": "admin",
+		"password":   "AdminStrongPass123!",
+	}, map[string]string{
+		"X-Requested-With": "DikaricloudMobile",
+		"X-Forwarded-For":  "10.60.0.11",
+	})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
+	}
+	token, _ := loginBody["data"].(map[string]any)["token"].(string)
+	headers := map[string]string{
+		"Authorization":    "Bearer " + token,
+		"X-Requested-With": "DikaricloudMobile",
+	}
+
+	// 1. Create FolderA, FolderA/orphan.txt (10B), FolderA/direct.txt (7B), and FolderA/SubB/deep.txt (13B)
+	_, folderABody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/folders", map[string]any{
+		"parentId": nil,
+		"name":     "FolderA",
+	}, headers)
+	folderAID := folderABody["data"].(map[string]any)["id"].(string)
+
+	_, orphanBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": folderAID,
+		"name":     "orphan.txt",
+		"content":  "0123456789", // 10 bytes
+	}, headers)
+	orphanID := orphanBody["data"].(map[string]any)["id"].(string)
+
+	_, directBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": folderAID,
+		"name":     "direct.txt",
+		"content":  "1234567", // 7 bytes
+	}, headers)
+	_ = directBody
+
+	_, subBBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/folders", map[string]any{
+		"parentId": folderAID,
+		"name":     "SubB",
+	}, headers)
+	subBID := subBBody["data"].(map[string]any)["id"].(string)
+
+	_, deepBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": subBID,
+		"name":     "deep.txt",
+		"content":  "0123456789abc", // 13 bytes
+	}, headers)
+	_ = deepBody
+
+	// 2. Independently trash orphan.txt and SubB BEFORE trashing FolderA
+	for _, id := range []string{orphanID, subBID} {
+		trResp, trBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/trash", map[string]any{
+			"nodeIds": []string{id},
+		}, headers)
+		if trResp.StatusCode != http.StatusOK {
+			t.Fatalf("trash %s failed: %d %v", id, trResp.StatusCode, trBody)
+		}
+	}
+	trFolderResp, trFolderBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/trash", map[string]any{
+		"nodeIds": []string{folderAID},
+	}, headers)
+	if trFolderResp.StatusCode != http.StatusOK {
+		t.Fatalf("trash FolderA failed: %d %v", trFolderResp.StatusCode, trFolderBody)
+	}
+
+	// 3. List trash: FolderA must only count direct.txt (7B), not orphan.txt (10B) or SubB/deep.txt (13B)
+	listResp, listBody := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/trash", nil, headers)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("list trash failed: %d %v", listResp.StatusCode, listBody)
+	}
+	trashSizes := map[string]int64{}
+	for _, raw := range listBody["data"].([]any) {
+		it := raw.(map[string]any)
+		trashSizes[it["id"].(string)] = int64(it["sizeBytes"].(float64))
+	}
+	if trashSizes[folderAID] != 7 || trashSizes[orphanID] != 10 || trashSizes[subBID] != 13 {
+		t.Fatalf("unexpected trash sizes: got %v, want FolderA=7, orphan=10, SubB=13", trashSizes)
+	}
+
+	// 4. Permanently delete FolderA -> freedBytes must be 7, orphan & SubB stay in Trash, usedBytes must be 23
+	delResp, delBody := doJSON(t, client, http.MethodDelete, ts.URL+"/api/v1/trash?ids="+folderAID, nil, headers)
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete FolderA failed: %d %v", delResp.StatusCode, delBody)
+	}
+	delData := delBody["data"].(map[string]any)
+	if int64(delData["freedBytes"].(float64)) != 7 {
+		t.Fatalf("expected freedBytes=7, got %v", delData)
+	}
+
+	_, meBody1 := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, headers)
+	usedBytes1 := int64(meBody1["data"].(map[string]any)["user"].(map[string]any)["usedBytes"].(float64))
+	if usedBytes1 != 23 {
+		t.Fatalf("expected usedBytes=23 after purging FolderA, got %d", usedBytes1)
+	}
+
+	// 5. Restore orphan.txt -> falls back to root, remains in Drive, usedBytes still 23
+	restResp1, restBody1 := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/trash/restore", map[string]any{
+		"nodeIds": []string{orphanID},
+	}, headers)
+	if restResp1.StatusCode != http.StatusOK {
+		t.Fatalf("restore orphan.txt failed: %d %v", restResp1.StatusCode, restBody1)
+	}
+	restOrphan := restBody1["data"].([]any)[0].(map[string]any)
+	if restOrphan["parentId"] != nil || restOrphan["relPath"] != "orphan.txt" {
+		t.Fatalf("expected orphan.txt restored to root, got %v", restOrphan)
+	}
+
+	// 6. Restore SubB -> falls back to root with deep.txt intact, usedBytes still 23, trash empty
+	restResp2, restBody2 := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/trash/restore", map[string]any{
+		"nodeIds": []string{subBID},
+	}, headers)
+	if restResp2.StatusCode != http.StatusOK {
+		t.Fatalf("restore SubB failed: %d %v", restResp2.StatusCode, restBody2)
+	}
+	_, subListBody := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/nodes?parentId="+subBID, nil, headers)
+	subItems := subListBody["data"].(map[string]any)["items"].([]any)
+	if len(subItems) != 1 || subItems[0].(map[string]any)["name"] != "deep.txt" {
+		t.Fatalf("expected deep.txt restored inside SubB, got %v", subItems)
+	}
+
+	_, meBody2 := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, headers)
+	usedBytes2 := int64(meBody2["data"].(map[string]any)["user"].(map[string]any)["usedBytes"].(float64))
+	if usedBytes2 != 23 {
+		t.Fatalf("expected usedBytes=23 after restoring orphan.txt and SubB, got %d", usedBytes2)
+	}
+}
+
+func TestTrashRestoreParentPreservesIndependentlyTrashedChildren(t *testing.T) {
+	app, _ := setupTestApp(t)
+	ts := httptest.NewServer(app.Router())
+	defer ts.Close()
+
+	client := &http.Client{}
+	loginResp, loginBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]any{
+		"identifier": "admin",
+		"password":   "AdminStrongPass123!",
+	}, map[string]string{
+		"X-Requested-With": "DikaricloudMobile",
+		"X-Forwarded-For":  "10.60.0.12",
+	})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
+	}
+	token, _ := loginBody["data"].(map[string]any)["token"].(string)
+	headers := map[string]string{
+		"Authorization":    "Bearer " + token,
+		"X-Requested-With": "DikaricloudMobile",
+	}
+
+	_, folderResp := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/folders", map[string]any{
+		"parentId": nil,
+		"name":     "ParentDir",
+	}, headers)
+	parentID := folderResp["data"].(map[string]any)["id"].(string)
+
+	_, keepFile := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": parentID,
+		"name":     "stay-in-parent.txt",
+		"content":  "hello",
+	}, headers)
+	_ = keepFile
+
+	_, orphanFile := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": parentID,
+		"name":     "trashed-earlier.txt",
+		"content":  "world!",
+	}, headers)
+	orphanID := orphanFile["data"].(map[string]any)["id"].(string)
+
+	// Trash child first, then parent
+	_, _ = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/trash", map[string]any{
+		"nodeIds": []string{orphanID},
+	}, headers)
+	_, _ = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/trash", map[string]any{
+		"nodeIds": []string{parentID},
+	}, headers)
+
+	// Restore ParentDir -> stay-in-parent.txt restores inside ParentDir, trashed-earlier.txt remains in Trash
+	restResp, restBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/trash/restore", map[string]any{
+		"nodeIds": []string{parentID},
+	}, headers)
+	if restResp.StatusCode != http.StatusOK {
+		t.Fatalf("restore ParentDir failed: %d %v", restResp.StatusCode, restBody)
+	}
+
+	_, activeList := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/nodes?parentId="+parentID, nil, headers)
+	items := activeList["data"].(map[string]any)["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["name"] != "stay-in-parent.txt" {
+		t.Fatalf("expected only stay-in-parent.txt restored in ParentDir, got %v", items)
+	}
+
+	_, trashList := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/trash", nil, headers)
+	trashItems := trashList["data"].([]any)
+	if len(trashItems) != 1 || trashItems[0].(map[string]any)["id"] != orphanID {
+		t.Fatalf("expected trashed-earlier.txt to remain in Trash, got %v", trashItems)
+	}
+}
+
+

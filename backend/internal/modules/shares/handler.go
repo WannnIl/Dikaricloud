@@ -78,7 +78,6 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		IPAddress:   middleware.ClientIP(r),
 		UserAgent:   r.UserAgent(),
 		Metadata: map[string]any{
-			"token":       created.Token,
 			"nodeId":      created.NodeID,
 			"nodeName":    created.NodeName,
 			"permission":  created.Permission,
@@ -195,7 +194,7 @@ func (h *Handler) PublicGet(w http.ResponseWriter, r *http.Request) {
 			TargetID:   rs.ID,
 			IPAddress:  middleware.ClientIP(r),
 			UserAgent:  r.UserAgent(),
-			Metadata:   map[string]any{"token": rs.Token, "nodeName": rs.RootNode.Name},
+			Metadata:   map[string]any{"nodeName": rs.RootNode.Name},
 		})
 	}
 
@@ -228,7 +227,6 @@ func (h *Handler) PublicUnlock(w http.ResponseWriter, r *http.Request) {
 			TargetID:   rs.ID,
 			IPAddress:  middleware.ClientIP(r),
 			UserAgent:  r.UserAgent(),
-			Metadata:   map[string]any{"token": rs.Token},
 		})
 		response.Unauthorized(w, ErrShareWrongPass.Error())
 		return
@@ -245,7 +243,11 @@ func (h *Handler) PublicUnlock(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	response.JSON(w, http.StatusOK, map[string]any{"unlocked": true, "expiresAt": exp.Format(time.RFC3339)})
+	response.JSON(w, http.StatusOK, map[string]any{
+		"unlocked":  true,
+		"grant":     grant,
+		"expiresAt": exp.Format(time.RFC3339),
+	})
 }
 
 func (h *Handler) PublicStream(w http.ResponseWriter, r *http.Request) {
@@ -321,16 +323,32 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	f, err := os.Open(diskPath)
+	if err != nil {
+		response.NotFound(w, "File tidak ditemukan.")
+		return
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil || (targetNode.Type == "FOLDER" && !stat.IsDir()) || (targetNode.Type == "FILE" && !stat.Mode().IsRegular()) {
+		response.NotFound(w, "File tidak ditemukan.")
+		return
+	}
+
 	rng := r.Header.Get("Range")
-	if rng == "" || strings.HasPrefix(rng, "bytes=0-") {
-		h.svc.IncrementDownloadCount(r.Context(), rs.ID)
+	startsDownload := targetNode.Type == "FOLDER" || rng == "" || strings.HasPrefix(rng, "bytes=0-")
+	if err := h.svc.reserveDownload(r.Context(), rs, startsDownload); err != nil {
+		h.writePublicErr(w, err)
+		return
+	}
+	if startsDownload || rs.MaxDownloads > 0 {
 		h.audit.Log(r.Context(), audit.Entry{
 			Action:     "SHARE_DOWNLOAD",
 			TargetType: "SHARE",
 			TargetID:   rs.ID,
 			IPAddress:  middleware.ClientIP(r),
 			UserAgent:  r.UserAgent(),
-			Metadata:   map[string]any{"token": rs.Token, "targetName": targetNode.Name, "targetType": targetNode.Type},
+			Metadata:   map[string]any{"targetName": targetNode.Name, "targetType": targetNode.Type},
 		})
 	}
 
@@ -341,18 +359,6 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 			ArchiveName: targetNode.Name,
 			IsDir:       true,
 		}})
-		return
-	}
-
-	f, err := os.Open(diskPath)
-	if err != nil {
-		response.NotFound(w, "File tidak ditemukan.")
-		return
-	}
-	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil || !stat.Mode().IsRegular() {
-		response.NotFound(w, "File tidak ditemukan.")
 		return
 	}
 
@@ -383,6 +389,9 @@ func (h *Handler) resolveUnlockedTarget(w http.ResponseWriter, r *http.Request) 
 func (h *Handler) checkGuestUnlocked(r *http.Request, rs *ResolvedShare) bool {
 	if rs.PasswordHash == nil || *rs.PasswordHash == "" {
 		return true
+	}
+	if grant := strings.TrimSpace(r.Header.Get("X-Share-Grant")); grant != "" {
+		return h.svc.IsShareUnlocked(rs, grant)
 	}
 	c, err := r.Cookie(shareCookieName(rs.ID))
 	if err != nil {

@@ -26,19 +26,23 @@ func CreateOnlineBackup(ctx context.Context, db *sql.DB, dataDir string, keepLas
 		return nil, fmt.Errorf("create backups dir: %w", err)
 	}
 
-	now := time.Now().UTC()
-	name := fmt.Sprintf("dikaricloud-backup-%s.db", now.Format("20060102-150405"))
-	dstPath := filepath.Join(backupsDir, name)
-	// Avoid collision if triggered twice within the same second
-	if _, err := os.Stat(dstPath); err == nil {
-		name = fmt.Sprintf("dikaricloud-backup-%s-%03d.db", now.Format("20060102-150405"), now.Nanosecond()/1e6)
-		dstPath = filepath.Join(backupsDir, name)
+	tmp, err := os.CreateTemp(backupsDir, ".backup-*")
+	if err != nil {
+		return nil, err
 	}
-
-	cleanPath := strings.ReplaceAll(filepath.ToSlash(dstPath), "'", "''")
-	query := fmt.Sprintf("VACUUM INTO '%s'", cleanPath)
-	if _, err := db.ExecContext(ctx, query); err != nil {
+	defer os.Remove(tmp.Name())
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", tmp.Name()); err != nil {
 		return nil, fmt.Errorf("vacuum into backup: %w", err)
+	}
+	stamp := time.Now().UTC().Format("20060102-150405.000000000")
+	suffix := strings.TrimPrefix(filepath.Base(tmp.Name()), ".backup-")
+	name := "dikaricloud-backup-" + stamp + "-" + suffix + ".db"
+	dstPath := filepath.Join(backupsDir, name)
+	if err := os.Rename(tmp.Name(), dstPath); err != nil {
+		return nil, err
 	}
 
 	fi, err := os.Stat(dstPath)
@@ -114,11 +118,14 @@ func OptimizeAndReconcile(ctx context.Context, db *sql.DB, uploadsDir string) (m
 		rows.Close()
 
 		for _, it := range items {
-			if res, dErr := db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ?", it.id); dErr == nil {
-				if n, _ := res.RowsAffected(); n > 0 {
-					expiredUploads += n
-				}
+			res, err := db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ? AND expires_at <= ?", it.id, nowStr)
+			if err != nil {
+				return nil, err
 			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+			expiredUploads++
 			if it.path != "" {
 				_ = os.Remove(it.path)
 			} else if uploadsDir != "" {

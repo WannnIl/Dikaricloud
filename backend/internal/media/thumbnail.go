@@ -3,6 +3,9 @@ package media
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"image"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -146,7 +149,24 @@ func (ts *ThumbnailService) setStatus(nodeID, status string) {
 }
 
 func generateImageThumb(srcPath, dstPath string) error {
-	img, err := imaging.Open(srcPath, imaging.AutoOrientation(true))
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	cfg, _, err := image.DecodeConfig(src)
+	if err != nil {
+		return err
+	}
+	// Check dimensions before the decoder allocates the full image for a preview.
+	const maxPixels = 24_000_000
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxPixels/cfg.Height {
+		return errors.New("resolusi gambar melebihi batas thumbnail")
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	img, err := imaging.Decode(src, imaging.AutoOrientation(true))
 	if err != nil {
 		return err
 	}
@@ -161,6 +181,9 @@ func (ts *ThumbnailService) generateVideoThumb(srcPath, dstPath string) error {
 			ctx,
 			ts.ffmpegPath,
 			"-y",
+			"-nostdin",
+			"-protocol_whitelist", "file",
+			"-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpeg,mpegts,ogg,h264,hevc,av1,ivf",
 			"-ss", seek,
 			"-i", srcPath,
 			"-frames:v", "1",
@@ -168,11 +191,12 @@ func (ts *ThumbnailService) generateVideoThumb(srcPath, dstPath string) error {
 			"-q:v", "4",
 			dstPath,
 		)
-		_ = cmd.Run()
+		runErr := cmd.Run()
 		cancel()
-		if fi, err := os.Stat(dstPath); err == nil && fi.Size() > 0 {
+		if fi, err := os.Stat(dstPath); runErr == nil && err == nil && fi.Size() > 0 {
 			return nil
 		}
+		_ = os.Remove(dstPath)
 	}
 	return os.ErrNotExist
 }

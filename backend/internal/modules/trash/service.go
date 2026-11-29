@@ -127,12 +127,17 @@ func (s *Service) TrashNodes(ctx context.Context, userID string, nodeIDs []strin
 		}
 
 		if n.Type == "FOLDER" {
-			prefix := n.RelPath + "/"
 			_, err = tx.ExecContext(ctx, `
+				WITH RECURSIVE subtree(id) AS (
+					SELECT id FROM nodes WHERE parent_id = ? AND user_id = ? AND is_trashed = 0
+					UNION ALL
+					SELECT c.id FROM nodes c JOIN subtree p ON c.parent_id = p.id
+					WHERE c.user_id = ? AND c.is_trashed = 0
+				)
 				UPDATE nodes
 				SET is_trashed = 1, trash_root_item = 0, trashed_at = ?, orig_path = rel_path, updated_at = ?
-				WHERE user_id = ? AND is_trashed = 0 AND SUBSTR(rel_path, 1, ?) = ?
-			`, now, now, userID, len(prefix), prefix)
+				WHERE id IN (SELECT id FROM subtree)
+			`, n.ID, userID, userID, now, now)
 			if err != nil {
 				_ = tx.Rollback()
 				return trashedCount, err
@@ -156,12 +161,20 @@ func (s *Service) TrashNodes(ctx context.Context, userID string, nodeIDs []strin
 
 func (s *Service) ListTrash(ctx context.Context, userID string) ([]TrashItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT n.id, n.name, n.type, n.size_bytes, n.mime_type, n.extension,
+		WITH RECURSIVE subtree(root_id, id, file_bytes) AS (
+			SELECT id, id, CASE WHEN type = 'FILE' THEN size_bytes ELSE 0 END
+			FROM nodes WHERE user_id = ? AND is_trashed = 1 AND trash_root_item = 1
+			UNION ALL
+			SELECT p.root_id, c.id, CASE WHEN c.type = 'FILE' THEN c.size_bytes ELSE 0 END
+			FROM nodes c JOIN subtree p ON c.parent_id = p.id
+			WHERE c.user_id = ? AND c.is_trashed = 1 AND c.trash_root_item = 0
+		)
+		SELECT n.id, n.name, n.type, totals.size_bytes, n.mime_type, n.extension,
 		       n.orig_parent_id, COALESCE(n.orig_path, n.name), COALESCE(n.trashed_at, n.updated_at)
-		FROM nodes n
-		WHERE n.user_id = ? AND n.is_trashed = 1 AND n.trash_root_item = 1
+		FROM (SELECT root_id, SUM(file_bytes) AS size_bytes FROM subtree GROUP BY root_id) totals
+		JOIN nodes n ON n.id = totals.root_id
 		ORDER BY n.trashed_at DESC
-	`, userID)
+	`, userID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -182,19 +195,6 @@ func (s *Service) ListTrash(ctx context.Context, userID string) ([]TrashItem, er
 		return nil, err
 	}
 
-	for i := range items {
-		if items[i].Type == "FOLDER" {
-			prefix := items[i].OrigPath + "/"
-			var folderBytes int64
-			_ = s.db.QueryRowContext(ctx, `
-				SELECT COALESCE(SUM(size_bytes), 0)
-				FROM nodes
-				WHERE user_id = ? AND is_trashed = 1 AND type = 'FILE' AND SUBSTR(orig_path, 1, ?) = ?
-			`, userID, len(prefix), prefix).Scan(&folderBytes)
-			items[i].SizeBytes = folderBytes
-		}
-	}
-
 	return items, nil
 }
 
@@ -208,13 +208,13 @@ func (s *Service) RestoreNodes(ctx context.Context, userID string, nodeIDs []str
 			continue
 		}
 
-		var name, nodeType, origPath string
+		var name, nodeType string
 		var origParentID *string
 		err := s.db.QueryRowContext(ctx, `
-			SELECT name, type, orig_parent_id, COALESCE(orig_path, rel_path)
+			SELECT name, type, orig_parent_id
 			FROM nodes
 			WHERE id = ? AND user_id = ? AND is_trashed = 1 AND trash_root_item = 1
-		`, nid, userID).Scan(&name, &nodeType, &origParentID, &origPath)
+		`, nid, userID).Scan(&name, &nodeType, &origParentID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nodes.ErrNodeNotFound
 		}
@@ -268,14 +268,22 @@ func (s *Service) RestoreNodes(ctx context.Context, userID string, nodeIDs []str
 		}
 
 		if nodeType == "FOLDER" {
-			oldPrefix := origPath + "/"
-			newPrefix := newRelPath + "/"
 			_, err = tx.ExecContext(ctx, `
+				WITH RECURSIVE subtree(id, new_path) AS (
+					SELECT id, ? || '/' || name
+					FROM nodes
+					WHERE parent_id = ? AND user_id = ? AND is_trashed = 1 AND trash_root_item = 0
+					UNION ALL
+					SELECT c.id, p.new_path || '/' || c.name
+					FROM nodes c
+					JOIN subtree p ON c.parent_id = p.id
+					WHERE c.user_id = ? AND c.is_trashed = 1 AND c.trash_root_item = 0
+				)
 				UPDATE nodes
-				SET rel_path = ? || SUBSTR(COALESCE(orig_path, rel_path), ?),
+				SET rel_path = s.new_path,
 				    is_trashed = 0, trash_root_item = 0, trashed_at = NULL, orig_path = NULL, updated_at = ?
-				WHERE user_id = ? AND is_trashed = 1 AND SUBSTR(COALESCE(orig_path, rel_path), 1, ?) = ?
-			`, newPrefix, len(oldPrefix)+1, now, userID, len(oldPrefix), oldPrefix)
+				FROM subtree s WHERE nodes.id = s.id
+			`, newRelPath, nid, userID, userID, now)
 			if err != nil {
 				_ = tx.Rollback()
 				return nil, err
@@ -340,13 +348,18 @@ func (s *Service) DeletePermanent(ctx context.Context, userID string, nodeIDs []
 }
 
 func (s *Service) purgeSingleTrashRoot(ctx context.Context, userID, rootNodeID string) (int64, bool, error) {
-	var nodeType, origPath string
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	var nodeType string
 	var sizeBytes int64
-	err := s.db.QueryRowContext(ctx, `
-		SELECT type, size_bytes, COALESCE(orig_path, rel_path)
+	err = tx.QueryRowContext(ctx, `
+		SELECT type, size_bytes
 		FROM nodes
 		WHERE id = ? AND user_id = ? AND is_trashed = 1 AND trash_root_item = 1
-	`, rootNodeID, userID).Scan(&nodeType, &sizeBytes, &origPath)
+	`, rootNodeID, userID).Scan(&nodeType, &sizeBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -359,31 +372,44 @@ func (s *Service) purgeSingleTrashRoot(ctx context.Context, userID, rootNodeID s
 
 	if nodeType == "FOLDER" {
 		freedBytes = 0
-		prefix := origPath + "/"
-		rows, err := s.db.QueryContext(ctx, `
-			SELECT id, type, size_bytes
-			FROM nodes
-			WHERE user_id = ? AND is_trashed = 1 AND SUBSTR(COALESCE(orig_path, rel_path), 1, ?) = ?
-		`, userID, len(prefix), prefix)
-		if err == nil {
-			for rows.Next() {
-				var cid, ctype string
-				var csize int64
-				if rows.Scan(&cid, &ctype, &csize) == nil {
-					thumbIDs = append(thumbIDs, cid)
-					if ctype == "FILE" {
-						freedBytes += csize
-					}
-				}
-			}
-			rows.Close()
+		rows, qErr := tx.QueryContext(ctx, `
+			WITH RECURSIVE subtree(id, type, size_bytes) AS (
+				SELECT id, type, size_bytes
+				FROM nodes
+				WHERE parent_id = ? AND user_id = ? AND is_trashed = 1 AND trash_root_item = 0
+				UNION ALL
+				SELECT c.id, c.type, c.size_bytes
+				FROM nodes c
+				JOIN subtree p ON c.parent_id = p.id
+				WHERE c.user_id = ? AND c.is_trashed = 1 AND c.trash_root_item = 0
+			)
+			SELECT id, type, size_bytes FROM subtree
+		`, rootNodeID, userID, userID)
+		if qErr != nil {
+			_ = tx.Rollback()
+			return 0, false, qErr
 		}
+		for rows.Next() {
+			var cid, ctype string
+			var csize int64
+			if scanErr := rows.Scan(&cid, &ctype, &csize); scanErr != nil {
+				rows.Close()
+				_ = tx.Rollback()
+				return 0, false, scanErr
+			}
+			thumbIDs = append(thumbIDs, cid)
+			if ctype == "FILE" {
+				freedBytes += csize
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			_ = tx.Rollback()
+			return 0, false, rowsErr
+		}
+		rows.Close()
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, false, err
-	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM nodes WHERE id = ? AND user_id = ?", rootNodeID, userID); err != nil {
 		_ = tx.Rollback()
 		return 0, false, err

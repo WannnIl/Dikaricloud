@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"os"
 	"path/filepath"
@@ -22,12 +23,12 @@ import (
 )
 
 var (
-	ErrUploadNotFound      = errors.New("sesi upload tidak ditemukan atau sudah kedaluwarsa")
-	ErrInvalidChunkIndex   = errors.New("indeks chunk di luar batas")
-	ErrInvalidChunkSize    = errors.New("ukuran data chunk tidak sesuai dengan ekspektasi")
-	ErrChunkHashMismatch   = errors.New("checksum SHA-256 chunk tidak cocok (data korup saat transmisi)")
-	ErrUploadIncomplete    = errors.New("belum seluruh chunk selesai diunggah")
-	ErrInvalidTotalSize    = errors.New("ukuran total file tidak valid")
+	ErrUploadNotFound    = errors.New("sesi upload tidak ditemukan atau sudah kedaluwarsa")
+	ErrInvalidChunkIndex = errors.New("indeks chunk di luar batas")
+	ErrInvalidChunkSize  = errors.New("ukuran data chunk tidak sesuai dengan ekspektasi")
+	ErrChunkHashMismatch = errors.New("checksum SHA-256 chunk tidak cocok (data korup saat transmisi)")
+	ErrUploadIncomplete  = errors.New("belum seluruh chunk selesai diunggah")
+	ErrInvalidTotalSize  = errors.New("ukuran total file tidak valid")
 )
 
 type InitInput struct {
@@ -59,7 +60,7 @@ type Service struct {
 	cfg      *config.Config
 	nodesSvc *nodes.Service
 	thumbs   *media.ThumbnailService
-	locks    sync.Map // map[uploadID]*sync.Mutex
+	locks    [256]sync.Mutex // Stable even across late chunk retries and session expiry.
 	stopOnce sync.Once
 	stopCh   chan struct{}
 }
@@ -83,8 +84,9 @@ func (s *Service) Stop() {
 }
 
 func (s *Service) lockFor(uploadID string) *sync.Mutex {
-	val, _ := s.locks.LoadOrStore(uploadID, &sync.Mutex{})
-	return val.(*sync.Mutex)
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(uploadID))
+	return &s.locks[hash.Sum32()%uint32(len(s.locks))]
 }
 
 func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus, error) {
@@ -92,6 +94,18 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 		return nil, ErrInvalidTotalSize
 	}
 
+	chunkSize := s.cfg.ChunkSizeBytes
+	if in.ChunkSize >= 256*1024 && in.ChunkSize <= s.cfg.MaxChunkSizeBytes {
+		chunkSize = in.ChunkSize
+	}
+	totalChunks := 0
+	if in.TotalSize > 0 {
+		count := 1 + (in.TotalSize-1)/chunkSize
+		if count > 1<<20 {
+			return nil, ErrInvalidTotalSize
+		}
+		totalChunks = int(count)
+	}
 	targetParentID := in.ParentID
 	if targetParentID != nil && strings.TrimSpace(*targetParentID) == "" {
 		targetParentID = nil
@@ -117,8 +131,12 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 			}
 			targetParentID = resolvedParentID
 		} else if targetParentID != nil {
-			if _, err := s.nodesSvc.GetActiveNode(ctx, in.UserID, *targetParentID); err != nil {
+			p, err := s.nodesSvc.GetActiveNode(ctx, in.UserID, *targetParentID)
+			if err != nil {
 				return nil, err
+			}
+			if p.Type != "FOLDER" {
+				return nil, nodes.ErrNotAFolder
 			}
 		}
 	} else {
@@ -155,16 +173,6 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 		return nil, err
 	}
 
-	chunkSize := s.cfg.ChunkSizeBytes
-	if in.ChunkSize >= 256*1024 && in.ChunkSize <= s.cfg.MaxChunkSizeBytes {
-		chunkSize = in.ChunkSize
-	}
-
-	totalChunks := 0
-	if in.TotalSize > 0 {
-		totalChunks = int((in.TotalSize + chunkSize - 1) / chunkSize)
-	}
-
 	uploadID := id.NewUUID()
 	tempPath := filepath.Join(s.cfg.UploadsDir(), uploadID+".part")
 
@@ -184,16 +192,26 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 		mimeType = "application/octet-stream"
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	insert, err := s.db.ExecContext(ctx, `
 		INSERT INTO upload_sessions (
 			id, user_id, target_parent_id, file_name, relative_path, mime_type,
 			total_size, chunk_size, total_chunks, uploaded_bitmap, temp_path, expires_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		FROM users WHERE id = ? AND (quota_bytes <= 0 OR ? = 0 OR
+			? <= quota_bytes - used_bytes - (SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE user_id = ? AND expires_at > ?))
 	`,
 		uploadID, in.UserID, targetParentID, cleanFileName, cleanRelPath, mimeType,
 		in.TotalSize, chunkSize, totalChunks, bitmapHex, tempPath,
 		expiresAt.Format(time.RFC3339), now.Format(time.RFC3339), now.Format(time.RFC3339),
+		in.UserID, in.TotalSize, in.TotalSize, in.UserID, now.Format(time.RFC3339),
 	)
+	if err == nil {
+		var n int64
+		n, err = insert.RowsAffected()
+		if err == nil && n == 0 {
+			err = nodes.ErrQuotaExceeded
+		}
+	}
 	if err != nil {
 		_ = os.Remove(tempPath)
 		return nil, err
@@ -254,6 +272,9 @@ func (s *Service) ExpectedChunkLength(ctx context.Context, userID, uploadID stri
 }
 
 func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunkIndex int, data []byte, expectedSHA256 string) (*SessionStatus, error) {
+	mu := s.lockFor(uploadID)
+	mu.Lock()
+	defer mu.Unlock()
 	rec, err := s.loadSession(ctx, userID, uploadID)
 	if err != nil {
 		return nil, err
@@ -285,22 +306,16 @@ func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunk
 	}
 	offset := int64(chunkIndex) * rec.chunkSize
 	_, wErr := f.WriteAt(data, offset)
-	_ = f.Close()
+	closeErr := f.Close()
 	if wErr != nil {
 		return nil, fmt.Errorf("write chunk at offset %d: %w", offset, wErr)
 	}
-
-	// Serialize bitmap update per uploadId so concurrent chunk PUTs never clobber bits
-	mu := s.lockFor(uploadID)
-	mu.Lock()
-	defer mu.Unlock()
-
-	fresh, err := s.loadSession(ctx, userID, uploadID)
-	if err != nil {
-		return nil, err
+	if closeErr != nil {
+		return nil, closeErr
 	}
-	setChunkBit(fresh.bitmap, chunkIndex)
-	bitmapHex := hex.EncodeToString(fresh.bitmap)
+
+	setChunkBit(rec.bitmap, chunkIndex)
+	bitmapHex := hex.EncodeToString(rec.bitmap)
 	now := time.Now().UTC()
 	newExpires := now.Add(s.cfg.UploadSessionTTL).Format(time.RFC3339)
 
@@ -313,16 +328,16 @@ func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunk
 		return nil, err
 	}
 
-	uploaded := listUploadedChunks(fresh.bitmap, fresh.totalChunks)
+	uploaded := listUploadedChunks(rec.bitmap, rec.totalChunks)
 	return &SessionStatus{
-		UploadID:       fresh.id,
-		FileName:       fresh.fileName,
-		TargetParentID: fresh.targetParentID,
-		TotalSize:      fresh.totalSize,
-		ChunkSize:      fresh.chunkSize,
-		TotalChunks:    fresh.totalChunks,
+		UploadID:       rec.id,
+		FileName:       rec.fileName,
+		TargetParentID: rec.targetParentID,
+		TotalSize:      rec.totalSize,
+		ChunkSize:      rec.chunkSize,
+		TotalChunks:    rec.totalChunks,
 		UploadedChunks: uploaded,
-		ProgressPct:    calcProgress(len(uploaded), fresh.totalChunks),
+		ProgressPct:    calcProgress(len(uploaded), rec.totalChunks),
 		ExpiresAt:      newExpires,
 	}, nil
 }
@@ -330,125 +345,86 @@ func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunk
 func (s *Service) CompleteUpload(ctx context.Context, userID, uploadID, conflictPolicy string) (*nodes.Node, error) {
 	mu := s.lockFor(uploadID)
 	mu.Lock()
-	defer func() {
-		mu.Unlock()
-		s.locks.Delete(uploadID)
-	}()
+	defer mu.Unlock()
 
 	rec, err := s.loadSession(ctx, userID, uploadID)
+	if errors.Is(err, ErrUploadNotFound) {
+		var nodeID string
+		retryErr := s.db.QueryRowContext(ctx,
+			"SELECT node_id FROM upload_receipts WHERE user_id=? AND request_key=?", userID, "chunk-"+uploadID).Scan(&nodeID)
+		if retryErr == nil {
+			return s.nodesSvc.GetActiveNode(ctx, userID, nodeID)
+		}
+		if !errors.Is(retryErr, sql.ErrNoRows) {
+			return nil, retryErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-
 	if !allChunksUploaded(rec.bitmap, rec.totalChunks) {
 		return nil, ErrUploadIncomplete
 	}
-
-	f, err := os.OpenFile(rec.tempPath, os.O_RDWR, 0o640)
-	if err != nil {
-		return nil, ErrUploadNotFound
+	info, err := os.Stat(rec.tempPath)
+	if err != nil || info.Size() != rec.totalSize {
+		return nil, ErrUploadIncomplete
 	}
-	if err := f.Truncate(rec.totalSize); err != nil {
-		_ = f.Close()
+	shaHex, err := storage.ComputeFileSHA256(rec.tempPath)
+	if err != nil {
 		return nil, err
 	}
-	_ = f.Sync()
-	_ = f.Close()
+	mime, ext := storage.DetectMimeAndExt(rec.tempPath, rec.fileName)
+	file := stagedFile{Size: rec.totalSize, tempPath: rec.tempPath, sha256: shaHex, mime: mime, ext: ext}
 
-	var parentRel string
-	if rec.targetParentID != nil && *rec.targetParentID != "" {
-		pNode, err := s.nodesSvc.GetActiveNode(ctx, userID, *rec.targetParentID)
+	p, err := s.beginPublish(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer p.close()
+	parent, err := p.parent(rec.targetParentID)
+	if err != nil {
+		return nil, err
+	}
+	// Convert this session's existing reservation into actual usage in the same transaction.
+	res, err := p.tx.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id=? AND user_id=?", uploadID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return nil, ErrUploadNotFound
+	}
+	var nodeID, backup string
+	if strings.EqualFold(conflictPolicy, "overwrite") {
+		nodeID, backup, err = p.replaceExisting(parent, rec.fileName, file)
 		if err != nil {
 			return nil, err
 		}
-		if pNode.Type != "FOLDER" {
-			return nil, nodes.ErrNotAFolder
-		}
-		parentRel = pNode.RelPath
 	}
-
-	realMime, ext := storage.DetectMimeAndExt(rec.tempPath, rec.fileName)
-	now := time.Now().UTC().Format(time.RFC3339)
-
-	// Optional overwrite mode if requested and an active FILE with the exact name exists
-	if strings.EqualFold(conflictPolicy, "overwrite") {
-		if existingNode, err := s.findExistingSiblingFile(ctx, userID, rec.targetParentID, rec.fileName); err == nil && existingNode != nil {
-			return s.overwriteExistingFile(ctx, userID, rec, existingNode, realMime, ext, now)
+	if nodeID == "" {
+		if err := nodes.ChargeQuota(ctx, p.tx, userID, rec.totalSize); err != nil {
+			return nil, err
+		}
+		nodeID, err = p.publishNew(parent, rec.fileName, file)
+		if err != nil {
+			return nil, err
 		}
 	}
-
-	finalName, err := s.nodesSvc.FindUniqueSiblingName(ctx, userID, rec.targetParentID, rec.fileName, "")
-	if err != nil {
+	if err := p.remember("chunk-"+uploadID, "", nodeID); err != nil {
 		return nil, err
 	}
-	finalRelPath := finalName
-	if parentRel != "" {
-		finalRelPath = parentRel + "/" + finalName
-	}
-
-	dstDisk, err := storage.ResolveUserFile(s.cfg.DataDir, userID, finalRelPath)
-	if err != nil {
+	if err := p.commit(); err != nil {
 		return nil, err
 	}
-
-	shaHex, _ := storage.ComputeFileSHA256(rec.tempPath)
-
-	if err := storage.AtomicMove(rec.tempPath, dstDisk); err != nil {
-		return nil, fmt.Errorf("finalize file move: %w", err)
+	if backup != "" {
+		_ = os.Remove(backup)
 	}
-
-	nodeID := id.NewUUID()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		_ = os.Remove(dstDisk)
-		return nil, err
-	}
-
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO nodes (id, user_id, parent_id, name, type, rel_path, size_bytes, mime_type, extension, sha256, thumb_status, is_trashed, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 'FILE', ?, ?, ?, ?, ?, 'NONE', 0, ?, ?)
-	`, nodeID, userID, rec.targetParentID, finalName, finalRelPath, rec.totalSize, realMime, ext, shaHex, now, now)
-	if err != nil {
-		_ = tx.Rollback()
-		_ = os.Remove(dstDisk)
-		return nil, err
-	}
-
-	if _, err := tx.ExecContext(ctx, "UPDATE users SET used_bytes = used_bytes + ?, updated_at = ? WHERE id = ?", rec.totalSize, now, userID); err != nil {
-		_ = tx.Rollback()
-		_ = os.Remove(dstDisk)
-		return nil, err
-	}
-
-	if _, err := tx.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ?", rec.id); err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-
-	if s.thumbs != nil {
-		s.thumbs.Enqueue(media.Job{
-			NodeID:   nodeID,
-			UserID:   userID,
-			RelPath:  finalRelPath,
-			MimeType: realMime,
-			Ext:      ext,
-		})
-	}
-
 	return s.nodesSvc.GetActiveNode(ctx, userID, nodeID)
 }
 
 func (s *Service) CancelUpload(ctx context.Context, userID, uploadID string) (bool, error) {
 	mu := s.lockFor(uploadID)
 	mu.Lock()
-	defer func() {
-		mu.Unlock()
-		s.locks.Delete(uploadID)
-	}()
+	defer mu.Unlock()
 
 	var tempPath string
 	err := s.db.QueryRowContext(ctx, "SELECT temp_path FROM upload_sessions WHERE id = ? AND user_id = ?", uploadID, userID).Scan(&tempPath)
@@ -553,73 +529,6 @@ func (s *Service) findResumableSession(ctx context.Context, userID string, paren
 	}, nil
 }
 
-func (s *Service) findExistingSiblingFile(ctx context.Context, userID string, parentID *string, name string) (*nodes.Node, error) {
-	var existingID string
-	var err error
-	if parentID == nil || *parentID == "" {
-		err = s.db.QueryRowContext(ctx, `
-			SELECT id FROM nodes WHERE user_id = ? AND parent_id IS NULL AND is_trashed = 0 AND type = 'FILE' AND name = ? COLLATE NOCASE
-		`, userID, name).Scan(&existingID)
-	} else {
-		err = s.db.QueryRowContext(ctx, `
-			SELECT id FROM nodes WHERE user_id = ? AND parent_id = ? AND is_trashed = 0 AND type = 'FILE' AND name = ? COLLATE NOCASE
-		`, userID, *parentID, name).Scan(&existingID)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return s.nodesSvc.GetActiveNode(ctx, userID, existingID)
-}
-
-func (s *Service) overwriteExistingFile(ctx context.Context, userID string, rec *sessionRow, existing *nodes.Node, realMime, ext, now string) (*nodes.Node, error) {
-	dstDisk, err := storage.ResolveUserFile(s.cfg.DataDir, userID, existing.RelPath)
-	if err != nil {
-		return nil, err
-	}
-	shaHex, _ := storage.ComputeFileSHA256(rec.tempPath)
-	if err := storage.AtomicMove(rec.tempPath, dstDisk); err != nil {
-		return nil, err
-	}
-
-	delta := rec.totalSize - existing.SizeBytes
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	_, err = tx.ExecContext(ctx, `
-		UPDATE nodes SET size_bytes = ?, mime_type = ?, extension = ?, sha256 = ?, thumb_status = 'NONE', updated_at = ?
-		WHERE id = ? AND user_id = ?
-	`, rec.totalSize, realMime, ext, shaHex, now, existing.ID, userID)
-	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	_, err = tx.ExecContext(ctx, `
-		UPDATE users SET used_bytes = MAX(0, used_bytes + ?), updated_at = ? WHERE id = ?
-	`, delta, now, userID)
-	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	_, _ = tx.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ?", rec.id)
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-
-	if s.thumbs != nil {
-		s.thumbs.DeleteThumb(existing.ID)
-		s.thumbs.Enqueue(media.Job{
-			NodeID:   existing.ID,
-			UserID:   userID,
-			RelPath:  existing.RelPath,
-			MimeType: realMime,
-			Ext:      ext,
-		})
-	}
-
-	return s.nodesSvc.GetActiveNode(ctx, userID, existing.ID)
-}
-
 func (s *Service) gcLoop() {
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
@@ -639,6 +548,7 @@ func (s *Service) cleanExpiredUploads() {
 	defer cancel()
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
+	_, _ = s.db.ExecContext(ctx, "DELETE FROM upload_receipts WHERE expires_at <= ?", nowStr)
 	rows, err := s.db.QueryContext(ctx, "SELECT id, temp_path FROM upload_sessions WHERE expires_at <= ?", nowStr)
 	if err != nil {
 		return
@@ -654,12 +564,16 @@ func (s *Service) cleanExpiredUploads() {
 	rows.Close()
 
 	for _, it := range expired {
-		_, _ = s.db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ?", it.id)
-		if it.path != "" {
-			_ = os.Remove(it.path)
+		mu := s.lockFor(it.id)
+		mu.Lock()
+		res, err := s.db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ? AND expires_at <= ?", it.id, nowStr)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n == 1 && it.path != "" {
+				_ = os.Remove(it.path)
+				log.Printf("[UPLOAD-GC] Cleaned abandoned upload session id=%s", it.id)
+			}
 		}
-		s.locks.Delete(it.id)
-		log.Printf("[UPLOAD-GC] Cleaned abandoned upload session id=%s", it.id)
+		mu.Unlock()
 	}
 }
 

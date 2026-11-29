@@ -1,316 +1,245 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
-import { ApiRequestError, uploadsApi } from '../api/client';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { uploadsApi } from '../api/client';
 import type { QueuedFileEntry } from '../utils/dropzone';
+import { transferUpload } from '../utils/transferUpload';
+import { planUploads, type UploadUnit } from '../utils/uploadPlan';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
 
-export type UploadTaskStatus = 'queued' | 'uploading' | 'paused' | 'completed' | 'error' | 'cancelled';
+type UploadStatus = 'queued' | 'uploading' | 'paused' | 'completed' | 'error';
 
-export interface UploadTaskItem {
+interface UploadTaskItem {
   id: string;
-  file: File;
-  fileName: string;
-  relativePath: string;
-  parentId: string | null;
-  uploadId?: string;
-  chunkSize: number;
-  totalChunks: number;
+  name: string;
+  isFolder: boolean;
+  fileCount: number;
+  completedFiles: number;
+  itemCount: number;
+  committedItems: number;
+  totalBytes: number;
   uploadedBytes: number;
   speedBps: number;
-  status: UploadTaskStatus;
+  status: UploadStatus;
   errorMessage?: string;
 }
 
-interface UploadContextValue {
-  tasks: UploadTaskItem[];
-  isMinimized: boolean;
-  setIsMinimized: (v: boolean) => void;
-  enqueueFiles: (entries: QueuedFileEntry[], parentId: string | null) => void;
-  pauseTask: (id: string) => void;
-  resumeTask: (id: string) => void;
-  cancelTask: (id: string) => Promise<void>;
-  clearFinished: () => void;
-  onUploadCompleteSubscribe: (cb: () => void) => () => void;
+interface Job {
+  item: UploadTaskItem;
+  parentId: string | null;
+  pending: UploadUnit[];
+  active: Map<UploadUnit, AbortController>;
+  notifiedItems: number;
+  sampleTime: number;
+  sampleBytes: number;
 }
 
-const UploadContext = createContext<UploadContextValue | null>(null);
-const MAX_CONCURRENT_FILES = 2;
-const MAX_PARALLEL_CHUNKS = 3;
+interface UploadActions {
+  enqueueFiles(entries: QueuedFileEntry[], parentId: string | null): void;
+  onUploadCompleteSubscribe(cb: () => void): () => void;
+}
 
-async function computeBlobSHA256Hex(blob: Blob): Promise<string | undefined> {
-  if (typeof crypto === 'undefined' || !crypto.subtle) return undefined;
-  try {
-    const buf = await blob.arrayBuffer();
-    const digest = await crypto.subtle.digest('SHA-256', buf);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  } catch {
-    return undefined;
+interface UploadQueue {
+  tasks: UploadTaskItem[];
+  isMinimized: boolean;
+  setIsMinimized(v: boolean): void;
+  pauseTask(id: string): void;
+  resumeTask(id: string): void;
+  cancelTask(id: string): void;
+  clearFinished(): void;
+}
+
+const ActionsContext = createContext<UploadActions | null>(null);
+const QueueContext = createContext<UploadQueue | null>(null);
+const MAX_ACTIVE_TRANSFERS = 2;
+
+function cancelSession(unit: UploadUnit) {
+  if (unit.kind === 'chunked' && unit.sessionId) {
+    void uploadsApi.cancel(unit.sessionId).catch(() => {});
   }
 }
 
 export function UploadProvider({ children }: { children: ReactNode }) {
   const { chunkSizeBytes, refreshUser } = useAuth();
   const { showToast } = useToast();
-
   const [tasks, setTasks] = useState<UploadTaskItem[]>([]);
   const [isMinimized, setIsMinimized] = useState(false);
+  const jobs = useRef(new Map<string, Job>()).current;
+  const active = useRef(0);
+  const listeners = useRef(new Set<() => void>()).current;
+  const refreshTimer = useRef<number | undefined>(undefined);
+  const mounted = useRef(true);
 
-  const tasksRef = useRef<UploadTaskItem[]>([]);
-  tasksRef.current = tasks;
+  const publish = useCallback(() => {
+    if (mounted.current) setTasks(Array.from(jobs.values(), (job) => ({ ...job.item })));
+  }, [jobs]);
 
-  const activeSetRef = useRef<Set<string>>(new Set());
-  const abortMapRef = useRef<Map<string, AbortController>>(new Map());
-  const listenersRef = useRef<Set<() => void>>(new Set());
+  const notifyDrive = useCallback(() => {
+    if (!mounted.current || refreshTimer.current !== undefined) return;
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = undefined;
+      void refreshUser();
+      listeners.forEach((cb) => cb());
+    }, 200);
+  }, [refreshUser, listeners]);
 
-  const notifyCompleted = useCallback(() => {
-    refreshUser();
-    listenersRef.current.forEach((cb) => cb());
-  }, [refreshUser]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      window.clearTimeout(refreshTimer.current);
+      for (const job of jobs.values()) {
+        job.active.forEach((ctrl) => ctrl.abort());
+        job.pending.forEach(cancelSession);
+      }
+      jobs.clear();
+    };
+  }, [jobs]);
+
+  const runUnit = useCallback(async (job: Job, unit: UploadUnit) => {
+    const controller = new AbortController();
+    job.active.set(unit, controller);
+    active.current++;
+    const item = job.item;
+    item.status = 'uploading';
+    try {
+      await transferUpload(unit, {
+        parentId: job.parentId,
+        chunkSize: chunkSizeBytes,
+        signal: controller.signal,
+        progress: (deltaBytes) => {
+          item.uploadedBytes += deltaBytes;
+          const now = performance.now();
+          if (now - job.sampleTime >= 250 && jobs.has(item.id) && item.status === 'uploading') {
+            item.speedBps = Math.max(0, (item.uploadedBytes - job.sampleBytes) * 1000 / (now - job.sampleTime));
+            job.sampleTime = now;
+            job.sampleBytes = item.uploadedBytes;
+            publish();
+          }
+        },
+        committed: (entry) => {
+          item.committedItems++;
+          if (!entry.directory) item.completedFiles++;
+        },
+      });
+    } catch (error) {
+      if (jobs.has(item.id)) {
+        job.pending.push(unit);
+        if (!controller.signal.aborted) {
+          const message = error instanceof Error ? error.message : 'Gagal mengunggah';
+          if (!item.errorMessage) showToast('error', item.name + ' — ' + message);
+          item.errorMessage = message;
+          item.status = 'error';
+        }
+      }
+    } finally {
+      job.active.delete(unit);
+      active.current--;
+      if (!jobs.has(item.id)) {
+        // An init already in flight at cancellation can still return a session id.
+        cancelSession(unit);
+        if (mounted.current) notifyDrive();
+      } else {
+        if (!job.pending.length && !job.active.size) {
+          item.status = 'completed';
+          item.speedBps = 0;
+        }
+        const settled = !job.active.size && item.status !== 'uploading';
+        if ((settled || job.notifiedItems === 0) && item.committedItems > job.notifiedItems) {
+          job.notifiedItems = item.committedItems;
+          notifyDrive();
+        }
+      }
+      publish();
+    }
+  }, [jobs, chunkSizeBytes, publish, notifyDrive, showToast]);
+
+  useEffect(() => {
+    let started = false;
+    for (const job of jobs.values()) {
+      if (job.item.status !== 'queued' && job.item.status !== 'uploading') continue;
+      while (active.current < MAX_ACTIVE_TRANSFERS && job.pending.length) {
+        const unit = job.pending.pop()!;
+        void runUnit(job, unit);
+        started = true;
+      }
+    }
+    if (started) publish();
+  }, [tasks, jobs, publish, runUnit]);
+
+  const enqueueFiles = useCallback((entries: QueuedFileEntry[], parentId: string | null) => {
+    if (!entries.length) return;
+    // getRandomValues also works on local HTTP installations.
+    const selectionId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16).padStart(8, '0')).join('');
+    const groups = planUploads(entries, selectionId);
+    groups.forEach((group, index) => {
+      const { units, ...summary } = group;
+      const id = selectionId + '-' + index;
+      jobs.set(id, {
+        item: { ...summary, id, status: 'queued', uploadedBytes: 0, speedBps: 0, completedFiles: 0, committedItems: 0 },
+        parentId, pending: units.reverse(), active: new Map(), notifiedItems: 0, sampleTime: performance.now(), sampleBytes: 0,
+      });
+    });
+    setIsMinimized(false);
+    publish();
+  }, [jobs, publish]);
 
   const onUploadCompleteSubscribe = useCallback((cb: () => void) => {
-    listenersRef.current.add(cb);
-    return () => {
-      listenersRef.current.delete(cb);
-    };
-  }, []);
+    listeners.add(cb);
+    return () => { listeners.delete(cb); };
+  }, [listeners]);
+  const actions = useMemo(() => ({ enqueueFiles, onUploadCompleteSubscribe }), [enqueueFiles, onUploadCompleteSubscribe]);
 
-  const updateTask = useCallback((id: string, patch: Partial<UploadTaskItem>) => {
-    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
-  }, []);
+  const pauseTask = (id: string) => {
+    const job = jobs.get(id);
+    if (!job) return;
+    job.item.status = 'paused';
+    job.item.speedBps = 0;
+    job.active.forEach((ctrl) => ctrl.abort());
+    publish();
+  };
 
-  const runSingleTask = useCallback(
-    async (taskId: string) => {
-      const initial = tasksRef.current.find((t) => t.id === taskId);
-      if (!initial || initial.status !== 'queued') {
-        activeSetRef.current.delete(taskId);
-        return;
-      }
+  const resumeTask = (id: string) => {
+    const job = jobs.get(id);
+    if (!job) return;
+    job.item.status = 'queued';
+    job.item.errorMessage = undefined;
+    job.sampleTime = performance.now();
+    job.sampleBytes = job.item.uploadedBytes;
+    publish();
+  };
 
-      const abortCtrl = new AbortController();
-      abortMapRef.current.set(taskId, abortCtrl);
-      updateTask(taskId, { status: 'uploading', errorMessage: undefined });
+  const cancelTask = (id: string) => {
+    const job = jobs.get(id);
+    if (!job) return;
+    jobs.delete(id);
+    job.active.forEach((ctrl) => ctrl.abort());
+    job.pending.forEach(cancelSession);
+    if (job.item.committedItems > job.notifiedItems) notifyDrive();
+    publish();
+  };
 
-      try {
-        const session = await uploadsApi.init({
-          fileName: initial.fileName,
-          relativePath: initial.relativePath || undefined,
-          parentId: initial.parentId,
-          totalSize: initial.file.size,
-          mimeType: initial.file.type || 'application/octet-stream',
-          chunkSize: chunkSizeBytes,
-          resume: true,
-        });
-
-        const uploadedSet = new Set<number>(session.uploadedChunks || []);
-        const cSize = session.chunkSize;
-        const totalChunks = session.totalChunks;
-
-        const calcBytesDone = (doneSet: Set<number>) => {
-          if (totalChunks === 0) return initial.file.size;
-          let sum = 0;
-          doneSet.forEach((idx) => {
-            if (idx === totalChunks - 1) {
-              sum += initial.file.size - idx * cSize;
-            } else {
-              sum += cSize;
-            }
-          });
-          return Math.min(initial.file.size, sum);
-        };
-
-        updateTask(taskId, {
-          uploadId: session.uploadId,
-          chunkSize: cSize,
-          totalChunks,
-          uploadedBytes: calcBytesDone(uploadedSet),
-        });
-
-        const pendingIndices: number[] = [];
-        for (let idx = 0; idx < totalChunks; idx++) {
-          if (!uploadedSet.has(idx)) pendingIndices.push(idx);
-        }
-
-        let cursor = 0;
-        let lastProgressAt = 0;
-        const workerCount = Math.min(MAX_PARALLEL_CHUNKS, Math.max(1, pendingIndices.length));
-
-        const chunkWorker = async () => {
-          while (true) {
-            if (abortCtrl.signal.aborted) {
-              throw new DOMException('Aborted', 'AbortError');
-            }
-            const pos = cursor++;
-            if (pos >= pendingIndices.length) return;
-            const idx = pendingIndices[pos];
-
-            const start = idx * cSize;
-            const end = Math.min(initial.file.size, start + cSize);
-            const blob = initial.file.slice(start, end);
-            const shaHex = await computeBlobSHA256Hex(blob);
-
-            let attempt = 0;
-            while (true) {
-              if (abortCtrl.signal.aborted) {
-                throw new DOMException('Aborted', 'AbortError');
-              }
-              const t0 = performance.now();
-              try {
-                await uploadsApi.uploadChunk(session.uploadId, idx, blob, abortCtrl.signal, shaHex);
-                const dtSec = Math.max(0.05, (performance.now() - t0) / 1000);
-                const speedBps = (blob.size / dtSec) * workerCount;
-                uploadedSet.add(idx);
-                const nowMs = performance.now();
-                if (nowMs - lastProgressAt >= 120 || uploadedSet.size === totalChunks) {
-                  lastProgressAt = nowMs;
-                  updateTask(taskId, {
-                    uploadedBytes: calcBytesDone(uploadedSet),
-                    speedBps,
-                  });
-                }
-                break;
-              } catch (err) {
-                if (abortCtrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-                  throw err;
-                }
-                attempt++;
-                if (attempt >= 3) throw err;
-                await new Promise((r) => setTimeout(r, 800 * attempt));
-              }
-            }
-          }
-        };
-
-        await Promise.all(Array.from({ length: workerCount }, () => chunkWorker()));
-
-        if (abortCtrl.signal.aborted) {
-          throw new DOMException('Aborted', 'AbortError');
-        }
-
-        await uploadsApi.complete(session.uploadId, 'rename');
-        updateTask(taskId, {
-          status: 'completed',
-          uploadedBytes: initial.file.size,
-          speedBps: 0,
-        });
-        notifyCompleted();
-      } catch (err) {
-        const latest = tasksRef.current.find((t) => t.id === taskId);
-        if (latest?.status === 'paused' || latest?.status === 'cancelled') {
-          // User deliberately paused or cancelled
-        } else if (err instanceof DOMException && err.name === 'AbortError') {
-          // Handled via pause/cancel state
-        } else {
-          const msg = err instanceof ApiRequestError ? err.message : 'Gagal mengunggah file';
-          updateTask(taskId, { status: 'error', speedBps: 0, errorMessage: msg });
-          showToast('error', `${initial.fileName}: ${msg}`);
-        }
-      } finally {
-        abortMapRef.current.delete(taskId);
-        activeSetRef.current.delete(taskId);
-      }
-    },
-    [chunkSizeBytes, notifyCompleted, showToast, updateTask]
-  );
-
-  // Pump queue whenever tasks state changes
-  useEffect(() => {
-    const availableSlots = MAX_CONCURRENT_FILES - activeSetRef.current.size;
-    if (availableSlots <= 0) return;
-
-    const queued = tasks.filter((t) => t.status === 'queued' && !activeSetRef.current.has(t.id));
-    for (const next of queued.slice(0, availableSlots)) {
-      activeSetRef.current.add(next.id);
-      void runSingleTask(next.id);
-    }
-  }, [tasks, runSingleTask]);
-
-  const enqueueFiles = useCallback(
-    (entries: QueuedFileEntry[], parentId: string | null) => {
-      if (entries.length === 0) return;
-      setIsMinimized(false);
-      const newItems: UploadTaskItem[] = entries.map((e, idx) => ({
-        id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-        file: e.file,
-        fileName: e.file.name,
-        relativePath: e.relativePath,
-        parentId,
-        chunkSize: chunkSizeBytes,
-        totalChunks: Math.ceil(e.file.size / chunkSizeBytes),
-        uploadedBytes: 0,
-        speedBps: 0,
-        status: 'queued',
-      }));
-      setTasks((prev) => [...newItems, ...prev]);
-    },
-    [chunkSizeBytes]
-  );
-
-  const pauseTask = useCallback(
-    (id: string) => {
-      updateTask(id, { status: 'paused', speedBps: 0 });
-      const ctrl = abortMapRef.current.get(id);
-      if (ctrl) ctrl.abort();
-    },
-    [updateTask]
-  );
-
-  const resumeTask = useCallback(
-    (id: string) => {
-      updateTask(id, { status: 'queued', errorMessage: undefined });
-    },
-    [updateTask]
-  );
-
-  const cancelTask = useCallback(async (id: string) => {
-    const target = tasksRef.current.find((t) => t.id === id);
-    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'cancelled', speedBps: 0 } : t)));
-    const ctrl = abortMapRef.current.get(id);
-    if (ctrl) ctrl.abort();
-    if (target?.uploadId) {
-      try {
-        await uploadsApi.cancel(target.uploadId);
-      } catch {
-        // Ignore if session already cleaned up
-      }
-    }
-    setTasks((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  const clearFinished = useCallback(() => {
-    setTasks((prev) => prev.filter((t) => t.status !== 'completed' && t.status !== 'cancelled'));
-  }, []);
+  const clearFinished = () => {
+    for (const [id, job] of jobs) if (job.item.status === 'completed') jobs.delete(id);
+    publish();
+  };
 
   return (
-    <UploadContext.Provider
-      value={{
-        tasks,
-        isMinimized,
-        setIsMinimized,
-        enqueueFiles,
-        pauseTask,
-        resumeTask,
-        cancelTask,
-        clearFinished,
-        onUploadCompleteSubscribe,
-      }}
-    >
-      {children}
-    </UploadContext.Provider>
+    <ActionsContext.Provider value={actions}>
+      <QueueContext.Provider value={{ tasks, isMinimized, setIsMinimized, pauseTask, resumeTask, cancelTask, clearFinished }}>
+        {children}
+      </QueueContext.Provider>
+    </ActionsContext.Provider>
   );
 }
 
+export function useUploadActions() {
+  const ctx = useContext(ActionsContext);
+  if (!ctx) throw new Error('Missing UploadProvider');
+  return ctx;
+}
+
 export function useUploads() {
-  const ctx = useContext(UploadContext);
-  if (!ctx) throw new Error('useUploads must be used within UploadProvider');
+  const ctx = useContext(QueueContext);
+  if (!ctx) throw new Error('Missing UploadProvider');
   return ctx;
 }

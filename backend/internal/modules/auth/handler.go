@@ -3,6 +3,7 @@ package auth
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -74,7 +75,10 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 			response.Forbidden(w, "ACCOUNT_DISABLED", err.Error())
 			return
 		}
-		if errors.Is(err, ErrAccountLocked) {
+		var lock *accountLockError
+		if errors.As(err, &lock) {
+			seconds := max(0, int((time.Until(lock.until)+time.Second-1)/time.Second))
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
 			response.Error(w, http.StatusLocked, "ACCOUNT_LOCKED", err.Error(), nil)
 			return
 		}
@@ -107,6 +111,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	})
 
 	response.JSON(w, http.StatusOK, map[string]any{
+		"token":       rawToken,
 		"user":        user,
 		"storagePool": h.svc.GetStoragePoolInfo(r.Context(), user),
 		"expiresAt":   expiresAt.Format(time.RFC3339),
@@ -117,7 +122,10 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	u := h.ext.CurrUser(r)
 	sessID := h.ext.CurrSess(r)
 	if sessID != "" {
-		_ = h.svc.Logout(r.Context(), sessID)
+		if err := h.svc.Logout(r.Context(), sessID); err != nil {
+			response.InternalError(w)
+			return
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     h.cfg.CookieName,
@@ -148,14 +156,9 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 		response.Unauthorized(w, "")
 		return
 	}
-	fresh, err := h.svc.GetUserByID(r.Context(), u.ID)
-	if err != nil {
-		response.Unauthorized(w, "")
-		return
-	}
 	response.JSON(w, http.StatusOK, map[string]any{
-		"user":           fresh,
-		"storagePool":    h.svc.GetStoragePoolInfo(r.Context(), fresh),
+		"user":           u,
+		"storagePool":    h.svc.GetStoragePoolInfo(r.Context(), u),
 		"chunkSizeBytes": h.cfg.ChunkSizeBytes,
 	})
 }
@@ -226,6 +229,10 @@ func (h *Handler) SetupTOTP(w http.ResponseWriter, r *http.Request) {
 	u := h.ext.CurrUser(r)
 	secret, otpauthURL, err := h.svc.SetupTOTP(r.Context(), u.ID, u.Username)
 	if err != nil {
+		if errors.Is(err, ErrTOTPAlreadyEnabled) {
+			response.Conflict(w, "TOTP_ALREADY_ENABLED", err.Error())
+			return
+		}
 		response.InternalError(w)
 		return
 	}
@@ -349,6 +356,7 @@ func (h *Handler) RegisterInvite(w http.ResponseWriter, r *http.Request) {
 	})
 
 	response.JSON(w, http.StatusCreated, map[string]any{
+		"token":       rawToken,
 		"user":        user,
 		"storagePool": h.svc.GetStoragePoolInfo(r.Context(), user),
 		"expiresAt":   expiresAt.Format(time.RFC3339),

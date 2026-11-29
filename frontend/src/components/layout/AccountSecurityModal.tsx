@@ -1,22 +1,28 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, Copy, KeyRound, Laptop, ShieldCheck, Smartphone, Trash2, X } from 'lucide-react';
 import { ApiRequestError, authApi } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
-import { useToast } from '../../contexts/ToastContext';
+import { ConfirmDialog } from '../ConfirmDialog';
 import type { SessionInfo } from '../../types/api';
 import { formatDateTime } from '../../utils/format';
 import { copyToClipboard } from '../../utils/clipboard';
 
 interface AccountSecurityModalProps {
-  isOpen: boolean;
   onClose: () => void;
 }
 
-export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalProps) {
+export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
   const { user, refreshUser } = useAuth();
-  const { showToast } = useToast();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const sessionRequest = useRef(0);
+  const [feedback, setFeedback] = useState<{ message: string; error: boolean } | null>(null);
+  const notify = (error: boolean, message: string) => setFeedback({ error, message });
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
+  const [sessionError, setSessionError] = useState('');
+  const [revokeTarget, setRevokeTarget] = useState<SessionInfo | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  const [revokeError, setRevokeError] = useState('');
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -29,124 +35,153 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [disablePwd, setDisablePwd] = useState('');
   const [copiedRecovery, setCopiedRecovery] = useState(false);
+  const [savingTotp, setSavingTotp] = useState(false);
+  const busy = savingPwd || savingTotp || revoking;
 
   const loadSessions = async () => {
+    const request = ++sessionRequest.current;
+    setSessionError('');
     setLoadingSessions(true);
     try {
       const list = await authApi.listSessions();
-      setSessions(list);
-    } catch {
-      // ignore
+      if (request === sessionRequest.current) setSessions(list);
+    } catch (err) {
+      if (request === sessionRequest.current) {
+        setSessionError(err instanceof ApiRequestError ? err.message : 'Gagal memuat daftar perangkat.');
+      }
     } finally {
-      setLoadingSessions(false);
+      if (request === sessionRequest.current) setLoadingSessions(false);
     }
   };
 
-  useEffect(() => {
-    if (isOpen) {
-      setCurrentPassword('');
-      setNewPassword('');
-      setTotpSetup(null);
-      setTotpVerifyCode('');
-      setRecoveryCodes(null);
-      setDisablePwd('');
-      void loadSessions();
-    }
-  }, [isOpen]);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      dialog.close();
+    };
+  }, []);
+
+  useEffect(() => { void loadSessions(); }, []);
 
   const handleStart2FA = async () => {
+    setSavingTotp(true);
+    setFeedback(null);
     try {
       const res = await authApi.setup2FA();
       setTotpSetup(res);
       setTotpVerifyCode('');
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal memulai setup 2FA');
+      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal memulai pengaturan 2FA');
+    } finally {
+      setSavingTotp(false);
     }
   };
 
   const handleEnable2FA = async (e: FormEvent) => {
     e.preventDefault();
+    setSavingTotp(true);
+    setFeedback(null);
     try {
       const res = await authApi.enable2FA(totpVerifyCode.trim());
       setRecoveryCodes(res.recoveryCodes);
       setTotpSetup(null);
       setTotpVerifyCode('');
       await refreshUser();
-      showToast('success', 'Autentikasi 2 Langkah (2FA) aktif!');
+      notify(false, 'Autentikasi dua langkah aktif. Simpan kode pemulihan Anda.');
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Kode TOTP tidak valid');
+      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal mengaktifkan autentikasi dua langkah.');
+    } finally {
+      setSavingTotp(false);
     }
   };
 
   const handleDisable2FA = async (e: FormEvent) => {
     e.preventDefault();
+    setSavingTotp(true);
+    setFeedback(null);
     try {
       await authApi.disable2FA(disablePwd);
       setDisablePwd('');
       setRecoveryCodes(null);
       await refreshUser();
-      showToast('info', 'Autentikasi 2 Langkah (2FA) dinonaktifkan');
+      notify(false, 'Autentikasi dua langkah dinonaktifkan.');
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal menonaktifkan 2FA');
+      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal menonaktifkan 2FA');
+    } finally {
+      setSavingTotp(false);
     }
   };
-
-  if (!isOpen) return null;
 
   const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setSavingPwd(true);
+    setFeedback(null);
     try {
       await authApi.changePassword(currentPassword, newPassword, revokeOthers);
-      showToast('success', 'Password berhasil diperbarui');
+      notify(false, 'Password berhasil diperbarui.');
       setCurrentPassword('');
       setNewPassword('');
       await loadSessions();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal memperbarui password');
+      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal memperbarui password');
     } finally {
       setSavingPwd(false);
     }
   };
 
-  const handleRevoke = async (id: string) => {
+  const handleRevoke = async () => {
+    if (!revokeTarget || revoking) return;
+    setRevoking(true);
+    setRevokeError('');
     try {
-      await authApi.revokeSession(id);
-      showToast('info', 'Sesi perangkat dicabut');
+      await authApi.revokeSession(revokeTarget.id);
+      notify(false, 'Sesi perangkat dicabut.');
+      setRevokeTarget(null);
       await loadSessions();
-    } catch {
-      showToast('error', 'Gagal mencabut sesi');
+    } catch (err) {
+      setRevokeError(err instanceof ApiRequestError ? err.message : 'Gagal mencabut sesi perangkat.');
+    } finally {
+      setRevoking(false);
     }
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Pengaturan keamanan akun"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="account-security-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy && !revokeTarget) onClose();
+      }}
+      className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg rounded-xl border border-zinc-200 bg-white p-0 text-inherit shadow-xl backdrop:bg-zinc-950/60 dark:border-zinc-800 dark:bg-zinc-900"
     >
-      <div className="w-full max-w-lg rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
+      <div className="flex max-h-[calc(100dvh-2.25rem)] flex-col">
+        <div className="flex shrink-0 items-center justify-between gap-2 px-4 py-2 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-5 h-5 text-sky-600 dark:text-sky-400" />
-            <h2 className="text-base font-semibold">Keamanan Akun & Sesi Aktif</h2>
+            <h2 id="account-security-title" className="text-base font-semibold">Keamanan Akun & Sesi Aktif</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
+            disabled={busy}
             aria-label="Tutup dialog"
-            className="p-1 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+            className="grid size-11 shrink-0 place-items-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-5 space-y-6 max-h-[80vh] overflow-y-auto">
+        {feedback && <p role={feedback.error ? 'alert' : 'status'} className={`px-4 py-2 text-sm ${feedback.error ? 'bg-rose-50 text-rose-800 dark:bg-rose-950 dark:text-rose-200' : 'bg-sky-50 text-sky-800 dark:bg-sky-950 dark:text-sky-200'}`}>{feedback.message}</p>}
+        <fieldset disabled={busy} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-6">
           {/* Change Password */}
           <form onSubmit={(e) => void handlePasswordSubmit(e)} className="space-y-3">
             <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              <KeyRound className="w-3.5 h-3.5" /> Ganti Password (Argon2id)
+              <KeyRound className="w-3.5 h-3.5" /> Ganti Password
             </h3>
             <div className="grid sm:grid-cols-2 gap-3">
               <div>
@@ -155,6 +190,7 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
                 </label>
                 <input
                   id="curr-pwd"
+                  autoComplete="current-password"
                   type="password"
                   required
                   value={currentPassword}
@@ -168,6 +204,7 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
                 </label>
                 <input
                   id="new-pwd"
+                  autoComplete="new-password"
                   type="password"
                   required
                   minLength={8}
@@ -218,7 +255,7 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
               <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3.5 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between">
                   <strong className="text-amber-900 dark:text-amber-200">
-                    Simpan 8 Kode Pemulihan Ini (Sekali Pakai):
+                    Simpan {recoveryCodes.length} kode pemulihan sekali pakai
                   </strong>
                   <button
                     type="button"
@@ -226,10 +263,10 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
                       const ok = await copyToClipboard(recoveryCodes.join('\n'));
                       if (ok) {
                         setCopiedRecovery(true);
-                        showToast('success', 'Kode pemulihan disalin ke clipboard');
+                        notify(false, 'Kode pemulihan disalin.');
                         setTimeout(() => setCopiedRecovery(false), 1800);
                       } else {
-                        showToast('error', 'Gagal menyalin kode pemulihan ke clipboard');
+                        notify(true, 'Gagal menyalin kode pemulihan.');
                       }
                     }}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-600 text-white text-[11px]"
@@ -273,9 +310,14 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
                       URI: <span className="font-mono">{totpSetup.otpauthUrl}</span>
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-col gap-2 sm:flex-row">
                     <input
                       type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      aria-label="Kode verifikasi enam digit"
+                      maxLength={6}
+                      pattern="[0-9]{6}"
                       required
                       value={totpVerifyCode}
                       onChange={(e) => setTotpVerifyCode(e.target.value)}
@@ -292,9 +334,11 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
                 </form>
               )
             ) : (
-              <form onSubmit={(e) => void handleDisable2FA(e)} className="flex items-center gap-2 text-xs">
+              <form onSubmit={(e) => void handleDisable2FA(e)} className="flex flex-col gap-2 text-xs sm:flex-row">
                 <input
                   type="password"
+                  autoComplete="current-password"
+                  aria-label="Password untuk menonaktifkan autentikasi dua langkah"
                   required
                   value={disablePwd}
                   onChange={(e) => setDisablePwd(e.target.value)}
@@ -318,6 +362,13 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
             </h3>
             {loadingSessions ? (
               <p className="text-xs text-zinc-500">Memuat daftar sesi...</p>
+            ) : sessionError ? (
+              <div className="space-y-1 text-xs">
+                <p role="alert" className="text-rose-700 dark:text-rose-300">{sessionError}</p>
+                <button type="button" onClick={() => void loadSessions()} className="rounded py-2 font-semibold text-sky-700 dark:text-sky-300">Coba lagi</button>
+              </div>
+            ) : sessions.length === 0 ? (
+              <p className="text-xs text-zinc-500">Tidak ada sesi aktif.</p>
             ) : (
               <ul className="space-y-2">
                 {sessions.map((s) => (
@@ -326,8 +377,8 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
                     className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 dark:border-zinc-800 p-3 text-xs"
                   >
                     <div className="min-w-0 space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-medium">{s.ipAddress || 'Unknown IP'}</span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="break-all font-mono font-medium">{s.ipAddress || 'IP tidak tersedia'}</span>
                         {s.isCurrent && (
                           <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
                             Perangkat Ini
@@ -340,9 +391,9 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
                     {!s.isCurrent && (
                       <button
                         type="button"
-                        onClick={() => void handleRevoke(s.id)}
-                        aria-label="Cabut sesi perangkat"
-                        className="p-1.5 rounded text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 shrink-0"
+                        onClick={() => { setRevokeError(''); setRevokeTarget(s); }}
+                        aria-label={`Cabut sesi ${s.ipAddress || s.userAgent || 'perangkat'}`}
+                        className="grid size-10 place-items-center rounded text-zinc-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 shrink-0"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -352,8 +403,20 @@ export function AccountSecurityModal({ isOpen, onClose }: AccountSecurityModalPr
               </ul>
             )}
           </div>
-        </div>
+        </fieldset>
       </div>
-    </div>
+      {revokeTarget && (
+        <ConfirmDialog
+          title="Cabut sesi perangkat ini?"
+          description={`Perangkat ${revokeTarget.userAgent || 'ini'}${revokeTarget.ipAddress ? ` (${revokeTarget.ipAddress})` : ''} harus masuk kembali untuk mengakses akun Anda.`}
+          confirmLabel="Cabut sesi"
+          danger
+          busy={revoking}
+          error={revokeError}
+          onConfirm={() => void handleRevoke()}
+          onCancel={() => setRevokeTarget(null)}
+        />
+      )}
+    </dialog>
   );
 }

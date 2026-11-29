@@ -58,14 +58,15 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, meta, err := h.svc.ListNodes(r.Context(), ListParams{
-		UserID:    u.ID,
-		ParentID:  q.Get("parentId"),
-		Query:     q.Get("q"),
-		Category:  category,
-		SortBy:    q.Get("sortBy"),
-		SortOrder: q.Get("sortOrder"),
-		Page:      page,
-		PageSize:  pageSize,
+		ChildrenOnly: q.Get("scope") == "children",
+		UserID:       u.ID,
+		ParentID:     q.Get("parentId"),
+		Query:        q.Get("q"),
+		Category:     category,
+		SortBy:       q.Get("sortBy"),
+		SortOrder:    q.Get("sortOrder"),
+		Page:         page,
+		PageSize:     pageSize,
 	})
 	if err != nil {
 		h.writeServiceErr(w, err)
@@ -548,17 +549,23 @@ func openRegularFile(diskPath string) (*os.File, os.FileInfo, error) {
 }
 
 func (h *Handler) writeServiceErr(w http.ResponseWriter, err error) {
+	var partial *partialCopyError
 	switch {
 	case errors.Is(err, ErrNodeNotFound):
 		response.NotFound(w, err.Error())
 	case errors.Is(err, ErrNameConflict):
 		response.Conflict(w, "NAME_CONFLICT", err.Error())
+	case errors.Is(err, ErrNodeChanged):
+		response.Conflict(w, "NODE_CHANGED", err.Error())
 	case errors.Is(err, ErrQuotaExceeded):
 		response.QuotaExceeded(w, err.Error())
-	case errors.Is(err, ErrCyclicMove), errors.Is(err, ErrNotAFolder), errors.Is(err, storage.ErrInvalidName):
+	case errors.Is(err, ErrCyclicMove), errors.Is(err, ErrNotAFolder), errors.Is(err, storage.ErrInvalidName), errors.Is(err, ErrTextTooLarge):
 		response.ValidationError(w, err.Error(), nil)
 	case errors.Is(err, storage.ErrPathTraversal):
 		response.Forbidden(w, "PATH_TRAVERSAL_BLOCKED", err.Error())
+	case errors.As(err, &partial):
+		response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR",
+			fmt.Sprintf("Penyalinan terhenti. %d item sudah tersimpan di folder tujuan.", partial.count), nil)
 	default:
 		response.InternalError(w)
 	}

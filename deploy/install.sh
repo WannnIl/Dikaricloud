@@ -8,7 +8,7 @@ set -Eeuo pipefail
 #   2) systemd : Native Go binary + systemd unit (~20 MB RAM idle, tanpa Docker)
 # ==============================================================================
 
-GO_VERSION="1.24.2"
+GO_VERSION="1.27.4"
 NODE_VERSION="22.14.0"
 
 MODE="docker"
@@ -405,6 +405,7 @@ write_env_if_missing() {
   app_secret="$(generate_secret)"
 
   info "Membuat konfigurasi produksi ${env_file}..."
+  install -m 0600 /dev/null "$env_file"
   cat > "$env_file" <<EOF
 # Konfigurasi Produksi Dikaricloud (dibuat otomatis oleh deploy/install.sh)
 APP_ENV=production
@@ -429,7 +430,7 @@ SECURE_COOKIE=auto
 SESSION_COOKIE_NAME=dikaricloud_session
 SESSION_TTL_HOURS=168
 
-TRUSTED_PROXIES=127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10
+TRUSTED_PROXIES=127.0.0.1,::1
 CORS_ALLOWED_ORIGINS=
 
 LOGIN_RATE_LIMIT_PER_MIN=8
@@ -498,9 +499,7 @@ version_ge() {
 }
 
 prepare_portable_toolchain() {
-  local tmp_tc="/tmp/dikaricloud-toolchain"
-  rm -rf "$tmp_tc"
-  mkdir -p "$tmp_tc"
+  local tmp_tc="$1"
 
   local arch go_arch node_arch
   arch="$(uname -m)"
@@ -523,7 +522,7 @@ prepare_portable_toolchain() {
   if command -v go >/dev/null 2>&1; then
     local cur_go
     cur_go="$(go version | awk '{print $3}' | sed 's/^go//')"
-    if version_ge "$cur_go" "1.23"; then
+    if version_ge "$cur_go" "$GO_VERSION"; then
       need_go=0
       info "Menggunakan Go terpasang di sistem (${cur_go})."
     fi
@@ -562,7 +561,9 @@ deploy_systemd_mode() {
   info "Memasang paket runtime minimal (ffmpeg, ca-certificates, tzdata, curl, xz-utils)..."
   apt_install_packages ca-certificates curl ffmpeg tzdata openssl tar xz-utils
 
-  prepare_portable_toolchain
+  local toolchain_dir
+  toolchain_dir="$(mktemp -d)"
+  prepare_portable_toolchain "$toolchain_dir"
 
   info "Membuild frontend React + Vite..."
   (
@@ -582,7 +583,7 @@ deploy_systemd_mode() {
   chmod +x "${INSTALL_DIR}/dikaricloud.new"
   mv -f "${INSTALL_DIR}/dikaricloud.new" "${INSTALL_DIR}/dikaricloud"
 
-  rm -rf /tmp/dikaricloud-toolchain
+  rm -rf -- "$toolchain_dir"
   chown -R "${PUID}:${PGID}" "${INSTALL_DIR}/dist" "${INSTALL_DIR}/dikaricloud" "${INSTALL_DIR}/.env"
 
   info "Menulis unit /etc/systemd/system/dikaricloud.service..."

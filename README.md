@@ -1,13 +1,13 @@
 # Dikaricloud — Self-Hosted Personal Cloud Storage
 
-**Dikaricloud** is a lightweight, fast, and secure self-hosted personal & family cloud storage platform. It bundles a **Go** backend, **SQLite WAL** database, and **React PWA** frontend into a single container (~20–30 MB idle RAM), making it easy to run on any VPS, Linux server, homelab / Mini PC, NAS, or local machine.
+**Dikaricloud** is a lightweight, fast, and secure self-hosted personal & family cloud storage platform. It bundles a **Go** backend, **SQLite WAL** database, and **React PWA** frontend into a single container, making it easy to run on any VPS, Linux server, homelab / Mini PC, NAS, or local machine.
 
 ---
 
 ## Key Features
 
 - **Lightweight Single-Container Architecture:** Powered by Go (`chi`), CGO-free SQLite 3 (`WAL` mode), and React 19 / TypeScript / Tailwind CSS (PWA) with zero external database dependencies.
-- **Resilient Chunked Uploads (`WriteAt`) & Folder Drag-and-Drop:** Upload multi-gigabyte files without hitting reverse-proxy body limits or timeouts, with Pause/Resume/Cancel support, per-chunk `SHA-256` verification, and automatic folder hierarchy creation.
+- **Folder uploads** show one progress entry per folder and preserve its hierarchy. Files up to 2 MiB travel in batches of up to 64 entries and 8 MiB. Larger files use resumable chunks. Empty directories are preserved when the browser provides directory entries through drag-and-drop or the directory picker.
 - **`HTTP 206` Media Streaming & Rich Previews:** Built-in video and audio player with instant seeking, automatic thumbnail generation (pure Go for images, optional `FFmpeg` for videos), PDF viewer, image lightbox, inline text & Markdown editor, and streaming multi-file `.zip` downloads.
 - **Multi-User, Shared Storage Pool & Flexible Sharing:** Supports per-user quotas or a dynamic shared family storage pool, invite codes for self-registration, internal *Shared with Me* access (`Viewer` / `Editor`), and public share links with password protection, expiration, download limits, and `View Only` / `Allow Download` modes.
 - **Human-Readable Disk Storage:** Files are stored in a plain directory tree under `/data/users/<user_id>/files/...` without proprietary encapsulation, keeping backups and direct host recovery straightforward.
@@ -38,7 +38,7 @@
    | --- | --- | --- |
    | `HOST_PORT` | Host port exposed by the web UI & API | `8080` |
    | `INITIAL_ADMIN_USER` | Initial administrator username | `admin` |
-   | `INITIAL_ADMIN_PASSWORD` | Initial administrator password (leave blank to auto-generate one in container logs) | `GantiPasswordKuatIni123!` |
+   | `INITIAL_ADMIN_PASSWORD` | Initial administrator password (leave blank to auto-generate one in container logs) | Randomly generated on first startup |
    | `HOST_CONFIG_PATH` | Host directory for SQLite database & app secret | `./var/config` |
    | `HOST_DATA_PATH` | Host directory for stored user files, uploads, thumbnails & backups | `./var/data` |
    | `PUID` / `PGID` | Linux host user/group IDs owning the mounted directories (`id` command) | `1000` / `1000` |
@@ -71,10 +71,10 @@
 
 ## Local Development
 
-1. **Start the Go backend (`http://127.0.0.1:8080`):**
+1. **Start the Go backend on port 8090 for the Vite proxy** (PowerShell users can set `$env:PORT = '8090'` before running `go run ./cmd/server`).
    ```bash
    cd backend
-   go run ./cmd/server
+   PORT=8090 go run ./cmd/server
    ```
 
 2. **Start the Vite frontend (`http://localhost:5173`, hot-reload):**
@@ -83,7 +83,7 @@
    npm install
    npm run dev
    ```
-   Requests to `/api/*` are automatically proxied to port `8080`.
+   Requests to `/api/*` are automatically proxied to port `8090`.
 
 3. **Run backend tests:**
    ```bash

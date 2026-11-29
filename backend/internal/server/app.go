@@ -149,6 +149,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 			})
 
 			priv.Route("/uploads", func(ur chi.Router) {
+				ur.Post("/batch", uploadsHandler.Batch)
 				ur.Post("/init", uploadsHandler.Init)
 				ur.Get("/{uploadId}", uploadsHandler.GetStatus)
 				ur.Put("/{uploadId}/chunks/{index}", uploadsHandler.UploadChunk)

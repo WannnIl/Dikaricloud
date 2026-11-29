@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dikaricloud-shell-v1';
+const CACHE_NAME = 'dikaricloud-shell-v2';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icons/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -10,7 +10,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith('dikaricloud-shell-') && k !== CACHE_NAME).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
@@ -18,25 +18,27 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   // Never intercept API, Range media streaming, or non-GET requests
-  if (event.request.method !== 'GET' || url.pathname.startsWith('/api/')) {
+  if (url.origin !== self.location.origin || event.request.method !== 'GET' ||
+      event.request.headers.has('Range') || url.pathname.startsWith('/api/')) {
     return;
   }
 
   if (event.request.mode === 'navigate') {
     event.respondWith(
-      fetch(event.request).catch(() => caches.match('/'))
+      fetch(event.request).catch(async () => (await caches.open(CACHE_NAME)).match('/'))
     );
     return;
   }
 
   if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/icons/')) {
     event.respondWith(
-      caches.match(event.request).then((cached) => {
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(event.request);
         if (cached) return cached;
-        return fetch(event.request).then((res) => {
+        return fetch(event.request).then(async (res) => {
           if (res.ok) {
             const clone = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
+            await cache.put(event.request, clone).catch(() => {});
           }
           return res;
         });

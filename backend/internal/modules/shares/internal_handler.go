@@ -2,6 +2,7 @@ package shares
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -284,7 +285,28 @@ func (h *Handler) UploadFileSharedWithMe(w http.ResponseWriter, r *http.Request)
 	u := middleware.CurrentUser(r)
 	shareID := chi.URLParam(r, "shareId")
 
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	rec, _, _, root, _, err := h.svc.ResolveSharedWithMeTarget(r.Context(), u.ID, shareID, "")
+	if err != nil {
+		h.writeInternalShareErr(w, err)
+		return
+	}
+	if rec.Permission != "EDITOR" || root.Type != "FOLDER" {
+		h.writeInternalShareErr(w, ErrEditorRequired)
+		return
+	}
+	available, err := h.svc.nodesSvc.AvailableUploadBytes(r.Context(), rec.OwnerID)
+	if err != nil {
+		response.InternalError(w)
+		return
+	}
+	const formOverhead = 1 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, min(available, math.MaxInt64-formOverhead)+formOverhead)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			h.writeInternalShareErr(w, nodes.ErrQuotaExceeded)
+			return
+		}
 		response.BadRequest(w, "INVALID_MULTIPART", "Gagal membaca form upload file.")
 		return
 	}
@@ -324,6 +346,8 @@ func (h *Handler) writeInternalShareErr(w http.ResponseWriter, err error) {
 		response.QuotaExceeded(w, "Kuota pemilik folder bersama atau ruang disk bersama tidak mencukupi.")
 	case errors.Is(err, nodes.ErrNameConflict):
 		response.Conflict(w, "NAME_CONFLICT", err.Error())
+	case errors.Is(err, nodes.ErrNodeChanged):
+		response.Conflict(w, "NODE_CHANGED", err.Error())
 	default:
 		response.ValidationError(w, err.Error(), nil)
 	}

@@ -23,6 +23,7 @@ var (
 	ErrAccountLocked      = errors.New("akun dikunci sementara karena terlalu banyak percobaan login gagal. Coba lagi nanti atau hubungi Admin")
 	ErrTOTPRequired       = errors.New("kode autentikasi 2 langkah (2FA) diperlukan")
 	ErrInvalidTOTP        = errors.New("kode 2FA atau kode pemulihan tidak valid")
+	ErrTOTPAlreadyEnabled = errors.New("2FA sudah aktif untuk akun ini")
 	ErrInviteInvalid      = errors.New("kode undangan tidak valid, sudah kedaluwarsa, atau kuota undangan sudah habis")
 	ErrDuplicateUser      = errors.New("username atau email sudah terdaftar")
 
@@ -39,6 +40,13 @@ type StoragePoolInfo struct {
 	EffectiveLimitBytes  int64  `json:"effectiveLimitBytes"`
 	EffectiveFreeBytes   int64  `json:"effectiveFreeBytes"`
 }
+
+type accountLockError struct {
+	until time.Time
+}
+
+func (e *accountLockError) Error() string { return ErrAccountLocked.Error() }
+func (e *accountLockError) Unwrap() error { return ErrAccountLocked }
 
 type InvitePublicInfo struct {
 	Code       string `json:"code"`
@@ -155,13 +163,13 @@ func (s *Service) Login(ctx context.Context, identifier, password, totpCode, ip,
 
 	var u User
 	var pwdHash string
-	var isActiveInt, totpEnabledInt, failedAttempts int
+	var isActiveInt, totpEnabledInt int
 	var totpSecret, lockedUntil sql.NullString
 	var recoveryHashes string
 
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, username, email, display_name, password_hash, role, quota_bytes, used_bytes,
-		       is_active, totp_enabled, totp_secret, totp_recovery_hashes, failed_login_attempts, locked_until,
+		       is_active, totp_enabled, totp_secret, totp_recovery_hashes, locked_until,
 		       created_at, updated_at
 		FROM users
 		WHERE username = ? OR email = ?
@@ -169,7 +177,7 @@ func (s *Service) Login(ctx context.Context, identifier, password, totpCode, ip,
 	`, ident, ident).Scan(
 		&u.ID, &u.Username, &u.Email, &u.DisplayName, &pwdHash,
 		&u.Role, &u.QuotaBytes, &u.UsedBytes,
-		&isActiveInt, &totpEnabledInt, &totpSecret, &recoveryHashes, &failedAttempts, &lockedUntil,
+		&isActiveInt, &totpEnabledInt, &totpSecret, &recoveryHashes, &lockedUntil,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -185,13 +193,13 @@ func (s *Service) Login(ctx context.Context, identifier, password, totpCode, ip,
 	now := time.Now().UTC()
 	if lockedUntil.Valid && lockedUntil.String != "" {
 		if lockTime, tErr := time.Parse(time.RFC3339, lockedUntil.String); tErr == nil && lockTime.After(now) {
-			return nil, "", time.Time{}, ErrAccountLocked
+			return nil, "", time.Time{}, &accountLockError{until: lockTime}
 		}
 	}
 
 	ok, err := VerifyPassword(password, pwdHash)
 	if err != nil || !ok {
-		s.recordFailedAttempt(ctx, u.ID, failedAttempts, now)
+		s.recordFailedAttempt(ctx, u.ID, now)
 		return nil, "", time.Time{}, ErrInvalidCredentials
 	}
 
@@ -201,6 +209,7 @@ func (s *Service) Login(ctx context.Context, identifier, password, totpCode, ip,
 	}
 
 	u.TOTPEnabled = totpEnabledInt == 1
+	var updatedCodes string
 	if u.TOTPEnabled {
 		cleanCode := strings.TrimSpace(totpCode)
 		if cleanCode == "" {
@@ -208,19 +217,13 @@ func (s *Service) Login(ctx context.Context, identifier, password, totpCode, ip,
 		}
 		totpOK := totpSecret.Valid && VerifyTOTP(totpSecret.String, cleanCode, now)
 		if !totpOK {
-			matched, updatedJSON := ConsumeRecoveryCode(recoveryHashes, cleanCode)
-			if matched {
-				totpOK = true
-				_, _ = s.db.ExecContext(ctx, "UPDATE users SET totp_recovery_hashes = ?, updated_at = ? WHERE id = ?", updatedJSON, now.Format(time.RFC3339), u.ID)
-			}
+			totpOK, updatedCodes = ConsumeRecoveryCode(recoveryHashes, cleanCode)
 		}
 		if !totpOK {
-			s.recordFailedAttempt(ctx, u.ID, failedAttempts, now)
+			s.recordFailedAttempt(ctx, u.ID, now)
 			return nil, "", time.Time{}, ErrInvalidTOTP
 		}
 	}
-
-	_, _ = s.db.ExecContext(ctx, "UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?", u.ID)
 
 	rawToken, err := id.NewToken(32)
 	if err != nil {
@@ -232,10 +235,38 @@ func (s *Service) Login(ctx context.Context, identifier, password, totpCode, ip,
 		userAgent = userAgent[:512]
 	}
 
-	_, _ = s.db.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at <= ?", now.Format(time.RFC3339))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, "", time.Time{}, err
+	}
+	defer tx.Rollback()
+	// A credential reset, account lock, or 2FA change can race password verification.
+	res, err := tx.ExecContext(ctx, `
+		UPDATE users SET failed_login_attempts = 0, locked_until = NULL
+		WHERE id = ? AND is_active = 1 AND password_hash = ? AND totp_enabled = ? AND totp_secret IS ?
+		AND (locked_until IS NULL OR locked_until <= ?)
+	`, u.ID, pwdHash, totpEnabledInt, totpSecret, now.Format(time.RFC3339))
+	if err != nil {
+		return nil, "", time.Time{}, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil, "", time.Time{}, ErrInvalidCredentials
+	}
+	if updatedCodes != "" {
+		res, err := tx.ExecContext(ctx, "UPDATE users SET totp_recovery_hashes = ? WHERE id = ? AND totp_recovery_hashes = ?", updatedCodes, u.ID, recoveryHashes)
+		if err != nil {
+			return nil, "", time.Time{}, err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return nil, "", time.Time{}, ErrInvalidTOTP
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at <= ?", now.Format(time.RFC3339)); err != nil {
+		return nil, "", time.Time{}, err
+	}
 
 	sessID := id.NewUUID()
-	_, err = s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO sessions (id, user_id, token_hash, ip_address, user_agent, expires_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, sessID, u.ID, tokenHash, ip, userAgent, expiresAt.Format(time.RFC3339), now.Format(time.RFC3339))
@@ -243,21 +274,20 @@ func (s *Service) Login(ctx context.Context, identifier, password, totpCode, ip,
 		return nil, "", time.Time{}, err
 	}
 
+	if err := tx.Commit(); err != nil {
+		return nil, "", time.Time{}, err
+	}
 	return &u, rawToken, expiresAt, nil
 }
 
-func (s *Service) recordFailedAttempt(ctx context.Context, userID string, currentCount int, now time.Time) {
-	next := currentCount + 1
-	if next >= maxFailedAttempts {
-		lockUntil := now.Add(lockoutDuration).Format(time.RFC3339)
-		_, _ = s.db.ExecContext(ctx, `
-			UPDATE users SET failed_login_attempts = 0, locked_until = ?, updated_at = ? WHERE id = ?
-		`, lockUntil, now.Format(time.RFC3339), userID)
-		return
-	}
+func (s *Service) recordFailedAttempt(ctx context.Context, userID string, now time.Time) {
 	_, _ = s.db.ExecContext(ctx, `
-		UPDATE users SET failed_login_attempts = ?, updated_at = ? WHERE id = ?
-	`, next, now.Format(time.RFC3339), userID)
+		UPDATE users SET
+			locked_until = CASE WHEN failed_login_attempts + 1 >= ? THEN ? ELSE NULL END,
+			failed_login_attempts = CASE WHEN failed_login_attempts + 1 >= ? THEN 0 ELSE failed_login_attempts + 1 END,
+			updated_at = ?
+		WHERE id = ? AND (locked_until IS NULL OR locked_until <= ?)
+	`, maxFailedAttempts, now.Add(lockoutDuration).Format(time.RFC3339), maxFailedAttempts, now.Format(time.RFC3339), userID, now.Format(time.RFC3339))
 }
 
 func (s *Service) AuthenticateToken(ctx context.Context, rawToken string) (*User, string, error) {
@@ -318,10 +348,14 @@ func (s *Service) SetupTOTP(ctx context.Context, userID, username string) (strin
 		return "", "", err
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
-	if _, err := s.db.ExecContext(ctx, `
-		UPDATE users SET totp_secret = ?, totp_enabled = 0, updated_at = ? WHERE id = ?
-	`, secret, nowStr, userID); err != nil {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE users SET totp_secret = ?, updated_at = ? WHERE id = ? AND totp_enabled = 0
+	`, secret, nowStr, userID)
+	if err != nil {
 		return "", "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", "", ErrTOTPAlreadyEnabled
 	}
 	return secret, BuildOTPAuthURL(username, secret), nil
 }
@@ -342,10 +376,15 @@ func (s *Service) EnableTOTP(ctx context.Context, userID, code string) ([]string
 		return nil, err
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
-	if _, err := s.db.ExecContext(ctx, `
-		UPDATE users SET totp_enabled = 1, totp_recovery_hashes = ?, updated_at = ? WHERE id = ?
-	`, hashesJSON, nowStr, userID); err != nil {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE users SET totp_enabled = 1, totp_recovery_hashes = ?, updated_at = ?
+		WHERE id = ? AND totp_enabled = 0 AND totp_secret = ?
+	`, hashesJSON, nowStr, userID, secret.String)
+	if err != nil {
 		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil, errors.New("konfigurasi 2FA telah berubah, muat ulang pengaturan akun")
 	}
 	return plainCodes, nil
 }
@@ -360,10 +399,17 @@ func (s *Service) DisableTOTP(ctx context.Context, userID, password string) erro
 		return ErrInvalidCredentials
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
-	_, err = s.db.ExecContext(ctx, `
-		UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_recovery_hashes = '[]', updated_at = ? WHERE id = ?
-	`, nowStr, userID)
-	return err
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_recovery_hashes = '[]', updated_at = ?
+		WHERE id = ? AND password_hash = ?
+	`, nowStr, userID, pwdHash)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrInvalidCredentials
+	}
+	return nil
 }
 
 func (s *Service) Logout(ctx context.Context, sessionID string) error {
@@ -385,13 +431,24 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID, 
 		return err
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
-	if _, err := s.db.ExecContext(ctx, "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", newHash, nowStr, userID); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	if revokeOtherSessions {
-		_, _ = s.db.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ? AND id != ?", userID, currentSessionID)
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?", newHash, nowStr, userID, pwdHash)
+	if err != nil {
+		return err
 	}
-	return nil
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrInvalidCredentials
+	}
+	if revokeOtherSessions {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ? AND id != ?", userID, currentSessionID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Service) ListSessions(ctx context.Context, userID, currentSessionID string) ([]SessionInfo, error) {

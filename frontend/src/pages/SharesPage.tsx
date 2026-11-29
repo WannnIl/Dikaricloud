@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, Eye, Globe, Link2, Lock, Trash2 } from 'lucide-react';
-import { sharesApi } from '../api/client';
+import { ApiRequestError, sharesApi } from '../api/client';
 import { FileTypeBadge } from '../components/drive/FileTypeBadge';
+import { RevokeShareDialog } from '../components/shares/RevokeShareDialog';
 import { useToast } from '../contexts/ToastContext';
 import type { ShareRecord } from '../types/api';
 import { formatBytes, formatDateTime } from '../utils/format';
@@ -12,18 +13,22 @@ export function SharesPage() {
   const [shares, setShares] = useState<ShareRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<ShareRecord | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [updating, setUpdating] = useState<Set<string>>(new Set());
 
   const loadShares = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const list = await sharesApi.list();
       setShares(list);
-    } catch {
-      showToast('error', 'Gagal memuat daftar tautan berbagi');
+    } catch (err) {
+      setLoadError(err instanceof ApiRequestError ? err.message : 'Gagal memuat daftar tautan berbagi.');
     } finally {
       setLoading(false);
     }
-  }, [showToast]);
+  }, []);
 
   useEffect(() => {
     void loadShares();
@@ -42,40 +47,38 @@ export function SharesPage() {
   };
 
   const togglePermission = async (s: ShareRecord) => {
+    if (updating.has(s.id)) return;
+    setUpdating((ids) => new Set(ids).add(s.id));
+    const permission = s.permission === 'ALLOW_DOWNLOAD' ? 'VIEW_ONLY' : 'ALLOW_DOWNLOAD';
     try {
-      await sharesApi.update(s.id, {
-        permission: s.permission === 'ALLOW_DOWNLOAD' ? 'VIEW_ONLY' : 'ALLOW_DOWNLOAD',
-      });
-      await loadShares();
+      await sharesApi.update(s.id, { permission });
+      setShares((list) => list.map((item) => item.id === s.id ? { ...item, permission } : item));
+      showToast('success', permission === 'VIEW_ONLY' ? 'Izin diubah menjadi hanya lihat' : 'Unduhan diizinkan');
     } catch {
       showToast('error', 'Gagal mengubah izin tautan');
-    }
-  };
-
-  const revokeShare = async (id: string) => {
-    try {
-      await sharesApi.remove(id);
-      showToast('info', 'Tautan berbagi telah dicabut');
-      await loadShares();
-    } catch {
-      showToast('error', 'Gagal mencabut tautan');
+    } finally {
+      setUpdating((ids) => { const next = new Set(ids); next.delete(s.id); return next; });
     }
   };
 
   return (
     <div className="flex-1 flex flex-col p-4 sm:p-6 lg:p-8 gap-5">
       <div>
-        <h1 className="text-lg font-bold">Tautan Publik Aktif</h1>
+        <h1 className="text-lg font-bold">Tautan Publik</h1>
         <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
           Kelola seluruh file dan folder yang Anda bagikan beserta proteksi password, masa kedaluwarsa, dan hak unduh.
         </p>
       </div>
 
       {loading ? (
-        <div className="space-y-2">
+        <div role="status" aria-label="Memuat tautan publik" className="space-y-2">
           {Array.from({ length: 3 }).map((_, i) => (
             <div key={i} className="h-14 rounded-lg bg-zinc-200/60 dark:bg-zinc-900 animate-pulse" />
           ))}
+        </div>
+      ) : loadError ? (
+        <div role="alert" className="rounded-xl border border-rose-200 p-4 text-sm dark:border-rose-900">
+          {loadError} <button type="button" onClick={() => void loadShares()} className="ml-2 font-semibold text-sky-700 underline dark:text-sky-400">Coba lagi</button>
         </div>
       ) : shares.length === 0 ? (
         <div className="flex-1 flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-300 dark:border-zinc-800 py-16 text-center">
@@ -87,8 +90,8 @@ export function SharesPage() {
         </div>
       ) : (
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 bg-zinc-50 dark:bg-zinc-950/50">
+          <table className="block w-full text-left text-xs md:table">
+            <thead className="hidden md:table-header-group border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 bg-zinc-50 dark:bg-zinc-950/50">
               <tr>
                 <th className="px-4 py-3 font-semibold">Item</th>
                 <th className="px-4 py-3 font-semibold">Akses & Proteksi</th>
@@ -97,25 +100,27 @@ export function SharesPage() {
                 <th className="px-4 py-3 font-semibold text-right">Aksi</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+            <tbody className="block md:table-row-group divide-y divide-zinc-100 dark:divide-zinc-800/80">
               {shares.map((s) => (
-                <tr key={s.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
-                  <td className="px-4 py-3">
+                <tr key={s.id} className="grid gap-2 p-3 md:table-row md:p-0 hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
+                  <td className="min-w-0 md:px-4 md:py-3">
                     <div className="flex items-center gap-2.5">
                       <FileTypeBadge type={s.nodeType} mimeType="" extension="" />
                       <div className="min-w-0">
-                        <div className="font-medium truncate max-w-56">{s.nodeName}</div>
+                        <div title={s.nodeName} className="font-medium break-all md:truncate md:max-w-56">{s.nodeName}</div>
                         <div className="text-[11px] text-zinc-500">
-                          {s.nodeType === 'FOLDER' ? 'Folder' : formatBytes(s.sizeBytes)}
+                          {s.nodeType === 'FOLDER' ? 'Folder' : formatBytes(s.sizeBytes)} · …{s.token.slice(-8)}
                         </div>
                       </div>
                     </div>
                   </td>
-                  <td className="px-4 py-3">
+                  <td className="md:px-4 md:py-3">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => void togglePermission(s)}
+                        disabled={updating.has(s.id)}
+                        title={s.permission === 'ALLOW_DOWNLOAD' ? 'Ubah menjadi hanya lihat' : 'Izinkan unduhan'}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 hover:border-sky-500 font-medium"
                       >
                         {s.permission === 'ALLOW_DOWNLOAD' ? (
@@ -124,7 +129,7 @@ export function SharesPage() {
                           </>
                         ) : (
                           <>
-                            <Eye className="w-3.5 h-3.5 text-amber-500" /> View Only
+                            <Eye className="w-3.5 h-3.5 text-amber-500" /> Hanya Lihat
                           </>
                         )}
                       </button>
@@ -135,7 +140,8 @@ export function SharesPage() {
                       )}
                     </div>
                   </td>
-                  <td className="px-4 py-3 hidden md:table-cell text-zinc-500 whitespace-nowrap">
+                  <td className="md:px-4 md:py-3 text-zinc-500 whitespace-nowrap">
+                    <span className="md:hidden">Masa berlaku · </span>
                     {s.isExpired ? (
                       <span className="text-rose-600 font-medium">Kedaluwarsa</span>
                     ) : s.expiresAt ? (
@@ -144,10 +150,11 @@ export function SharesPage() {
                       'Permanen'
                     )}
                   </td>
-                  <td className="px-4 py-3 hidden sm:table-cell text-zinc-500 font-mono">
+                  <td className="md:px-4 md:py-3 text-zinc-500 font-mono">
+                    <span className="md:hidden font-sans">Kunjungan / unduhan · </span>
                     {s.accessCount}x · {s.downloadCount}/{s.maxDownloads > 0 ? s.maxDownloads : '∞'}
                   </td>
-                  <td className="px-4 py-3 text-right whitespace-nowrap">
+                  <td className="md:px-4 md:py-3 md:text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1">
                       <button
                         type="button"
@@ -168,8 +175,8 @@ export function SharesPage() {
                       </a>
                       <button
                         type="button"
-                        onClick={() => void revokeShare(s.id)}
-                        aria-label="Cabut tautan"
+                        onClick={() => setRevokeTarget(s)}
+                        aria-label={`Cabut tautan untuk ${s.nodeName}`}
                         className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-600"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -182,6 +189,11 @@ export function SharesPage() {
           </table>
         </div>
       )}
+      {revokeTarget && <RevokeShareDialog target={{ kind: 'public', share: revokeTarget }}
+        onCancel={() => setRevokeTarget(null)} onRevoked={() => {
+          setShares((list) => list.filter((share) => share.id !== revokeTarget.id));
+          setRevokeTarget(null);
+        }} />}
     </div>
   );
 }

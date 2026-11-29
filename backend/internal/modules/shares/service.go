@@ -560,6 +560,28 @@ func toPublicItem(n *nodes.Node) PublicNodeItem {
 	}
 }
 
-func (s *Service) IncrementDownloadCount(ctx context.Context, shareID string) {
-	_, _ = s.db.ExecContext(ctx, "UPDATE shares SET download_count = download_count + 1 WHERE id = ?", shareID)
+func (s *Service) reserveDownload(ctx context.Context, rs *ResolvedShare, startsDownload bool) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE shares SET download_count = download_count + CASE WHEN max_downloads > 0 OR ? THEN 1 ELSE 0 END
+		WHERE id = ? AND is_active = 1 AND permission = 'ALLOW_DOWNLOAD' AND password_hash IS ?
+		  AND (expires_at IS NULL OR unixepoch(expires_at) > unixepoch())
+		  AND (max_downloads = 0 OR download_count < max_downloads)
+		  AND EXISTS (SELECT 1 FROM users WHERE id = creator_id AND is_active = 1)
+		  AND EXISTS (SELECT 1 FROM nodes WHERE id = node_id AND is_trashed = 0)
+	`, startsDownload, rs.ID, rs.PasswordHash)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count > 0 {
+		return err
+	}
+	current, err := s.ResolvePublicShare(ctx, rs.Token)
+	if err != nil {
+		return err
+	}
+	if current.MaxDownloads > 0 && current.DownloadCount >= current.MaxDownloads {
+		return ErrShareDownloadLimit
+	}
+	return ErrShareNotFound
 }

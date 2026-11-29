@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   ArrowDownAZ,
@@ -16,7 +16,7 @@ import {
   Layers,
   Link2,
   List,
-  Pencil,
+  MoreHorizontal,
   Search,
   Square,
   Star,
@@ -25,15 +25,20 @@ import {
   X,
 } from 'lucide-react';
 import { ApiRequestError, nodesApi } from '../api/client';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { FileTypeBadge } from '../components/drive/FileTypeBadge';
+import { DriveDialog } from '../components/drive/DriveDialog';
+import { ItemActionsDialog } from '../components/drive/ItemActionsDialog';
 import { FolderPickerModal } from '../components/drive/FolderPickerModal';
+import { PageNavigation } from '../components/drive/PageNavigation';
+import { useNodePage } from '../components/drive/useNodePage';
 import { PreviewModal } from '../components/preview/PreviewModal';
 import { ShareModal } from '../components/shares/ShareModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
-import { useUploads } from '../contexts/UploadContext';
-import type { Breadcrumb, DriveNode, DuplicateGroup } from '../types/api';
-import { extractDroppedFiles, extractInputFiles } from '../utils/dropzone';
+import { useUploadActions } from '../contexts/UploadContext';
+import type { DriveNode, DuplicateGroup } from '../types/api';
+import { extractDroppedFiles, extractInputFiles, pickDirectory, type QueuedFileEntry } from '../utils/dropzone';
 import { formatBytes, formatShortDate } from '../utils/format';
 
 const CATEGORIES = [
@@ -53,12 +58,7 @@ export function DrivePage() {
 
   const { refreshUser } = useAuth();
   const { showToast } = useToast();
-  const { enqueueFiles, onUploadCompleteSubscribe } = useUploads();
-
-  const [items, setItems] = useState<DriveNode[]>([]);
-  const [breadcrumbs, setBreadcrumbs] = useState<Breadcrumb[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { enqueueFiles, onUploadCompleteSubscribe } = useUploadActions();
 
   const [searchText, setSearchText] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -74,6 +74,9 @@ export function DrivePage() {
   const dragDepthRef = useRef(0);
 
   // Modals
+  const formInFlight = useRef(false);
+  const [savingForm, setSavingForm] = useState(false);
+  const [formError, setFormError] = useState('');
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [createFileOpen, setCreateFileOpen] = useState(false);
@@ -83,6 +86,12 @@ export function DrivePage() {
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[]>([]);
   const [duplicateWastedBytes, setDuplicateWastedBytes] = useState(0);
   const [loadingDuplicates, setLoadingDuplicates] = useState(false);
+  const [duplicateError, setDuplicateError] = useState('');
+  const duplicateScan = useRef(0);
+  const [actionNode, setActionNode] = useState<DriveNode | null>(null);
+  const [trashRequest, setTrashRequest] = useState<{ ids: string[]; label: string; duplicates?: boolean } | null>(null);
+  const [trashing, setTrashing] = useState(false);
+  const trashInFlight = useRef(false);
   const [renamingNode, setRenamingNode] = useState<DriveNode | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [sharingNode, setSharingNode] = useState<DriveNode | null>(null);
@@ -95,6 +104,7 @@ export function DrivePage() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const [readingFolders, setReadingFolders] = useState(0);
 
   // Debounce search input
   useEffect(() => {
@@ -102,31 +112,12 @@ export function DrivePage() {
     return () => window.clearTimeout(t);
   }, [searchText]);
 
-  const fetchNodes = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const { data } = await nodesApi.list({
-        parentId: currentParentId,
-        q: debouncedQuery || undefined,
-        type: category || undefined,
-        sortBy,
-        sortOrder,
-        pageSize: 300,
-      });
-      setItems(data.items);
-      setBreadcrumbs(data.breadcrumbs || []);
-    } catch (err) {
-      setError(err instanceof ApiRequestError ? err.message : 'Gagal memuat isi folder');
-    } finally {
-      setLoading(false);
-    }
-  }, [currentParentId, debouncedQuery, category, sortBy, sortOrder]);
+  const { items, setItems, breadcrumbs, loading, error, refresh: fetchNodes, page, totalPages, setPage } =
+    useNodePage({ parentId: currentParentId, q: debouncedQuery, type: category, sortBy, sortOrder });
 
   useEffect(() => {
     setSelectedIds(new Set());
-    void fetchNodes();
-  }, [fetchNodes]);
+  }, [currentParentId, debouncedQuery, category, sortBy, sortOrder, page]);
 
   useEffect(() => {
     return onUploadCompleteSubscribe(() => {
@@ -134,9 +125,18 @@ export function DrivePage() {
     });
   }, [fetchNodes, onUploadCompleteSubscribe]);
 
+  useEffect(() => {
+    const visible = new Set(items.map(item => item.id));
+    setSelectedIds(previous => {
+      const remaining = [...previous].filter(id => visible.has(id));
+      return remaining.length === previous.size ? previous : new Set(remaining);
+    });
+  }, [items]);
+
   const navigateFolder = (folderId: string | null) => {
     setSearchText('');
     setDebouncedQuery('');
+    setCategory('');
     if (folderId) {
       setSearchParams({ folder: folderId });
     } else {
@@ -197,21 +197,39 @@ export function DrivePage() {
     }
   };
 
-  const handleDrop = async (e: DragEvent) => {
+  const enqueueDirectory = async (read: Promise<QueuedFileEntry[]>) => {
+    setReadingFolders((n) => n + 1);
+    try {
+      enqueueFiles(await read, currentParentId);
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        showToast('error', 'Folder gagal dibaca. Periksa izin akses, lalu pilih atau seret folder kembali.');
+      }
+    } finally {
+      setReadingFolders((n) => n - 1);
+    }
+  };
+
+  const chooseFolder = () => {
+    const selection = pickDirectory();
+    if (selection) void enqueueDirectory(selection);
+    else folderInputRef.current?.click();
+  };
+
+  const handleDrop = (e: DragEvent) => {
     e.preventDefault();
     dragDepthRef.current = 0;
     setIsDraggingOver(false);
-    const extracted = await extractDroppedFiles(e.dataTransfer);
-    if (extracted.length > 0) {
-      enqueueFiles(extracted, currentParentId);
-      showToast('info', `Menambahkan ${extracted.length} file ke antrean upload`);
-    }
+    void enqueueDirectory(extractDroppedFiles(e.dataTransfer));
   };
 
   // CRUD Operations
   const handleCreateFolder = async (e: FormEvent) => {
     e.preventDefault();
-    if (!newFolderName.trim()) return;
+    if (formInFlight.current || !newFolderName.trim()) return;
+    formInFlight.current = true;
+    setSavingForm(true);
+    setFormError('');
     try {
       await nodesApi.createFolder(currentParentId, newFolderName.trim());
       setNewFolderName('');
@@ -219,13 +237,19 @@ export function DrivePage() {
       showToast('success', 'Folder berhasil dibuat');
       await fetchNodes();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat folder');
+      setFormError(err instanceof ApiRequestError ? err.message : 'Gagal membuat folder');
+    } finally {
+      formInFlight.current = false;
+      setSavingForm(false);
     }
   };
 
   const handleCreateFile = async (e: FormEvent) => {
     e.preventDefault();
-    if (!newFileName.trim()) return;
+    if (formInFlight.current || !newFileName.trim()) return;
+    formInFlight.current = true;
+    setSavingForm(true);
+    setFormError('');
     try {
       const created = await nodesApi.createFile(currentParentId, newFileName.trim(), newFileContent);
       setCreateFileOpen(false);
@@ -235,7 +259,10 @@ export function DrivePage() {
       await refreshUser();
       await fetchNodes();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat file teks');
+      setFormError(err instanceof ApiRequestError ? err.message : 'Gagal membuat file teks');
+    } finally {
+      formInFlight.current = false;
+      setSavingForm(false);
     }
   };
 
@@ -243,40 +270,52 @@ export function DrivePage() {
     try {
       const updated = await nodesApi.toggleStar(node.id, !node.isStarred);
       setItems((prev) => prev.map((it) => (it.id === node.id ? updated : it)));
+      if (category === 'starred') fetchNodes();
     } catch {
       showToast('error', 'Gagal mengubah status favorit');
     }
   };
 
-  const openDuplicatesModal = async () => {
-    setDuplicatesOpen(true);
+  const scanDuplicates = async () => {
+    const request = ++duplicateScan.current;
     setLoadingDuplicates(true);
+    setDuplicateError('');
+    setDuplicateGroups([]);
+    setDuplicateWastedBytes(0);
     try {
       const res = await nodesApi.duplicates();
+      if (request !== duplicateScan.current) return;
       setDuplicateGroups(res.groups);
       setDuplicateWastedBytes(res.totalWastedBytes);
-    } catch {
-      showToast('error', 'Gagal memindai file duplikat');
+    } catch (err) {
+      if (request === duplicateScan.current) {
+        setDuplicateError(err instanceof ApiRequestError ? err.message : 'Gagal memeriksa duplikat.');
+      }
     } finally {
-      setLoadingDuplicates(false);
+      if (request === duplicateScan.current) setLoadingDuplicates(false);
     }
   };
 
-  const handleTrashDuplicateExtras = async () => {
-    const extraIds = duplicateGroups.flatMap((g) => g.files.slice(1).map((f) => f.id));
-    if (extraIds.length === 0) return;
-    try {
-      await nodesApi.trash(extraIds);
-      showToast('success', `${extraIds.length} salinan duplikat dipindahkan ke Sampah`);
-      await openDuplicatesModal();
-      await fetchNodes();
-    } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membersihkan duplikat');
-    }
+  const openDuplicatesModal = () => {
+    setDuplicatesOpen(true);
+    void scanDuplicates();
+  };
+
+  const requestTrash = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const node = ids.length === 1 ? items.find(item => item.id === ids[0]) : undefined;
+    setTrashRequest({ ids, label: node ? `“${node.name}”` : `${ids.length} item yang dipilih` });
+  };
+
+  const requestDuplicateCleanup = () => {
+    const ids = duplicateGroups.flatMap(group => group.files.slice(1).map(file => file.id));
+    if (ids.length) setTrashRequest({ ids, label: `${ids.length} salinan ekstra`, duplicates: true });
   };
 
   useEffect(() => {
     const anyModalOpen =
+      Boolean(actionNode) ||
+      Boolean(trashRequest) ||
       Boolean(previewNode) ||
       createFolderOpen ||
       createFileOpen ||
@@ -286,7 +325,7 @@ export function DrivePage() {
       pickerState.open;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (anyModalOpen) return;
+      if (anyModalOpen || loading || error || document.querySelector('dialog[open], [aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -306,12 +345,15 @@ export function DrivePage() {
         const id = Array.from(selectedIds)[0];
         const targetNode = items.find((it) => it.id === id);
         if (targetNode) {
+          setFormError('');
           setRenamingNode(targetNode);
           setRenameValue(targetNode.name);
         }
       } else if (e.key === 'Delete' && selectedIds.size > 0) {
         e.preventDefault();
-        void handleTrashIds(Array.from(selectedIds));
+        requestTrash(Array.from(selectedIds));
+      } else if (e.key === 'Escape') {
+        setSelectedIds(new Set());
       }
     };
 
@@ -320,6 +362,10 @@ export function DrivePage() {
   }, [
     items,
     selectedIds,
+    loading,
+    error,
+    trashRequest,
+    actionNode,
     previewNode,
     createFolderOpen,
     createFileOpen,
@@ -331,26 +377,40 @@ export function DrivePage() {
 
   const handleRenameSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!renamingNode || !renameValue.trim()) return;
+    if (formInFlight.current || !renamingNode || !renameValue.trim()) return;
+    formInFlight.current = true;
+    setSavingForm(true);
+    setFormError('');
     try {
       await nodesApi.rename(renamingNode.id, renameValue.trim());
       setRenamingNode(null);
       showToast('success', 'Nama berhasil diperbarui');
       await fetchNodes();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal mengganti nama');
+      setFormError(err instanceof ApiRequestError ? err.message : 'Gagal mengganti nama');
+    } finally {
+      formInFlight.current = false;
+      setSavingForm(false);
     }
   };
 
-  const handleTrashIds = async (ids: string[]) => {
-    if (ids.length === 0) return;
+  const confirmTrash = async () => {
+    if (!trashRequest || trashInFlight.current) return;
+    trashInFlight.current = true;
+    setTrashing(true);
     try {
-      await nodesApi.trash(ids);
-      showToast('info', `${ids.length} item dipindahkan ke Sampah`);
-      setSelectedIds(new Set());
-      await fetchNodes();
+      const { trashedCount } = await nodesApi.trash(trashRequest.ids);
+      showToast('info', `${trashedCount} item dipindahkan ke Sampah`);
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal menghapus item');
+      const message = err instanceof ApiRequestError ? err.message : 'Pemindahan ke Sampah belum dapat dipastikan.';
+      showToast('error', `${message} Periksa kembali daftar item.`);
+    } finally {
+      // The server may have moved some items even when a batch returns an error.
+      fetchNodes();
+      if (trashRequest.duplicates) void scanDuplicates();
+      setTrashRequest(null);
+      setTrashing(false);
+      trashInFlight.current = false;
     }
   };
 
@@ -362,13 +422,16 @@ export function DrivePage() {
       } else {
         await nodesApi.copy(pickerState.ids, targetParentId);
         showToast('success', `${pickerState.ids.length} item berhasil disalin`);
-        await refreshUser();
       }
       setSelectedIds(new Set());
-      await fetchNodes();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Operasi gagal');
-      throw err;
+      const fallback = pickerState.mode === 'copy'
+        ? 'Hasil penyalinan belum dapat dipastikan. Periksa folder tujuan sebelum mencoba lagi.'
+        : 'Operasi gagal';
+      throw err instanceof ApiRequestError ? err : new Error(fallback);
+    } finally {
+      fetchNodes();
+      if (pickerState.mode === 'copy') void refreshUser();
     }
   };
 
@@ -378,7 +441,7 @@ export function DrivePage() {
       onDragOver={(e) => e.preventDefault()}
       onDragLeave={handleDragLeave}
       onDrop={(e) => void handleDrop(e)}
-      className="relative flex-1 flex flex-col p-4 sm:p-6 lg:p-8 gap-5"
+      className="relative min-w-0 flex-1 flex flex-col p-4 sm:p-6 lg:p-8 gap-5"
     >
       {/* Drag & Drop Full Overlay */}
       {isDraggingOver && (
@@ -388,7 +451,7 @@ export function DrivePage() {
             Lepaskan file atau folder di sini untuk mengunggah
           </p>
           <p className="text-xs text-sky-700 dark:text-sky-300 mt-1">
-            Mendukung Chunked Upload untuk file berukuran besar & struktur subfolder otomatis
+            Struktur folder dan subfolder akan dipertahankan.
           </p>
         </div>
       )}
@@ -414,12 +477,13 @@ export function DrivePage() {
         onChange={(e) => {
           const list = extractInputFiles(e.target.files);
           if (list.length > 0) enqueueFiles(list, currentParentId);
+          else showToast('info', 'Folder tidak berisi file. Seret folder kosong ke Drive untuk mengunggahnya.');
           e.target.value = '';
         }}
       />
 
       {/* Top Header: Breadcrumbs + Upload Actions */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <nav aria-label="Breadcrumb lokasi folder" className="flex items-center flex-wrap gap-1 text-sm">
           <button
             type="button"
@@ -460,7 +524,7 @@ export function DrivePage() {
           </button>
           <button
             type="button"
-            onClick={() => setCreateFileOpen(true)}
+            onClick={() => { setFormError(''); setCreateFileOpen(true); }}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium"
           >
             <FilePlus2 className="w-4 h-4 text-sky-600 dark:text-sky-400" />
@@ -468,7 +532,7 @@ export function DrivePage() {
           </button>
           <button
             type="button"
-            onClick={() => setCreateFolderOpen(true)}
+            onClick={() => { setFormError(''); setCreateFolderOpen(true); }}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium"
           >
             <FolderPlus className="w-4 h-4 text-sky-600 dark:text-sky-400" />
@@ -476,11 +540,11 @@ export function DrivePage() {
           </button>
           <button
             type="button"
-            onClick={() => folderInputRef.current?.click()}
+            onClick={chooseFolder}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium"
           >
             <FolderUp className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-            <span>Upload Folder</span>
+            <span>{readingFolders ? 'Membaca folder…' : 'Upload Folder'}</span>
           </button>
           <button
             type="button"
@@ -495,7 +559,7 @@ export function DrivePage() {
 
       {/* Search, Filter Pills, Sort & Grid/List View Controls */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1">
+        <div className="flex min-w-0 flex-col gap-2.5 flex-1">
           <div className="relative w-full sm:max-w-xs">
             <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -524,6 +588,7 @@ export function DrivePage() {
                 key={c.id}
                 type="button"
                 onClick={() => setCategory(c.id)}
+                aria-pressed={category === c.id}
                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium shrink-0 transition ${
                   category === c.id
                     ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
@@ -563,7 +628,8 @@ export function DrivePage() {
             <button
               type="button"
               onClick={() => toggleViewMode('grid')}
-              aria-label="Tampilan Grid"
+              aria-label="Tampilan kisi"
+              aria-pressed={viewMode === 'grid'}
               className={`p-1.5 rounded-md ${
                 viewMode === 'grid'
                   ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
@@ -575,7 +641,8 @@ export function DrivePage() {
             <button
               type="button"
               onClick={() => toggleViewMode('list')}
-              aria-label="Tampilan Daftar"
+              aria-label="Tampilan daftar"
+              aria-pressed={viewMode === 'list'}
               className={`p-1.5 rounded-md ${
                 viewMode === 'list'
                   ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
@@ -589,12 +656,14 @@ export function DrivePage() {
       </div>
 
       {/* Batch Multi-Select Toolbar */}
-      {selectedIds.size > 0 && (
+      {!loading && !error && selectedIds.size > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-900 text-xs">
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={toggleSelectAll}
+              title="Pilih atau batalkan semua item di halaman ini"
+              aria-pressed={selectedIds.size === items.length}
               className="inline-flex items-center gap-1.5 font-semibold text-sky-900 dark:text-sky-200"
             >
               <CheckSquare className="w-4 h-4" />
@@ -632,10 +701,10 @@ export function DrivePage() {
             </button>
             <button
               type="button"
-              onClick={() => void handleTrashIds(Array.from(selectedIds))}
+              onClick={() => requestTrash(Array.from(selectedIds))}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-medium"
             >
-              <Trash2 className="w-3.5 h-3.5" /> Hapus
+              <Trash2 className="w-3.5 h-3.5" /> Ke Sampah
             </button>
           </div>
         </div>
@@ -661,17 +730,26 @@ export function DrivePage() {
         </div>
       ) : items.length === 0 ? (
         <div className="flex-1 flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-300 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/30 py-16 px-4 text-center">
-          <Upload className="w-10 h-10 text-zinc-400 mb-3" />
+          {debouncedQuery || category ? <Search className="w-10 h-10 text-zinc-400 mb-3" /> : <Upload className="w-10 h-10 text-zinc-400 mb-3" />}
           <h2 className="text-sm font-semibold">
             {debouncedQuery || category ? 'Tidak ada item yang cocok dengan filter' : 'Folder ini masih kosong'}
           </h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 max-w-sm">
-            Tarik dan lepaskan file atau seluruh folder ke halaman ini, atau gunakan tombol Upload di kanan atas.
+            {debouncedQuery || category ? 'Coba kata kunci atau kategori lain.' : 'Tarik file atau folder ke sini untuk mengunggahnya.'}
           </p>
+          {debouncedQuery || category ? (
+            <button type="button" className="mt-4 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-2 text-xs font-medium" onClick={() => {
+              setSearchText('');
+              setDebouncedQuery('');
+              setCategory('');
+            }}>Tampilkan semua item</button>
+          ) : (
+            <button type="button" onClick={() => fileInputRef.current?.click()} className="mt-4 rounded-lg bg-sky-600 px-3 py-2 text-xs font-medium text-white hover:bg-sky-500">Upload File</button>
+          )}
         </div>
       ) : viewMode === 'grid' ? (
         /* GRID VIEW */
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,10rem),1fr))] gap-3">
           {items.map((node) => {
             const isSelected = selectedIds.has(node.id);
             return (
@@ -691,8 +769,9 @@ export function DrivePage() {
                     toggleSelect(node.id);
                   }}
                   aria-label={`Pilih ${node.name}`}
+                  aria-pressed={isSelected}
                   className={`absolute top-2 left-2 z-10 p-1 rounded-md bg-white/90 dark:bg-zinc-900/90 shadow-xs transition ${
-                    isSelected ? 'opacity-100 text-sky-600' : 'opacity-0 group-hover:opacity-100 text-zinc-400 hover:text-zinc-700'
+                    isSelected ? 'text-sky-600' : 'text-zinc-500 hover:text-zinc-700'
                   }`}
                 >
                   {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
@@ -711,7 +790,8 @@ export function DrivePage() {
                 <button
                   type="button"
                   onClick={() => openItem(node)}
-                  className="h-28 w-full bg-zinc-100/80 dark:bg-zinc-950/60 flex items-center justify-center overflow-hidden focus:outline-none"
+                  aria-label={`Buka ${node.name}`}
+                  className="h-28 w-full bg-zinc-100/80 dark:bg-zinc-950/60 flex items-center justify-center overflow-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sky-500"
                 >
                   {node.hasThumbnail ? (
                     <img
@@ -746,49 +826,23 @@ export function DrivePage() {
                       onClick={() => void handleToggleStar(node)}
                       title={node.isStarred ? 'Hapus dari Favorit' : 'Tandai Favorit'}
                       aria-label={`Favorit ${node.name}`}
+                      aria-pressed={node.isStarred}
                       className={`p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
                         node.isStarred ? 'text-amber-500' : 'text-zinc-400 hover:text-amber-500'
                       }`}
                     >
                       <Star className={`w-3.5 h-3.5 ${node.isStarred ? 'fill-amber-400' : ''}`} />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setSharingNode(node)}
-                      title="Bagikan tautan"
-                      aria-label={`Bagikan ${node.name}`}
-                      className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 hover:text-sky-600"
-                    >
-                      <Link2 className="w-3.5 h-3.5" />
-                    </button>
                     <a
                       href={nodesApi.downloadUrl(node.id)}
                       title="Unduh"
                       aria-label={`Unduh ${node.name}`}
-                      className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                      className="rounded-md p-2 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                     >
-                      <Download className="w-3.5 h-3.5" />
+                      <Download className="w-4 h-4" />
                     </a>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRenamingNode(node);
-                        setRenameValue(node.name);
-                      }}
-                      title="Ganti nama"
-                      aria-label={`Ganti nama ${node.name}`}
-                      className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleTrashIds([node.id])}
-                      title="Pindahkan ke Sampah"
-                      aria-label={`Hapus ${node.name}`}
-                      className="p-1.5 rounded hover:bg-rose-50 dark:hover:bg-rose-950/40 text-zinc-500 hover:text-rose-600"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
+                    <button type="button" onClick={() => setActionNode(node)} aria-label={`Tindakan untuk ${node.name}`} title="Tindakan lainnya" className="rounded-md p-2 text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800">
+                      <MoreHorizontal className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
@@ -799,11 +853,11 @@ export function DrivePage() {
       ) : (
         /* LIST VIEW */
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full table-fixed text-left text-xs">
             <thead className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 bg-zinc-50 dark:bg-zinc-950/50">
               <tr>
                 <th className="w-10 px-3 py-2.5">
-                  <button type="button" onClick={toggleSelectAll} aria-label="Pilih semua">
+                  <button type="button" onClick={toggleSelectAll} aria-label="Pilih semua di halaman ini" aria-pressed={selectedIds.size === items.length}>
                     {selectedIds.size === items.length && items.length > 0 ? (
                       <CheckSquare className="w-4 h-4 text-sky-600" />
                     ) : (
@@ -812,9 +866,9 @@ export function DrivePage() {
                   </button>
                 </th>
                 <th className="px-3 py-2.5 font-semibold">Nama</th>
-                <th className="px-3 py-2.5 font-semibold hidden sm:table-cell">Ukuran</th>
-                <th className="px-3 py-2.5 font-semibold hidden md:table-cell">Diubah</th>
-                <th className="px-3 py-2.5 font-semibold text-right">Aksi</th>
+                <th className="w-20 px-3 py-2.5 font-semibold hidden sm:table-cell">Ukuran</th>
+                <th className="w-28 px-3 py-2.5 font-semibold hidden md:table-cell">Diubah</th>
+                <th className="w-24 px-3 py-2.5 font-semibold text-right">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
@@ -832,6 +886,7 @@ export function DrivePage() {
                         type="button"
                         onClick={() => toggleSelect(node.id)}
                         aria-label={`Pilih ${node.name}`}
+                        aria-pressed={isSelected}
                       >
                         {isSelected ? (
                           <CheckSquare className="w-4 h-4 text-sky-600" />
@@ -851,7 +906,7 @@ export function DrivePage() {
                           {node.name}
                         </span>
                         {node.isShared && (
-                          <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[10px] font-medium shrink-0">
+                          <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[10px] font-medium shrink-0">
                             Dibagikan
                           </span>
                         )}
@@ -870,6 +925,7 @@ export function DrivePage() {
                           onClick={() => void handleToggleStar(node)}
                           title={node.isStarred ? 'Hapus dari Favorit' : 'Tandai Favorit'}
                           aria-label={`Favorit ${node.name}`}
+                          aria-pressed={node.isStarred}
                           className={`p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
                             node.isStarred ? 'text-amber-500' : 'text-zinc-400 hover:text-amber-500'
                           }`}
@@ -878,50 +934,12 @@ export function DrivePage() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => setSharingNode(node)}
-                          title="Bagikan"
-                          aria-label={`Bagikan ${node.name}`}
-                          className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 hover:text-sky-600"
+                          onClick={() => setActionNode(node)}
+                          title="Tindakan lainnya"
+                          aria-label={`Tindakan untuk ${node.name}`}
+                          className="rounded-md p-2 text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
                         >
-                          <Link2 className="w-3.5 h-3.5" />
-                        </button>
-                        <a
-                          href={nodesApi.downloadUrl(node.id)}
-                          title="Unduh"
-                          aria-label={`Unduh ${node.name}`}
-                          className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRenamingNode(node);
-                            setRenameValue(node.name);
-                          }}
-                          title="Ganti Nama"
-                          aria-label={`Ganti nama ${node.name}`}
-                          className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPickerState({ open: true, mode: 'move', ids: [node.id] })}
-                          title="Pindahkan"
-                          aria-label={`Pindahkan ${node.name}`}
-                          className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
-                        >
-                          <FolderInput className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleTrashIds([node.id])}
-                          title="Hapus"
-                          aria-label={`Hapus ${node.name}`}
-                          className="p-1.5 rounded hover:bg-rose-50 dark:hover:bg-rose-950/40 text-zinc-500 hover:text-rose-600"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <MoreHorizontal className="w-4 h-4" />
                         </button>
                       </div>
                     </td>
@@ -933,30 +951,32 @@ export function DrivePage() {
         </div>
       )}
 
+      {!loading && !error && <PageNavigation page={page} totalPages={totalPages} onChange={setPage} />}
+
       {/* Create Folder Modal */}
       {createFolderOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
-        >
+        <DriveDialog titleId="create-folder-title" width="max-w-sm" busy={savingForm} onCancel={() => setCreateFolderOpen(false)}>
           <form
             onSubmit={(e) => void handleCreateFolder(e)}
             className="w-full max-w-sm rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-4 shadow-xl"
           >
-            <h2 className="text-base font-semibold">Buat Folder Baru</h2>
+            <h2 id="create-folder-title" className="text-base font-semibold">Buat Folder Baru</h2>
             <input
               type="text"
+              disabled={savingForm}
               required
               autoFocus
+              aria-label="Nama folder"
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
               placeholder="Nama folder"
               className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
             />
+            {formError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">{formError}</p>}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
+                disabled={savingForm}
                 onClick={() => setCreateFolderOpen(false)}
                 className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
               >
@@ -964,38 +984,39 @@ export function DrivePage() {
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"
+                disabled={savingForm || !newFolderName.trim()}
+                className="disabled:opacity-50 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"
               >
                 Buat Folder
               </button>
             </div>
           </form>
-        </div>
+        </DriveDialog>
       )}
 
       {/* Rename Modal */}
       {renamingNode && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
-        >
+        <DriveDialog titleId="rename-title" width="max-w-sm" busy={savingForm} onCancel={() => setRenamingNode(null)}>
           <form
             onSubmit={(e) => void handleRenameSubmit(e)}
             className="w-full max-w-sm rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-4 shadow-xl"
           >
-            <h2 className="text-base font-semibold">Ganti Nama</h2>
+            <h2 id="rename-title" className="text-base font-semibold">Ganti Nama</h2>
             <input
               type="text"
+              disabled={savingForm}
               required
               autoFocus
+              aria-label="Nama baru"
               value={renameValue}
               onChange={(e) => setRenameValue(e.target.value)}
               className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
             />
+            {formError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">{formError}</p>}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
+                disabled={savingForm}
                 onClick={() => setRenamingNode(null)}
                 className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
               >
@@ -1003,22 +1024,22 @@ export function DrivePage() {
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"
+                disabled={savingForm || !renameValue.trim()}
+                className="disabled:opacity-50 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"
               >
                 Simpan
               </button>
             </div>
           </form>
-        </div>
+        </DriveDialog>
       )}
 
-      <FolderPickerModal
-        isOpen={pickerState.open}
+      {pickerState.open && <FolderPickerModal
         mode={pickerState.mode}
         excludedIds={new Set(pickerState.ids)}
         onClose={() => setPickerState((s) => ({ ...s, open: false }))}
         onConfirm={handleMoveOrCopyConfirm}
-      />
+      />}
 
       <ShareModal
         node={sharingNode}
@@ -1028,22 +1049,20 @@ export function DrivePage() {
 
       {/* Create Text / Markdown File Modal */}
       {createFileOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
-        >
+        <DriveDialog titleId="create-file-title" width="max-w-lg" busy={savingForm} onCancel={() => setCreateFileOpen(false)}>
           <form
             onSubmit={(e) => void handleCreateFile(e)}
             className="w-full max-w-lg rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-4 shadow-xl"
           >
-            <h2 className="text-base font-semibold">Buat File Teks / Markdown Baru</h2>
+            <h2 id="create-file-title" className="text-base font-semibold">Buat File Teks / Markdown Baru</h2>
             <div>
-              <label className="block text-xs font-medium mb-1">Nama File</label>
+              <label htmlFor="new-file-name" className="block text-xs font-medium mb-1">Nama File</label>
               <input
                 type="text"
+                disabled={savingForm}
                 required
                 autoFocus
+                id="new-file-name"
                 value={newFileName}
                 onChange={(e) => setNewFileName(e.target.value)}
                 placeholder="catatan.md"
@@ -1051,18 +1070,22 @@ export function DrivePage() {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium mb-1">Isi Awal (opsional)</label>
+              <label htmlFor="new-file-content" className="block text-xs font-medium mb-1">Isi Awal (opsional)</label>
               <textarea
                 rows={7}
+                disabled={savingForm}
+                id="new-file-content"
                 value={newFileContent}
                 onChange={(e) => setNewFileContent(e.target.value)}
                 placeholder="# Catatan Baru..."
                 className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
             </div>
+            {formError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">{formError}</p>}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
+                disabled={savingForm}
                 onClick={() => setCreateFileOpen(false)}
                 className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
               >
@@ -1070,26 +1093,23 @@ export function DrivePage() {
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"
+                disabled={savingForm || !newFileName.trim()}
+                className="disabled:opacity-50 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"
               >
                 Simpan File
               </button>
             </div>
           </form>
-        </div>
+        </DriveDialog>
       )}
 
       {/* Duplicate File Detector Modal */}
       {duplicatesOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
-        >
+        <DriveDialog titleId="duplicates-title" width="max-w-2xl" onCancel={() => setDuplicatesOpen(false)}>
           <div className="w-full max-w-2xl rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
               <div>
-                <h2 className="text-base font-semibold">Detektor File Duplikat (SHA-256)</h2>
+                <h2 id="duplicates-title" className="text-base font-semibold">File duplikat</h2>
                 <p className="text-xs text-zinc-500">
                   Potensi ruang disk yang bisa dihemat: <strong>{formatBytes(duplicateWastedBytes)}</strong>
                 </p>
@@ -1101,10 +1121,15 @@ export function DrivePage() {
 
             <div className="p-5 max-h-[65vh] overflow-y-auto space-y-3 text-xs">
               {loadingDuplicates ? (
-                <div className="py-10 text-center text-zinc-500">Memindai hash SHA-256 file Anda...</div>
+                <div className="py-10 text-center text-zinc-500">Memeriksa file dengan isi yang sama…</div>
+              ) : duplicateError ? (
+                <div className="py-8 text-center space-y-3">
+                  <p role="alert">{duplicateError}</p>
+                  <button type="button" className="rounded-lg border px-3 py-2" onClick={() => void scanDuplicates()}>Coba lagi</button>
+                </div>
               ) : duplicateGroups.length === 0 ? (
                 <div className="py-10 text-center text-zinc-500">
-                  Bagus! Tidak ditemukan file duplikat di Drive Anda.
+                  Tidak ditemukan file duplikat di Drive Anda.
                 </div>
               ) : (
                 duplicateGroups.map((g) => (
@@ -1123,18 +1148,15 @@ export function DrivePage() {
                           </span>
                           {idx === 0 ? (
                             <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold shrink-0">
-                              Asli (Disimpan)
+                              Dipertahankan
                             </span>
                           ) : (
                             <button
                               type="button"
-                              onClick={async () => {
-                                await handleTrashIds([f.id]);
-                                await openDuplicatesModal();
-                              }}
+                              onClick={() => setTrashRequest({ ids: [f.id], label: `“${f.relPath}”`, duplicates: true })}
                               className="px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 text-rose-600 hover:bg-rose-100 text-[10px] font-medium shrink-0"
                             >
-                              Hapus ke Sampah
+                              Ke Sampah
                             </button>
                           )}
                         </li>
@@ -1149,10 +1171,10 @@ export function DrivePage() {
               {duplicateGroups.length > 0 ? (
                 <button
                   type="button"
-                  onClick={() => void handleTrashDuplicateExtras()}
+                  onClick={requestDuplicateCleanup}
                   className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium"
                 >
-                  Hapus Semua Salinan Ekstra ({formatBytes(duplicateWastedBytes)})
+                  Pindahkan salinan ekstra ke Sampah
                 </button>
               ) : (
                 <span />
@@ -1166,8 +1188,27 @@ export function DrivePage() {
               </button>
             </div>
           </div>
-        </div>
+        </DriveDialog>
       )}
+
+      {actionNode && <ItemActionsDialog
+        node={actionNode}
+        onClose={() => setActionNode(null)}
+        onRename={() => { setFormError(''); setRenameValue(actionNode.name); setRenamingNode(actionNode); }}
+        onShare={() => setSharingNode(actionNode)}
+        onTransfer={mode => setPickerState({ open: true, mode, ids: [actionNode.id] })}
+        onTrash={() => requestTrash([actionNode.id])}
+      />}
+
+      {trashRequest && <ConfirmDialog
+        title="Pindahkan ke Sampah?"
+        description={`${trashRequest.label} akan dipindahkan ke Sampah. Anda dapat memulihkannya dari sana.`}
+        confirmLabel="Pindahkan ke Sampah"
+        busy={trashing}
+        danger
+        onCancel={() => { if (!trashInFlight.current) setTrashRequest(null); }}
+        onConfirm={() => void confirmTrash()}
+      />}
 
       <PreviewModal
         item={previewNode}

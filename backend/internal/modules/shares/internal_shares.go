@@ -17,10 +17,10 @@ import (
 )
 
 var (
-	ErrInternalShareDenied   = errors.New("anda tidak memiliki izin untuk mengakses item bersama ini")
-	ErrEditorRequired        = errors.New("hanya kolaborator (EDITOR) yang dapat mengubah atau mengunggah ke folder ini")
-	ErrRecipientNotFound     = errors.New("pengguna tujuan tidak ditemukan atau tidak aktif")
-	ErrCannotShareToSelf     = errors.New("tidak dapat membagikan item ke akun Anda sendiri")
+	ErrInternalShareDenied = errors.New("anda tidak memiliki izin untuk mengakses item bersama ini")
+	ErrEditorRequired      = errors.New("hanya kolaborator (EDITOR) yang dapat mengubah atau mengunggah ke folder ini")
+	ErrRecipientNotFound   = errors.New("pengguna tujuan tidak ditemukan atau tidak aktif")
+	ErrCannotShareToSelf   = errors.New("tidak dapat membagikan item ke akun Anda sendiri")
 )
 
 type FamilyMemberOption struct {
@@ -471,65 +471,80 @@ func (s *Service) UploadSharedFile(ctx context.Context, actorUserID, shareID, pa
 	}
 
 	tmpPath := filepath.Join(s.cfg.UploadsDir(), "shared-"+id.NewUUID()+".part")
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
 		return nil, "", fmt.Errorf("create temp upload: %w", err)
 	}
+	defer os.Remove(tmpPath)
 	buf := make([]byte, 128*1024)
 	written, copyErr := io.CopyBuffer(out, body, buf)
-	_ = out.Sync()
-	_ = out.Close()
+	if copyErr == nil {
+		copyErr = out.Sync()
+	}
+	closeErr := out.Close()
 	if copyErr != nil {
-		_ = os.Remove(tmpPath)
 		return nil, "", copyErr
 	}
-
-	if err := s.nodesSvc.CheckQuotaAvailable(ctx, rec.OwnerID, written); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, "", err
+	if closeErr != nil {
+		return nil, "", closeErr
 	}
 
-	finalName, err := s.nodesSvc.FindUniqueSiblingName(ctx, rec.OwnerID, &targetFolder.ID, cleanName, "")
+	realMime, ext := storage.DetectMimeAndExt(tmpPath, cleanName)
+	shaHex, err := storage.ComputeFileSHA256(tmpPath)
 	if err != nil {
-		_ = os.Remove(tmpPath)
 		return nil, "", err
 	}
-	finalRelPath := targetFolder.RelPath + "/" + finalName
-	dstDisk, err := storage.ResolveUserFile(s.cfg.DataDir, rec.OwnerID, finalRelPath)
-	if err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, "", err
-	}
-
-	realMime, ext := storage.DetectMimeAndExt(tmpPath, finalName)
-	shaHex, _ := storage.ComputeFileSHA256(tmpPath)
-	if err := storage.AtomicMove(tmpPath, dstDisk); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, "", err
-	}
-
-	now := time.Now().UTC().Format(time.RFC3339)
-	nodeID := id.NewUUID()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		_ = os.Remove(dstDisk)
 		return nil, "", err
 	}
+	defer tx.Rollback()
+	if err := nodes.ChargeQuota(ctx, tx, rec.OwnerID, written); err != nil {
+		return nil, "", err
+	}
+	// The recipient, permission, target folder or its ancestry may change while bytes arrive.
+	var parentRel string
+	err = tx.QueryRowContext(ctx, `
+		WITH RECURSIVE ancestors(id, parent_id) AS (
+			SELECT id, parent_id FROM nodes WHERE id = ? AND user_id = ? AND type = 'FOLDER' AND is_trashed = 0
+			UNION ALL
+			SELECT n.id, n.parent_id FROM nodes n JOIN ancestors a ON n.id = a.parent_id
+			WHERE n.user_id = ? AND n.is_trashed = 0
+		)
+		SELECT target.rel_path FROM nodes target, user_shares us
+		JOIN users owner ON owner.id = us.owner_id AND owner.is_active = 1
+		WHERE target.id = ? AND us.id = ? AND us.owner_id = ? AND us.permission = 'EDITOR'
+		  AND (us.recipient_id = ? OR us.is_family_wide = 1) AND us.node_id IN (SELECT id FROM ancestors)
+	`, targetFolder.ID, rec.OwnerID, rec.OwnerID, targetFolder.ID, shareID, rec.OwnerID, actorUserID).Scan(&parentRel)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", ErrInternalShareDenied
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	finalName, err := nodes.FindUniqueSiblingName(ctx, tx, rec.OwnerID, &targetFolder.ID, cleanName, "")
+	if err != nil {
+		return nil, "", err
+	}
+	finalRelPath := parentRel + "/" + finalName
+	dstDisk, err := storage.ResolveUserFile(s.cfg.DataDir, rec.OwnerID, finalRelPath)
+	if err != nil {
+		return nil, "", err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	nodeID := id.NewUUID()
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO nodes (id, user_id, parent_id, name, type, rel_path, size_bytes, mime_type, extension, sha256, thumb_status, is_trashed, created_at, updated_at)
 		VALUES (?, ?, ?, ?, 'FILE', ?, ?, ?, ?, ?, 'NONE', 0, ?, ?)
 	`, nodeID, rec.OwnerID, targetFolder.ID, finalName, finalRelPath, written, realMime, ext, shaHex, now, now)
 	if err != nil {
-		_ = tx.Rollback()
-		_ = os.Remove(dstDisk)
 		return nil, "", err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE users SET used_bytes = used_bytes + ?, updated_at = ? WHERE id = ?", written, now, rec.OwnerID); err != nil {
-		_ = tx.Rollback()
-		_ = os.Remove(dstDisk)
+	if err := storage.AtomicMove(tmpPath, dstDisk); err != nil {
 		return nil, "", err
 	}
 	if err := tx.Commit(); err != nil {
+		_ = os.Remove(dstDisk)
 		return nil, "", err
 	}
 

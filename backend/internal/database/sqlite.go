@@ -27,7 +27,8 @@ func Open(dbPath string) (*sql.DB, error) {
 	params.Add("_pragma", "cache_size(-20000)")
 	params.Add("_pragma", "mmap_size(67108864)")
 
-	dsn := fmt.Sprintf("file:%s?%s", cleanPath, params.Encode())
+	dbURL := url.URL{Path: cleanPath}
+	dsn := "file:" + dbURL.EscapedPath() + "?" + params.Encode()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)

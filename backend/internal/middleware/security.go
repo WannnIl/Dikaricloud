@@ -26,6 +26,9 @@ func SecurityHeadersAndCSRF(cfg SecurityConfig) func(http.Handler) http.Handler 
 			h.Set("X-Frame-Options", "SAMEORIGIN")
 			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 			h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				h.Set("Cache-Control", "private, no-store")
+			}
 
 			if IsHTTPS(r) {
 				h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -36,7 +39,7 @@ func SecurityHeadersAndCSRF(cfg SecurityConfig) func(http.Handler) http.Handler 
 				h.Set("Access-Control-Allow-Origin", origin)
 				h.Set("Access-Control-Allow-Credentials", "true")
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				h.Set("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-Chunk-SHA256")
+				h.Set("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-Chunk-SHA256, Authorization, X-Share-Grant")
 				h.Set("Vary", "Origin")
 			}
 
@@ -45,8 +48,8 @@ func SecurityHeadersAndCSRF(cfg SecurityConfig) func(http.Handler) http.Handler 
 				return
 			}
 
-			// Enforce CSRF checks on state-changing API requests when cookies are present
-			if strings.HasPrefix(r.URL.Path, "/api/") && isStateChangingMethod(r.Method) && hasAnyCookie(r) {
+			// Check the origin even before login, when the first session cookie is issued.
+			if strings.HasPrefix(r.URL.Path, "/api/") && isStateChangingMethod(r.Method) && (origin != "" || hasAnyCookie(r)) {
 				if !verifyOriginOrCustomHeader(r, origin, allowedMap) {
 					response.Forbidden(w, "CSRF_REJECTED", "Permintaan lintas-origin ditolak demi keamanan sesi (CSRF).")
 					return
@@ -77,15 +80,18 @@ func verifyOriginOrCustomHeader(r *http.Request, origin string, allowedMap map[s
 			return true
 		}
 		parsed, err := url.Parse(origin)
-		if err != nil || parsed.Host == "" {
+		if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return false
 		}
-		reqHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-		if reqHost == "" {
-			reqHost = r.Host
+		scheme := "http"
+		if IsHTTPS(r) {
+			scheme = "https"
 		}
-		firstHost, _, _ := strings.Cut(reqHost, ",")
-		return strings.EqualFold(parsed.Host, strings.TrimSpace(firstHost))
+		host := r.Host
+		if forwarded, ok := r.Context().Value(ctxKeyForwardedHost).(string); ok {
+			host = forwarded
+		}
+		return parsed.Scheme == scheme && strings.EqualFold(parsed.Host, host)
 	}
 
 	// If Origin header is omitted (e.g. non-CORS XHR/fetch), require custom X-Requested-With header

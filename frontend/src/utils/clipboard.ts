@@ -42,7 +42,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   textarea.style.opacity = '0';
   textarea.style.pointerEvents = 'none';
 
-  const container = activeEl?.closest('[role="dialog"]') ?? document.body;
+  const container = activeEl?.closest('dialog[open]') ?? activeEl?.closest('[role="dialog"]') ?? document.body;
   container.appendChild(textarea);
 
   try {

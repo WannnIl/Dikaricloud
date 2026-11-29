@@ -10,8 +10,9 @@ import (
 type proxyCtxKey string
 
 const (
-	ctxKeyClientIP proxyCtxKey = "client_ip"
-	ctxKeyIsHTTPS  proxyCtxKey = "is_https"
+	ctxKeyClientIP      proxyCtxKey = "client_ip"
+	ctxKeyIsHTTPS       proxyCtxKey = "is_https"
+	ctxKeyForwardedHost proxyCtxKey = "forwarded_host"
 )
 
 type TrustedProxyExtractor struct {
@@ -66,8 +67,13 @@ func (tp *TrustedProxyExtractor) Handler(next http.Handler) http.Handler {
 		remoteIP := net.ParseIP(strings.TrimSpace(remoteHost))
 		clientIP := remoteHost
 		isHTTPS := r.TLS != nil
+		ctx := r.Context()
 
 		if tp.isTrusted(remoteIP) {
+			host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+			if host != "" && !strings.Contains(host, ",") {
+				ctx = context.WithValue(ctx, ctxKeyForwardedHost, host)
+			}
 			// Walk X-Forwarded-For from right to left to prevent client-injected XFF spoofing
 			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 				parts := strings.Split(xff, ",")
@@ -100,7 +106,7 @@ func (tp *TrustedProxyExtractor) Handler(next http.Handler) http.Handler {
 			}
 		}
 
-		ctx := context.WithValue(r.Context(), ctxKeyClientIP, clientIP)
+		ctx = context.WithValue(ctx, ctxKeyClientIP, clientIP)
 		ctx = context.WithValue(ctx, ctxKeyIsHTTPS, isHTTPS)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

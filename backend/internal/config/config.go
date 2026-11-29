@@ -52,7 +52,7 @@ func Load() (*Config, error) {
 		DataDir:                    getEnv("DATA_DIR", "./var/data"),
 		FrontendDistDir:            getEnv("FRONTEND_DIST_DIR", "../frontend/dist"),
 		AppSecret:                  os.Getenv("APP_SECRET"),
-		TrustedProxies:             splitCSV(getEnv("TRUSTED_PROXIES", "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10")),
+		TrustedProxies:             splitCSV(getEnv("TRUSTED_PROXIES", "127.0.0.1,::1")),
 		CORSAllowedOrigins:         splitCSV(os.Getenv("CORS_ALLOWED_ORIGINS")),
 		CookieName:                 getEnv("SESSION_COOKIE_NAME", "dikaricloud_session"),
 		SecureCookieMode:           strings.ToLower(getEnv("SECURE_COOKIE", "auto")),

@@ -36,10 +36,10 @@ proxy_send_timeout 3600s;
 proxy_set_header X-Real-IP $remote_addr;
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 proxy_set_header X-Forwarded-Proto $scheme;
-proxy_set_header X-Forwarded-Host $host;
+proxy_set_header X-Forwarded-Host $http_host;
 ```
 
-5. Pastikan IP container/VM Nginx Proxy Manager kamu berada di dalam jangkauan `TRUSTED_PROXIES` pada file `.env` Dikaricloud (secara default `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10` sudah mencakup seluruh IP LAN privat & Docker).
+5. Tambahkan alamat IP Nginx Proxy Manager yang terlihat oleh aplikasi ke `TRUSTED_PROXIES` di file `.env`. Misalnya, jika IP container proxy adalah `172.18.0.5`, gunakan `TRUSTED_PROXIES=127.0.0.1,::1,172.18.0.5`. Terapkan pengaturan yang sama untuk Caddy jika digunakan.
 
 ---
 
@@ -63,7 +63,7 @@ drive.domainkamu.com {
 
 ## 3. Akses Pribadi via Tailscale VPN (Tanpa Buka Port Router!)
 
-Dikaricloud sudah menyertakan subnet CGNAT Tailscale (`100.64.0.0/10`) secara bawaan di `TRUSTED_PROXIES`.
+Akses langsung melalui IP Tailscale menggunakan alamat koneksi klien. Untuk `tailscale serve`, tambahkan alamat proxy yang terhubung ke aplikasi jika berada di luar loopback.
 
 ### Cara 1: Akses Langsung via Tailscale IP / MagicDNS
 Pasang Tailscale di dalam LXC atau subnet router Proxmox, lalu akses langsung dari HP/Laptop:

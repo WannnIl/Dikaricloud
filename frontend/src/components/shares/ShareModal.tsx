@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Check, Copy, Eye, Globe, Link2, Lock, Pencil, Trash2, Users, X } from 'lucide-react';
 import { ApiRequestError, sharesApi } from '../../api/client';
 import { useToast } from '../../contexts/ToastContext';
@@ -12,6 +12,7 @@ import type {
 } from '../../types/api';
 import { formatDateTime } from '../../utils/format';
 import { copyToClipboard } from '../../utils/clipboard';
+import { RevokeShareDialog, type RevokeTarget } from './RevokeShareDialog';
 
 interface ShareModalProps {
   node: DriveNode | null;
@@ -19,18 +20,24 @@ interface ShareModalProps {
   onChanged: () => void;
 }
 
-export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
+export function ShareModal({ node, ...props }: ShareModalProps) {
+  return node ? <ShareForm key={node.id} node={node} {...props} /> : null;
+}
+
+function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> & { node: DriveNode }) {
   const { showToast } = useToast();
   const [shareTab, setShareTab] = useState<'internal' | 'public'>('internal');
 
   // Public share state
   const [existingShares, setExistingShares] = useState<ShareRecord[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [revokeTarget, setRevokeTarget] = useState<RevokeTarget | null>(null);
 
   // Internal family share state
   const [members, setMembers] = useState<FamilyMemberOption[]>([]);
   const [internalShares, setInternalShares] = useState<InternalShareRecord[]>([]);
-  const [targetRecipient, setTargetRecipient] = useState<string>('__FAMILY__');
+  const [targetRecipient, setTargetRecipient] = useState('');
   const [internalPerm, setInternalPerm] = useState<InternalSharePermission>('VIEWER');
   const [submittingInternal, setSubmittingInternal] = useState(false);
 
@@ -42,9 +49,9 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
   const [submitting, setSubmitting] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const loadShares = async () => {
-    if (!node) return;
+  const loadShares = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const [allPublic, allInternal, memberList] = await Promise.all([
         sharesApi.list(),
@@ -54,36 +61,28 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
       setExistingShares(allPublic.filter((s) => s.nodeId === node.id));
       setInternalShares(allInternal);
       setMembers(memberList);
-    } catch {
-      // ignore
+    } catch (err) {
+      setLoadError(err instanceof ApiRequestError ? err.message : 'Gagal memuat izin berbagi.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [node.id]);
 
   useEffect(() => {
-    if (node) {
-      setPassword('');
-      setPermission('ALLOW_DOWNLOAD');
-      setExpiryPreset('never');
-      setCustomExpiry('');
-      setMaxDownloads('0');
-      setTargetRecipient('__FAMILY__');
-      setInternalPerm('VIEWER');
-      setCopiedId(null);
-      void loadShares();
-    }
-  }, [node]);
+    void loadShares();
+  }, [loadShares]);
 
   const handleCreateInternal = async (e: FormEvent) => {
     e.preventDefault();
-    if (!node) return;
+    if (loading || loadError || submittingInternal || !targetRecipient) return;
+    const isFamilyWide = targetRecipient === '__FAMILY__';
+    const recipient = members.find((member) => member.id === targetRecipient);
+    if (!isFamilyWide && !recipient) return;
     setSubmittingInternal(true);
     try {
-      const isFamilyWide = targetRecipient === '__FAMILY__';
       await sharesApi.createInternal({
         nodeId: node.id,
-        recipientUsername: isFamilyWide ? undefined : targetRecipient,
+        recipientUsername: recipient?.username,
         isFamilyWide,
         permission: internalPerm,
       });
@@ -96,19 +95,6 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
       setSubmittingInternal(false);
     }
   };
-
-  const handleDeleteInternal = async (id: string) => {
-    try {
-      await sharesApi.deleteInternal(id);
-      showToast('info', 'Akses berbagi internal dicabut');
-      await loadShares();
-      onChanged();
-    } catch {
-      showToast('error', 'Gagal mencabut akses');
-    }
-  };
-
-  if (!node) return null;
 
   const buildPublicUrl = (token: string) => `${window.location.origin}/s/${token}`;
 
@@ -179,17 +165,6 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    try {
-      await sharesApi.remove(id);
-      showToast('info', 'Tautan berbagi dicabut');
-      await loadShares();
-      onChanged();
-    } catch {
-      showToast('error', 'Gagal mencabut tautan');
-    }
-  };
-
   const handleTogglePermission = async (share: ShareRecord) => {
     const nextPerm: SharePermission = share.permission === 'ALLOW_DOWNLOAD' ? 'VIEW_ONLY' : 'ALLOW_DOWNLOAD';
     try {
@@ -207,13 +182,12 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
       aria-label="Bagikan file atau folder"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
     >
-      <div className="w-full max-w-lg rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xl overflow-hidden">
+      <div className="flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-center gap-2.5 min-w-0">
             <Link2 className="w-5 h-5 text-sky-600 dark:text-sky-400 shrink-0" />
             <div className="min-w-0">
               <h2 className="text-base font-semibold truncate">Bagikan &ldquo;{node.name}&rdquo;</h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">Buat tautan publik dengan kontrol akses</p>
             </div>
           </div>
           <button
@@ -226,7 +200,11 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
           </button>
         </div>
 
-        <div className="p-5 space-y-5 max-h-[80vh] overflow-y-auto">
+        <div className="min-h-0 p-5 space-y-5 overflow-y-auto">
+          {loading && <p role="status" className="text-xs text-zinc-500">Memuat izin berbagi…</p>}
+          {loadError && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200">
+            {loadError}<button type="button" onClick={() => void loadShares()} className="font-semibold underline">Coba lagi</button>
+          </div>}
           {/* Tab Switcher: Internal Family Share vs Public Link */}
           <div className="grid grid-cols-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-1 text-xs font-medium">
             <button
@@ -286,7 +264,7 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
                         </div>
                         <button
                           type="button"
-                          onClick={() => void handleDeleteInternal(is.id)}
+                          onClick={() => setRevokeTarget({ kind: 'internal', share: is })}
                           aria-label="Cabut akses anggota"
                           className="p-1.5 rounded text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
                         >
@@ -305,13 +283,16 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
                   </label>
                   <select
                     id="internal-recipient"
+                    required
+                    disabled={loading || Boolean(loadError) || submittingInternal}
                     value={targetRecipient}
                     onChange={(e) => setTargetRecipient(e.target.value)}
                     className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm"
                   >
-                    <option value="__FAMILY__">Semua Anggota Keluarga (Family-Wide)</option>
+                    <option value="" disabled>Pilih penerima…</option>
+                    <option value="__FAMILY__">Semua anggota keluarga</option>
                     {members.map((m) => (
-                      <option key={m.id} value={m.username}>
+                      <option key={m.id} value={m.id}>
                         {m.displayName} (@{m.username})
                       </option>
                     ))}
@@ -355,7 +336,7 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
                   </button>
                   <button
                     type="submit"
-                    disabled={submittingInternal}
+                    disabled={submittingInternal || loading || Boolean(loadError) || !targetRecipient}
                     className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-sm font-medium"
                   >
                     {submittingInternal ? 'Menyimpan...' : 'Bagikan ke Anggota'}
@@ -390,7 +371,7 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleDelete(sh.id)}
+                          onClick={() => setRevokeTarget({ kind: 'public', share: sh })}
                           aria-label="Cabut tautan"
                           title="Cabut Tautan"
                           className="p-1.5 rounded text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
@@ -543,6 +524,11 @@ export function ShareModal({ node, onClose, onChanged }: ShareModalProps) {
           )}
         </div>
       </div>
+      {revokeTarget && <RevokeShareDialog target={revokeTarget} onCancel={() => setRevokeTarget(null)} onRevoked={() => {
+        setRevokeTarget(null);
+        void loadShares();
+        onChanged();
+      }} />}
     </div>
   );
 }

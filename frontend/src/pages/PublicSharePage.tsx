@@ -20,6 +20,11 @@ import { formatBytes, formatDateTime, formatShortDate } from '../utils/format';
 
 export function PublicSharePage() {
   const { token = '' } = useParams();
+  const [params] = useSearchParams();
+  return <PublicShareView key={JSON.stringify([token, params.get('folder')])} token={token} />;
+}
+
+function PublicShareView({ token }: { token: string }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const folderId = searchParams.get('folder') || null;
   const { resolved, cycleTheme } = useTheme();
@@ -110,12 +115,16 @@ export function PublicSharePage() {
 
       <main className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-8 flex flex-col">
         {loading ? (
-          <div className="py-20 text-center text-sm text-zinc-500">Memuat tautan berbagi...</div>
+          <div role="status" className="py-20 text-center text-sm text-zinc-500">Memuat tautan berbagi...</div>
         ) : fatalError ? (
           <div className="my-auto mx-auto w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-8 text-center space-y-3">
             <AlertCircle className="w-10 h-10 text-rose-500 mx-auto" />
             <h1 className="text-base font-semibold">Tautan Tidak Dapat Diakses</h1>
             <p className="text-xs text-zinc-500 leading-relaxed">{fatalError}</p>
+            <div className="flex flex-wrap items-center justify-center gap-3 text-sm">
+              <button type="button" onClick={() => void loadShare()} className="rounded-lg border px-3 py-2 font-medium">Coba lagi</button>
+              {folderId && <button type="button" onClick={() => setSearchParams({})} className="text-sky-700 underline dark:text-sky-400">Kembali ke tautan utama</button>}
+            </div>
           </div>
         ) : content?.requiresPassword ? (
           /* Password Gate */
@@ -129,7 +138,7 @@ export function PublicSharePage() {
             </div>
 
             {unlockError && (
-              <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 p-2.5 text-xs text-rose-600 dark:text-rose-300 text-center">
+              <div role="alert" className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 p-2.5 text-xs text-rose-600 dark:text-rose-300 text-center">
                 {unlockError}
               </div>
             )}
@@ -221,12 +230,14 @@ export function PublicSharePage() {
               <div>
                 <div className="flex items-center flex-wrap gap-1 text-sm">
                   {(content?.breadcrumbs || []).map((b, idx) => (
-                    <div key={b.id} className="inline-flex items-center gap-1">
+                    <div key={b.id} className="inline-flex min-w-0 max-w-full items-center gap-1">
                       {idx > 0 && <ChevronRight className="w-4 h-4 text-zinc-400" />}
                       <button
                         type="button"
                         onClick={() => navigateFolder(b.id)}
-                        className={`px-2 py-1 rounded-lg hover:bg-zinc-200/70 dark:hover:bg-zinc-800 ${
+                        title={b.name}
+                        aria-current={idx === (content?.breadcrumbs?.length || 1) - 1 ? 'page' : undefined}
+                        className={`truncate px-2 py-1 rounded-lg hover:bg-zinc-200/70 dark:hover:bg-zinc-800 ${
                           idx === (content?.breadcrumbs?.length || 1) - 1 ? 'font-bold' : 'text-zinc-500'
                         }`}
                       >

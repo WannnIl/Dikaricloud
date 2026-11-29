@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Navigate, useSearchParams } from 'react-router-dom';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Navigate, useLocation, useSearchParams } from 'react-router-dom';
 import { AlertCircle, CheckCircle2, Cloud, Eye, EyeOff, Lock, Mail, Moon, Sun, Ticket, User, UserPlus } from 'lucide-react';
 import { ApiRequestError, authApi } from '../api/client';
 import { useAuth } from '../contexts/AuthContext';
@@ -7,9 +7,27 @@ import { useTheme } from '../contexts/ThemeContext';
 import type { InvitePublicInfo } from '../types/api';
 import { formatDateTime, formatQuota } from '../utils/format';
 
+function RetryNotice({ deadline, message }: { deadline: number; message: string }) {
+  const [now, setNow] = useState(Date.now);
+  const seconds = Math.max(0, Math.ceil((deadline - now) / 1000));
+  const waiting = seconds > 0;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [waiting]);
+
+  return <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+    <p role="status">{waiting ? message : 'Waktu tunggu selesai. Silakan coba lagi.'}</p>
+    {waiting && <p className="mt-1 text-xs">Coba lagi pukul {new Date(deadline).toLocaleTimeString('id-ID')}.
+      {' '}<span role="timer" className="tabular-nums">Sisa {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}.</span></p>}
+  </div>;
+}
+
 export function LoginPage() {
   const { user, isLoading, login, registerWithInvite } = useAuth();
   const { resolved, cycleTheme } = useTheme();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const initialInvite = (searchParams.get('invite') || '').trim();
 
@@ -25,6 +43,7 @@ export function LoginPage() {
   const [inviteCode, setInviteCode] = useState(initialInvite);
   const [inviteInfo, setInviteInfo] = useState<InvitePublicInfo | null>(null);
   const [checkingInvite, setCheckingInvite] = useState(false);
+  const inviteVersion = useRef(0);
   const [regUsername, setRegUsername] = useState('');
   const [regDisplayName, setRegDisplayName] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -33,23 +52,27 @@ export function LoginPage() {
   const [showPwd, setShowPwd] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [retry, setRetry] = useState<{ deadline: number; message: string; identifier: string | null; mode: typeof mode } | null>(null);
 
   const verifyInviteCode = async (code: string) => {
+    const version = ++inviteVersion.current;
     const trimmed = code.trim();
     if (!trimmed) {
       setInviteInfo(null);
+      setCheckingInvite(false);
       return;
     }
     setCheckingInvite(true);
     setErrorMsg(null);
+    setInviteInfo(null);
     try {
       const info = await authApi.getInvite(trimmed);
-      setInviteInfo(info);
+      if (version === inviteVersion.current) setInviteInfo(info);
     } catch (err) {
-      setInviteInfo(null);
+      if (version !== inviteVersion.current) return;
       setErrorMsg(err instanceof ApiRequestError ? err.message : 'Kode undangan tidak valid atau kedaluwarsa.');
     } finally {
-      setCheckingInvite(false);
+      if (version === inviteVersion.current) setCheckingInvite(false);
     }
   };
 
@@ -59,15 +82,21 @@ export function LoginPage() {
       setInviteCode(initialInvite);
       void verifyInviteCode(initialInvite);
     }
+    return () => { inviteVersion.current++; };
   }, [initialInvite]);
 
   if (!isLoading && user) {
-    return <Navigate to="/drive" replace />;
+    const destination: unknown = location.state?.returnTo;
+    const returnTo = typeof destination === 'string' && /^\/(drive|trash|shared|shares|admin)(?:[?#].*)?$/.test(destination)
+      ? destination : '/drive';
+    return <Navigate to={returnTo} replace />;
   }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg(null);
+    setRetry(null);
     setSubmitting(true);
     try {
       if (mode === 'register') {
@@ -86,8 +115,13 @@ export function LoginPage() {
       }
     } catch (err) {
       if (err instanceof ApiRequestError) {
-        if (err.status === 429 && err.retryAfterSec) {
-          setErrorMsg(`${err.message} (Coba lagi dalam ${err.retryAfterSec} detik)`);
+        if ((err.status === 429 || err.code === 'ACCOUNT_LOCKED') && err.retryAfterSec !== undefined && Number.isFinite(err.retryAfterSec)) {
+          setRetry({
+            deadline: Date.now() + err.retryAfterSec * 1000,
+            identifier: err.code === 'ACCOUNT_LOCKED' ? identifier.trim() : null,
+            message: err.code === 'ACCOUNT_LOCKED' ? 'Akun dikunci sementara setelah beberapa percobaan masuk gagal. Admin dapat membuka kunci lebih awal.' : err.message,
+            mode,
+          });
         } else {
           setErrorMsg(err.message);
         }
@@ -100,7 +134,7 @@ export function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center p-4 bg-zinc-50 dark:bg-zinc-950 relative">
+    <div className="min-h-dvh flex flex-col items-center justify-center px-4 pb-6 pt-16 bg-zinc-50 dark:bg-zinc-950 relative">
       <button
         type="button"
         onClick={cycleTheme}
@@ -121,12 +155,14 @@ export function LoginPage() {
             </h1>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
               {mode === 'register'
-                ? 'Buat akun pribadi dengan ruang penyimpanan terenkripsi & privat'
-                : 'Self-Hosted Personal Cloud Storage'}
+                ? 'Daftar menggunakan kode undangan keluarga.'
+                : 'Masuk untuk membuka Drive Anda.'}
             </p>
           </div>
         </div>
 
+        {retry && mode === retry.mode && (retry.identifier === null || identifier.trim() === retry.identifier) &&
+          <RetryNotice key={retry.deadline} deadline={retry.deadline} message={retry.message} />}
         {errorMsg && (
           <div
             role="alert"
@@ -137,7 +173,8 @@ export function LoginPage() {
           </div>
         )}
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+        <form onSubmit={(e) => void handleSubmit(e)} aria-busy={submitting}>
+          <fieldset disabled={submitting} className="min-w-0 space-y-4">
           {mode === 'register' ? (
             <>
               <div>
@@ -153,8 +190,11 @@ export function LoginPage() {
                       required
                       value={inviteCode}
                       onChange={(e) => {
+                        inviteVersion.current++;
                         setInviteCode(e.target.value.toUpperCase());
                         setInviteInfo(null);
+                        setCheckingInvite(false);
+                        setErrorMsg(null);
                       }}
                       placeholder="FAM-XXXX-YYYY"
                       className="w-full pl-9 pr-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-sky-500"
@@ -166,7 +206,7 @@ export function LoginPage() {
                     onClick={() => void verifyInviteCode(inviteCode)}
                     className="px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
                   >
-                    {checkingInvite ? '...' : 'Cek'}
+                    {checkingInvite ? 'Memeriksa…' : 'Cek'}
                   </button>
                 </div>
               </div>
@@ -186,7 +226,7 @@ export function LoginPage() {
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 <div>
                   <label htmlFor="reg-username" className="block text-xs font-medium mb-1">
                     Username
@@ -196,6 +236,8 @@ export function LoginPage() {
                     type="text"
                     required
                     minLength={3}
+                    maxLength={40}
+                    autoComplete="username"
                     value={regUsername}
                     onChange={(e) => setRegUsername(e.target.value)}
                     placeholder="siti"
@@ -204,12 +246,12 @@ export function LoginPage() {
                 </div>
                 <div>
                   <label htmlFor="reg-display" className="block text-xs font-medium mb-1">
-                    Nama Lengkap
+                    Nama lengkap (opsional)
                   </label>
                   <input
                     id="reg-display"
                     type="text"
-                    required
+                    autoComplete="name"
                     value={regDisplayName}
                     onChange={(e) => setRegDisplayName(e.target.value)}
                     placeholder="Siti Aminah"
@@ -228,6 +270,7 @@ export function LoginPage() {
                     id="reg-email"
                     type="email"
                     required
+                    autoComplete="email"
                     value={regEmail}
                     onChange={(e) => setRegEmail(e.target.value)}
                     placeholder="siti@keluarga.local"
@@ -325,6 +368,7 @@ export function LoginPage() {
                 <input
                   id="login-totp"
                   type="text"
+                  autoComplete="one-time-code"
                   required
                   autoFocus
                   value={totpCode}
@@ -335,6 +379,7 @@ export function LoginPage() {
               </div>
               <button
                 type="button"
+                disabled={submitting}
                 onClick={() => {
                   setNeedsTwoFactor(false);
                   setTotpCode('');
@@ -349,7 +394,7 @@ export function LoginPage() {
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || (mode === 'register' && checkingInvite)}
             className="w-full py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-sm font-medium transition flex items-center justify-center gap-1.5"
           >
             {mode === 'register' ? (
@@ -365,16 +410,20 @@ export function LoginPage() {
               'Masuk'
             )}
           </button>
+          </fieldset>
         </form>
 
         <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 text-center">
           {mode === 'login' ? (
             <button
               type="button"
+              disabled={submitting}
               onClick={() => {
                 setMode('register');
                 setErrorMsg(null);
                 setNeedsTwoFactor(false);
+                setShowPwd(false);
+                setTotpCode('');
               }}
               className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline inline-flex items-center gap-1"
             >
@@ -383,9 +432,13 @@ export function LoginPage() {
           ) : (
             <button
               type="button"
+              disabled={submitting}
               onClick={() => {
+                inviteVersion.current++;
+                setCheckingInvite(false);
                 setMode('login');
                 setErrorMsg(null);
+                setShowPwd(false);
               }}
               className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
             >

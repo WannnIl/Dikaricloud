@@ -150,6 +150,14 @@ func (h *Handler) Cancel(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) writeErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errInvalidBatch):
+		response.BadRequest(w, "INVALID_BATCH", err.Error())
+	case errors.Is(err, errBatchLimit):
+		response.Error(w, http.StatusRequestEntityTooLarge, "BATCH_TOO_LARGE", err.Error(), nil)
+	case errors.Is(err, nodes.ErrNotAFolder):
+		response.ValidationError(w, err.Error(), nil)
+	case errors.Is(err, nodes.ErrNameConflict):
+		response.Conflict(w, "NAME_CONFLICT", err.Error())
 	case errors.Is(err, ErrUploadNotFound), errors.Is(err, nodes.ErrNodeNotFound):
 		response.NotFound(w, err.Error())
 	case errors.Is(err, nodes.ErrQuotaExceeded):

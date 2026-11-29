@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import { authApi, setUnauthorizedListener } from '../api/client';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ApiRequestError, authApi, setUnauthorizedListener } from '../api/client';
 import type { StoragePoolInfo, User } from '../types/api';
 
 interface AuthContextValue {
@@ -27,29 +27,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [storagePool, setStoragePool] = useState<StoragePoolInfo | null>(null);
   const [chunkSizeBytes, setChunkSizeBytes] = useState<number>(DEFAULT_CHUNK_BYTES);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const requestVersion = useRef(0);
+  const clearSession = useCallback(() => {
+    requestVersion.current++;
+    setUser(null);
+    setStoragePool(null);
+    setChunkSizeBytes(DEFAULT_CHUNK_BYTES);
+  }, []);
 
   const refreshUser = useCallback(async () => {
+    const version = ++requestVersion.current;
     try {
       const res = await authApi.me();
+      if (version !== requestVersion.current) return;
       setUser(res.user);
       setStoragePool(res.storagePool || null);
       if (res.chunkSizeBytes > 0) {
         setChunkSizeBytes(res.chunkSizeBytes);
       }
-    } catch {
-      setUser(null);
-      setStoragePool(null);
+    } catch (err) {
+      if (version === requestVersion.current && err instanceof ApiRequestError && err.status === 401) clearSession();
     }
-  }, []);
+  }, [clearSession]);
 
   useEffect(() => {
-    setUnauthorizedListener(() => {
-      setUser(null);
-      setStoragePool(null);
-    });
+    setUnauthorizedListener(clearSession);
     refreshUser().finally(() => setIsLoading(false));
     return () => setUnauthorizedListener(null);
-  }, [refreshUser]);
+  }, [clearSession, refreshUser]);
 
   const login = async (identifier: string, password: string, totpCode?: string) => {
     const res = await authApi.login(identifier, password, totpCode);
@@ -80,10 +85,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = async () => {
     try {
       await authApi.logout();
-    } finally {
-      setUser(null);
-      setStoragePool(null);
+    } catch (err) {
+      if (!(err instanceof ApiRequestError && err.status === 401)) throw err;
     }
+    clearSession();
   };
 
   return (

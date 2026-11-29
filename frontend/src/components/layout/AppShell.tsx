@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from 'react';
-import { NavLink } from 'react-router-dom';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { NavLink, useLocation } from 'react-router-dom';
 import {
   Cloud,
   HardDrive,
@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
+import { useToast } from '../../contexts/ToastContext';
 import { formatBytes, formatQuota } from '../../utils/format';
 import { UploadQueueDrawer } from '../uploads/UploadQueueDrawer';
 import { AccountSecurityModal } from './AccountSecurityModal';
@@ -23,25 +24,53 @@ import { AccountSecurityModal } from './AccountSecurityModal';
 export function AppShell({ children }: { children: ReactNode }) {
   const { user, storagePool, logout } = useAuth();
   const { resolved, cycleTheme } = useTheme();
+  const { showToast } = useToast();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
+  const drawerRef = useRef<HTMLDialogElement>(null);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const { pathname } = useLocation();
+
+  useLayoutEffect(() => {
+    const drawer = drawerRef.current;
+    if (!mobileOpen || !drawer) return;
+    drawer.showModal();
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const desktop = window.matchMedia('(min-width: 64rem)');
+    const closeOnDesktop = () => {
+      if (desktop.matches) setMobileOpen(false);
+    };
+    desktop.addEventListener('change', closeOnDesktop);
+    closeOnDesktop();
+    return () => {
+      desktop.removeEventListener('change', closeOnDesktop);
+      document.body.style.overflow = previousOverflow;
+      drawer.close();
+      if (!desktop.matches) menuButtonRef.current?.focus({ preventScroll: true });
+    };
+  }, [mobileOpen]);
+
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [pathname]);
+
+  const openSecurity = () => {
+    setMobileOpen(false);
+    setSecurityOpen(true);
+  };
 
   if (!user) return null;
 
   const isPersonalQuota =
     user.quotaBytes > 0 &&
     (!storagePool || storagePool.diskTotalBytes === 0 || user.quotaBytes < storagePool.diskTotalBytes);
-  const poolTotal = isPersonalQuota
-    ? user.quotaBytes
-    : storagePool && storagePool.diskTotalBytes > 0
-      ? storagePool.diskTotalBytes
-      : 1;
-  const selfPct = storagePool
-    ? Math.min(100, Math.max(storagePool.userUsedBytes > 0 ? 1 : 0, (storagePool.userUsedBytes / poolTotal) * 100))
-    : Math.min(100, Math.max(user.usedBytes > 0 ? 1 : 0, (user.usedBytes / poolTotal) * 100));
+  const poolTotal = isPersonalQuota ? user.quotaBytes : storagePool?.diskTotalBytes ?? 0;
+  const selfUsed = storagePool?.userUsedBytes ?? user.usedBytes;
+  const selfPct = poolTotal > 0 ? Math.min(100, selfUsed / poolTotal * 100) : 0;
   const othersPct =
-    !isPersonalQuota && storagePool
-      ? Math.min(100 - selfPct, Math.max(storagePool.otherMembersBytes > 0 ? 1 : 0, (storagePool.otherMembersBytes / poolTotal) * 100))
+    !isPersonalQuota && storagePool && poolTotal > 0
+      ? Math.min(100 - selfPct, storagePool.otherMembersBytes / poolTotal * 100)
       : 0;
 
   const navItems = [
@@ -53,9 +82,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   ];
 
   const renderSidebarContent = () => (
-    <div className="flex flex-col h-full bg-white dark:bg-zinc-900 border-r border-zinc-200 dark:border-zinc-800">
+    <div className="flex h-full flex-col overflow-y-auto overscroll-contain bg-white dark:bg-zinc-900 border-r border-zinc-200 dark:border-zinc-800">
       {/* Brand */}
-      <div className="flex items-center justify-between px-5 h-15 border-b border-zinc-200 dark:border-zinc-800">
+      <div className="flex shrink-0 items-center justify-between px-5 h-15 border-b border-zinc-200 dark:border-zinc-800">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-lg bg-sky-600 flex items-center justify-center text-white">
             <Cloud className="w-5 h-5" />
@@ -69,14 +98,14 @@ export function AppShell({ children }: { children: ReactNode }) {
           type="button"
           onClick={() => setMobileOpen(false)}
           aria-label="Tutup menu"
-          className="lg:hidden p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          className="lg:hidden grid size-11 place-items-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
       {/* Navigation */}
-      <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Menu utama">
+      <nav className="grow shrink-0 p-3 space-y-1" aria-label="Menu utama">
         {navItems.map((item) => {
           const Icon = item.icon;
           return (
@@ -99,34 +128,34 @@ export function AppShell({ children }: { children: ReactNode }) {
         })}
       </nav>
 
-      {/* Google One Style Shared Family Storage Pool Meter */}
+      {/* Storage usage */}
       <div className="px-4 py-3.5 mx-3 mb-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/70 border border-zinc-200/80 dark:border-zinc-800 space-y-2">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-medium text-zinc-700 dark:text-zinc-300">Pool Penyimpanan</span>
+          <span className="font-medium text-zinc-700 dark:text-zinc-300">Penyimpanan</span>
           <span className="text-[10px] text-zinc-500">
-            {user.quotaBytes > 0 ? `Batas: ${formatQuota(user.quotaBytes)}` : 'Pool Bersama'}
+            {user.quotaBytes > 0 ? `Batas: ${formatQuota(user.quotaBytes)}` : 'Bersama'}
           </span>
         </div>
 
-        <div className="h-2 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden flex">
+        {poolTotal > 0 && <div aria-hidden="true" className="h-2 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden flex">
           <div
             className="h-full bg-sky-600 transition-all duration-300"
             style={{ width: `${selfPct}%` }}
-            title={`Anda: ${formatBytes(user.usedBytes)}`}
+            title={`Anda: ${formatBytes(selfUsed)}`}
           />
           <div
             className="h-full bg-amber-500/85 transition-all duration-300"
             style={{ width: `${othersPct}%` }}
             title={`Anggota lain: ${formatBytes(storagePool?.otherMembersBytes || 0)}`}
           />
-        </div>
+        </div>}
 
         <div className="space-y-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-sky-600" /> Anda
             </span>
-            <span className="font-medium text-zinc-800 dark:text-zinc-200">{formatBytes(user.usedBytes)}</span>
+            <span className="font-medium text-zinc-800 dark:text-zinc-200">{formatBytes(selfUsed)}</span>
           </div>
           {!isPersonalQuota && storagePool && storagePool.otherMembersBytes > 0 && (
             <div className="flex items-center justify-between">
@@ -154,7 +183,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
 
       {/* User & Theme Controls */}
-      <div className="p-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
+      <div className="p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-zinc-200 dark:border-zinc-800 space-y-2">
         <div className="flex items-center justify-between gap-2 px-2 py-1">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
@@ -180,7 +209,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </button>
             <button
               type="button"
-              onClick={() => setSecurityOpen(true)}
+              onClick={openSecurity}
               aria-label="Keamanan akun dan sesi"
               title="Keamanan & Sesi"
               className="p-2 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800"
@@ -189,7 +218,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </button>
             <button
               type="button"
-              onClick={() => void logout()}
+              onClick={() => void logout().catch(() => showToast('error', 'Gagal keluar dari akun. Periksa koneksi lalu coba lagi.'))}
               aria-label="Keluar dari akun"
               title="Logout"
               className="p-2 rounded-lg text-zinc-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
@@ -203,15 +232,22 @@ export function AppShell({ children }: { children: ReactNode }) {
   );
 
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row bg-zinc-50 dark:bg-zinc-950">
+    <div className="min-h-dvh flex flex-col lg:flex-row bg-zinc-50 dark:bg-zinc-950">
+      <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-sky-700 focus:px-4 focus:py-2 focus:text-white">
+        Langsung ke konten utama
+      </a>
       {/* Mobile Header */}
       <header className="lg:hidden sticky top-0 z-30 flex items-center justify-between px-4 h-14 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
         <div className="flex items-center gap-2.5">
           <button
             type="button"
+            ref={menuButtonRef}
             onClick={() => setMobileOpen(true)}
             aria-label="Buka navigasi"
-            className="p-2 -ml-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            aria-haspopup="dialog"
+            aria-expanded={mobileOpen}
+            aria-controls={mobileOpen ? 'mobile-navigation' : undefined}
+            className="grid size-11 -ml-2 place-items-center rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <Menu className="w-5 h-5" />
           </button>
@@ -227,15 +263,15 @@ export function AppShell({ children }: { children: ReactNode }) {
             type="button"
             onClick={cycleTheme}
             aria-label="Ubah tema"
-            className="p-2 rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="grid size-11 place-items-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
           <button
             type="button"
-            onClick={() => setSecurityOpen(true)}
+            onClick={openSecurity}
             aria-label="Pengaturan keamanan"
-            className="p-2 rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="grid size-11 place-items-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <Settings className="w-4 h-4" />
           </button>
@@ -243,21 +279,27 @@ export function AppShell({ children }: { children: ReactNode }) {
       </header>
 
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 h-screen sticky top-0">{renderSidebarContent()}</aside>
+      <aside className="hidden lg:block w-64 shrink-0 h-dvh sticky top-0">{renderSidebarContent()}</aside>
 
       {/* Mobile Drawer */}
       {mobileOpen && (
-        <div className="lg:hidden fixed inset-0 z-40 flex">
-          <div className="fixed inset-0 bg-zinc-950/60" onClick={() => setMobileOpen(false)} />
-          <div className="relative z-10 w-72 max-w-[85vw] h-full">{renderSidebarContent()}</div>
-        </div>
+        <dialog
+          ref={drawerRef}
+          id="mobile-navigation"
+          aria-label="Navigasi Dikaricloud"
+          className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none bg-transparent text-inherit backdrop:bg-zinc-950/60"
+          onCancel={(event) => { event.preventDefault(); setMobileOpen(false); }}
+          onClick={(event) => { if (event.target === event.currentTarget) setMobileOpen(false); }}
+        >
+          <div className="h-full w-72 max-w-[85vw] shadow-xl">{renderSidebarContent()}</div>
+        </dialog>
       )}
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 flex flex-col">{children}</main>
+      <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 flex flex-col scroll-mt-14 lg:scroll-mt-0">{children}</main>
 
       <UploadQueueDrawer />
-      <AccountSecurityModal isOpen={securityOpen} onClose={() => setSecurityOpen(false)} />
+      {securityOpen && <AccountSecurityModal onClose={() => setSecurityOpen(false)} />}
     </div>
   );
 }
