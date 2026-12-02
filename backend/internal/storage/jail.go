@@ -122,6 +122,15 @@ func ResolveUserTrash(dataDir, userID, trashKey string) (string, error) {
 	return resolveInsideJail(root, trashKey)
 }
 
+// ResolveUserTrashPath resolves a relative path (root trash ID or nested child under it) inside /data/users/{userID}/trash.
+func ResolveUserTrashPath(dataDir, userID, relTrashPath string) (string, error) {
+	if strings.TrimSpace(userID) == "" || strings.ContainsAny(userID, `/\`) || strings.Contains(userID, "..") {
+		return "", ErrPathTraversal
+	}
+	root := filepath.Join(dataDir, "users", userID, "trash")
+	return resolveInsideJail(root, relTrashPath)
+}
+
 func resolveInsideJail(jailRoot, relPath string) (string, error) {
 	absRoot, err := filepath.Abs(jailRoot)
 	if err != nil {
@@ -262,20 +271,29 @@ func copySingleFile(src, dst string) error {
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	// Build a new inode before publishing. The destination may be a hard link
+	// shared with another user's logical file, including during rollback.
+	out, err := os.CreateTemp(filepath.Dir(dst), ".copy-*")
 	if err != nil {
+		return err
+	}
+	temp := out.Name()
+	defer os.Remove(temp)
+	defer out.Close()
+	if err := out.Chmod(0o640); err != nil {
 		return err
 	}
 	buf := make([]byte, 256*1024)
 	if _, err := io.CopyBuffer(out, in, buf); err != nil {
-		_ = out.Close()
 		return err
 	}
 	if err := out.Sync(); err != nil {
-		_ = out.Close()
 		return err
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temp, dst)
 }
 
 // ComputeFileSHA256 computes a streaming SHA-256 hex digest using a bounded 128 KiB buffer.

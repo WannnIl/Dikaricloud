@@ -1812,4 +1812,57 @@ func TestTrashRestoreParentPreservesIndependentlyTrashedChildren(t *testing.T) {
 	}
 }
 
+func TestPublicShareFolderIDNotAFolderReturns422(t *testing.T) {
+	app, _ := setupTestApp(t)
+	ts := httptest.NewServer(app.Router())
+	defer ts.Close()
 
+	client := &http.Client{}
+	loginResp, loginBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]any{
+		"identifier": "admin",
+		"password":   "AdminStrongPass123!",
+	}, map[string]string{
+		"X-Requested-With": "DikaricloudMobile",
+		"X-Forwarded-For":  "10.60.0.13",
+	})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
+	}
+	token, _ := loginBody["data"].(map[string]any)["token"].(string)
+	headers := map[string]string{
+		"Authorization":    "Bearer " + token,
+		"X-Requested-With": "DikaricloudMobile",
+	}
+
+	_, folderResp := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/folders", map[string]any{
+		"parentId": nil,
+		"name":     "SharedRoot",
+	}, headers)
+	folderID := folderResp["data"].(map[string]any)["id"].(string)
+
+	_, fileResp := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
+		"parentId": folderID,
+		"name":     "inside.txt",
+		"content":  "hello",
+	}, headers)
+	fileID := fileResp["data"].(map[string]any)["id"].(string)
+
+	shareResp, shareBody := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/shares", map[string]any{
+		"nodeId":     folderID,
+		"permission": "ALLOW_DOWNLOAD",
+	}, headers)
+	if shareResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create share failed: %d %v", shareResp.StatusCode, shareBody)
+	}
+	shareToken := shareBody["data"].(map[string]any)["token"].(string)
+
+	guestClient := &http.Client{}
+	resp, body := doJSON(t, guestClient, http.MethodGet, ts.URL+"/api/v1/public/shares/"+shareToken+"?folderId="+fileID, nil, nil)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 VALIDATION_ERROR for file folderId, got %d %v", resp.StatusCode, body)
+	}
+	errMap, _ := body["error"].(map[string]any)
+	if errMap["code"] != "VALIDATION_ERROR" {
+		t.Fatalf("expected error.code=VALIDATION_ERROR, got %v", body)
+	}
+}

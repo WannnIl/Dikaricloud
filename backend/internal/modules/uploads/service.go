@@ -19,6 +19,7 @@ import (
 	"dikaricloud/backend/internal/media"
 	"dikaricloud/backend/internal/modules/nodes"
 	"dikaricloud/backend/internal/pkg/id"
+	"dikaricloud/backend/internal/pkg/streamblock"
 	"dikaricloud/backend/internal/storage"
 )
 
@@ -343,17 +344,24 @@ func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunk
 }
 
 func (s *Service) CompleteUpload(ctx context.Context, userID, uploadID, conflictPolicy string) (*nodes.Node, error) {
+	return s.completeUpload(ctx, userID, uploadID, conflictPolicy, nil)
+}
+
+func (s *Service) completeUpload(ctx context.Context, userID, uploadID, conflictPolicy string, condition *syncCondition) (*nodes.Node, error) {
 	mu := s.lockFor(uploadID)
 	mu.Lock()
 	defer mu.Unlock()
 
 	rec, err := s.loadSession(ctx, userID, uploadID)
 	if errors.Is(err, ErrUploadNotFound) {
-		var nodeID string
+		var nodeID, fingerprint string
 		retryErr := s.db.QueryRowContext(ctx,
-			"SELECT node_id FROM upload_receipts WHERE user_id=? AND request_key=?", userID, "chunk-"+uploadID).Scan(&nodeID)
+			"SELECT node_id, fingerprint FROM upload_receipts WHERE user_id=? AND request_key=?", userID, "chunk-"+uploadID).Scan(&nodeID, &fingerprint)
 		if retryErr == nil {
-			return s.nodesSvc.GetActiveNode(ctx, userID, nodeID)
+			if condition != nil && condition.fingerprint() != fingerprint {
+				return nil, errSyncConflict
+			}
+			return s.completedNode(ctx, userID, nodeID, condition)
 		}
 		if !errors.Is(retryErr, sql.ErrNoRows) {
 			return nil, retryErr
@@ -369,12 +377,33 @@ func (s *Service) CompleteUpload(ctx context.Context, userID, uploadID, conflict
 	if err != nil || info.Size() != rec.totalSize {
 		return nil, ErrUploadIncomplete
 	}
-	shaHex, err := storage.ComputeFileSHA256(rec.tempPath)
+	var shaHex string
+	var blocks []byte
+	if rec.totalSize >= streamblock.Threshold {
+		f, openErr := os.Open(rec.tempPath)
+		if openErr != nil {
+			return nil, openErr
+		}
+		shaHex, blocks, err = streamblock.Index(ctx, f)
+		err = errors.Join(err, f.Close())
+	} else {
+		shaHex, err = storage.ComputeFileSHA256(rec.tempPath)
+	}
 	if err != nil {
 		return nil, err
 	}
+	if condition != nil && condition.SHA256 != shaHex {
+		return nil, errSyncDigest
+	}
 	mime, ext := storage.DetectMimeAndExt(rec.tempPath, rec.fileName)
 	file := stagedFile{Size: rec.totalSize, tempPath: rec.tempPath, sha256: shaHex, mime: mime, ext: ext}
+	if s.cfg.SmartDedupEnabled {
+		file.prepared, err = storage.PrepareDedup(ctx, s.db, s.cfg.DataDir, shaHex, rec.totalSize)
+		if err != nil {
+			return nil, err
+		}
+		defer file.prepared.Close()
+	}
 
 	p, err := s.beginPublish(ctx, userID)
 	if err != nil {
@@ -384,6 +413,13 @@ func (s *Service) CompleteUpload(ctx context.Context, userID, uploadID, conflict
 	parent, err := p.parent(rec.targetParentID)
 	if err != nil {
 		return nil, err
+	}
+	fingerprint := ""
+	if condition != nil {
+		if err := condition.check(p, parent, rec.fileName); err != nil {
+			return nil, err
+		}
+		fingerprint = condition.fingerprint()
 	}
 	// Convert this session's existing reservation into actual usage in the same transaction.
 	res, err := p.tx.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id=? AND user_id=?", uploadID, userID)
@@ -409,7 +445,12 @@ func (s *Service) CompleteUpload(ctx context.Context, userID, uploadID, conflict
 			return nil, err
 		}
 	}
-	if err := p.remember("chunk-"+uploadID, "", nodeID); err != nil {
+	if len(blocks) > 0 {
+		if err := streamblock.Save(ctx, p.tx, nodeID, shaHex, blocks); err != nil {
+			return nil, err
+		}
+	}
+	if err := p.remember("chunk-"+uploadID, fingerprint, nodeID); err != nil {
 		return nil, err
 	}
 	if err := p.commit(); err != nil {
@@ -418,7 +459,7 @@ func (s *Service) CompleteUpload(ctx context.Context, userID, uploadID, conflict
 	if backup != "" {
 		_ = os.Remove(backup)
 	}
-	return s.nodesSvc.GetActiveNode(ctx, userID, nodeID)
+	return s.completedNode(ctx, userID, nodeID, condition)
 }
 
 func (s *Service) CancelUpload(ctx context.Context, userID, uploadID string) (bool, error) {

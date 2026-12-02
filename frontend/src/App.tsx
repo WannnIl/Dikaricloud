@@ -1,11 +1,12 @@
 import { Component, lazy, Suspense, type ReactNode } from 'react';
-import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useSearchParams } from 'react-router-dom';
 import { AppShell } from './components/layout/AppShell';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { ToastProvider } from './contexts/ToastContext';
 import { UploadProvider } from './contexts/UploadContext';
 import { DrivePage } from './pages/DrivePage';
+import { DriveVideoPage } from './pages/DriveVideoPage';
 import { LoginPage } from './pages/LoginPage';
 import { PublicSharePage } from './pages/PublicSharePage';
 import { SharedWithMePage } from './pages/SharedWithMePage';
@@ -19,8 +20,8 @@ function ProtectedRoutes() {
   const location = useLocation();
   if (isLoading) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 text-xs text-zinc-500">
-        Memuat sesi Dikaricloud...
+      <div className="min-h-screen flex items-center justify-center bg-[var(--paper)] text-sm text-[var(--muted)]">
+        Memuat sesi Dikaricloud…
       </div>
     );
   }
@@ -40,9 +41,15 @@ class AdminPageBoundary extends Component<{ children: ReactNode }, { failed: boo
   render() {
     if (!this.state.failed) return this.props.children;
     return <div role="alert" className="p-6 text-sm">
-      Panel admin gagal ditampilkan. <button type="button" onClick={() => window.location.reload()} className="font-semibold text-sky-700 underline dark:text-sky-400">Muat ulang halaman</button>
+      Panel admin gagal ditampilkan. <button type="button" onClick={() => window.location.reload()} className="font-semibold text-[var(--accent-text)] underline">Muat ulang halaman</button>
     </div>;
   }
+}
+
+function DriveRoute() {
+  const [params] = useSearchParams();
+  const id = params.get('video');
+  return id ? <DriveVideoPage key={id} id={id} /> : <DrivePage />;
 }
 
 function AdminRoute() {
@@ -50,7 +57,7 @@ function AdminRoute() {
   if (!user || user.role !== 'ADMIN') {
     return <Navigate to="/drive" replace />;
   }
-  return <AdminPageBoundary><Suspense fallback={<p role="status" className="p-6 text-sm">Memuat panel admin…</p>}>
+  return <AdminPageBoundary><Suspense fallback={<p role="status" className="p-6 text-sm text-[var(--muted)]">Memuat panel admin…</p>}>
     <AdminPage />
   </Suspense></AdminPageBoundary>;
 }
@@ -72,7 +79,7 @@ export function App() {
                 <Route path="/s/:token" element={<PublicSharePage />} />
 
                 <Route element={<ProtectedRoutes />}>
-                  <Route path="/drive" element={<DrivePage />} />
+                  <Route path="/drive" element={<DriveRoute />} />
                   <Route path="/shared" element={<SharedWithMePage />} />
                   <Route path="/shares" element={<SharesPage />} />
                   <Route path="/trash" element={<TrashPage />} />

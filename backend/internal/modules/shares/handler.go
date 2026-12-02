@@ -410,6 +410,8 @@ func (h *Handler) writePublicErr(w http.ResponseWriter, err error) {
 		response.NotFound(w, err.Error())
 	case errors.Is(err, ErrShareViewOnly):
 		response.Forbidden(w, "SHARE_VIEW_ONLY", err.Error())
+	case errors.Is(err, nodes.ErrNotAFolder):
+		response.ValidationError(w, err.Error(), nil)
 	default:
 		response.InternalError(w)
 	}

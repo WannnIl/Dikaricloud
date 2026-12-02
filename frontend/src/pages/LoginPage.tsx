@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Navigate, useLocation, useSearchParams } from 'react-router-dom';
-import { AlertCircle, CheckCircle2, Cloud, Eye, EyeOff, Lock, Mail, Moon, Sun, Ticket, User, UserPlus } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Eye, EyeOff, Lock, Mail, Moon, Sun, Ticket, User, UserPlus } from 'lucide-react';
+import { Brand } from '../components/Brand';
 import { ApiRequestError, authApi } from '../api/client';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
@@ -134,31 +135,24 @@ export function LoginPage() {
   };
 
   return (
-    <div className="min-h-dvh flex flex-col items-center justify-center px-4 pb-6 pt-16 bg-zinc-50 dark:bg-zinc-950 relative">
+    <div className="login-shell">
+      <header className="login-mast">
+        <Brand />
       <button
         type="button"
         onClick={cycleTheme}
         aria-label="Ubah tema terang atau gelap"
-        className="absolute top-4 right-4 p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+        title={resolved === 'dark' ? 'Mode terang' : 'Mode gelap'}
+        className="grid size-11 place-items-center rounded-lg border border-[var(--rule)] bg-[var(--surface)] text-[var(--muted)] hover:bg-zinc-100 hover:text-[var(--ink)] dark:hover:bg-zinc-800"
       >
         {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
       </button>
 
-      <div className="w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 sm:p-8 shadow-sm space-y-6">
-        <div className="flex flex-col items-center text-center space-y-2">
-          <div className="w-11 h-11 rounded-xl bg-sky-600 flex items-center justify-center text-white shadow-xs">
-            <Cloud className="w-6 h-6" />
-          </div>
-          <div>
-            <h1 className="text-lg font-bold tracking-tight">
-              {mode === 'register' ? 'Gabung Ruang Keluarga Dikaricloud' : 'Masuk ke Dikaricloud'}
-            </h1>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-              {mode === 'register'
-                ? 'Daftar menggunakan kode undangan keluarga.'
-                : 'Masuk untuk membuka Drive Anda.'}
-            </p>
-          </div>
+      </header>
+      <main className="login-body space-y-6">
+        <div>
+          <h1>{mode === 'register' ? 'Daftar akun' : needsTwoFactor ? 'Verifikasi akun' : 'Masuk ke Drive'}</h1>
+          {mode === 'register' && <p className="mt-2 text-sm text-[var(--muted)]">Gunakan kode undangan keluarga Anda.</p>}
         </div>
 
         {retry && mode === retry.mode && (retry.identifier === null || identifier.trim() === retry.identifier) &&
@@ -179,7 +173,7 @@ export function LoginPage() {
             <>
               <div>
                 <label htmlFor="reg-invite" className="block text-xs font-medium mb-1.5">
-                  Kode Undangan Keluarga
+                  Kode undangan keluarga
                 </label>
                 <div className="flex gap-1.5">
                   <div className="relative flex-1">
@@ -197,14 +191,14 @@ export function LoginPage() {
                         setErrorMsg(null);
                       }}
                       placeholder="FAM-XXXX-YYYY"
-                      className="w-full pl-9 pr-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      className="w-full pl-9 pr-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm font-mono uppercase"
                     />
                   </div>
                   <button
                     type="button"
                     disabled={checkingInvite || !inviteCode.trim()}
                     onClick={() => void verifyInviteCode(inviteCode)}
-                    className="px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                    className="px-3.5 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
                   >
                     {checkingInvite ? 'Memeriksa…' : 'Cek'}
                   </button>
@@ -216,10 +210,10 @@ export function LoginPage() {
                   <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                   <div className="space-y-0.5">
                     <div className="font-semibold">
-                      Undangan Valid {inviteInfo.note ? `· ${inviteInfo.note}` : ''}
+                      Undangan valid {inviteInfo.note ? `· ${inviteInfo.note}` : ''}
                     </div>
                     <div className="text-[11px] opacity-90">
-                      Kuota: {inviteInfo.quotaBytes > 0 ? formatQuota(inviteInfo.quotaBytes) : 'Pool Disk Bersama'} · Berlaku s/d{' '}
+                      Kuota: {inviteInfo.quotaBytes > 0 ? formatQuota(inviteInfo.quotaBytes) : 'Ruang bersama'} · Berlaku s/d{' '}
                       {formatDateTime(inviteInfo.expiresAt)}
                     </div>
                   </div>
@@ -228,7 +222,7 @@ export function LoginPage() {
 
               <div className="grid gap-2.5 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="reg-username" className="block text-xs font-medium mb-1">
+                  <label htmlFor="reg-username" className="block text-xs font-medium mb-1.5">
                     Username
                   </label>
                   <input
@@ -241,11 +235,11 @@ export function LoginPage() {
                     value={regUsername}
                     onChange={(e) => setRegUsername(e.target.value)}
                     placeholder="siti"
-                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm"
                   />
                 </div>
                 <div>
-                  <label htmlFor="reg-display" className="block text-xs font-medium mb-1">
+                  <label htmlFor="reg-display" className="block text-xs font-medium mb-1.5">
                     Nama lengkap (opsional)
                   </label>
                   <input
@@ -255,13 +249,13 @@ export function LoginPage() {
                     value={regDisplayName}
                     onChange={(e) => setRegDisplayName(e.target.value)}
                     placeholder="Siti Aminah"
-                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm"
                   />
                 </div>
               </div>
 
               <div>
-                <label htmlFor="reg-email" className="block text-xs font-medium mb-1">
+                <label htmlFor="reg-email" className="block text-xs font-medium mb-1.5">
                   Email
                 </label>
                 <div className="relative">
@@ -274,14 +268,14 @@ export function LoginPage() {
                     value={regEmail}
                     onChange={(e) => setRegEmail(e.target.value)}
                     placeholder="siti@keluarga.local"
-                    className="w-full pl-9 pr-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    className="w-full pl-9 pr-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm"
                   />
                 </div>
               </div>
 
               <div>
-                <label htmlFor="reg-pwd" className="block text-xs font-medium mb-1">
-                  Password Pribadi (min. 8 karakter)
+                <label htmlFor="reg-pwd" className="block text-xs font-medium mb-1.5">
+                  Kata sandi (min. 8 karakter)
                 </label>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -294,13 +288,13 @@ export function LoginPage() {
                     value={regPassword}
                     onChange={(e) => setRegPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full pl-9 pr-10 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    className="w-full pl-9 pr-11 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPwd((v) => !v)}
-                    aria-label={showPwd ? 'Sembunyikan password' : 'Tampilkan password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                    aria-label={showPwd ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 grid size-9 place-items-center rounded-md text-[var(--muted)] hover:text-[var(--ink)]"
                   >
                     {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -311,7 +305,7 @@ export function LoginPage() {
             <>
               <div>
                 <label htmlFor="login-ident" className="block text-xs font-medium mb-1.5">
-                  Username atau Email
+                  Username atau email
                 </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -324,14 +318,14 @@ export function LoginPage() {
                     value={identifier}
                     onChange={(e) => setIdentifier(e.target.value)}
                     placeholder="admin"
-                    className="w-full pl-9 pr-3 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    className="w-full pl-9 pr-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm"
                   />
                 </div>
               </div>
 
               <div>
                 <label htmlFor="login-pwd" className="block text-xs font-medium mb-1.5">
-                  Password
+                  Kata sandi
                 </label>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -343,13 +337,13 @@ export function LoginPage() {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full pl-9 pr-10 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    className="w-full pl-9 pr-11 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPwd((v) => !v)}
-                    aria-label={showPwd ? 'Sembunyikan password' : 'Tampilkan password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                    aria-label={showPwd ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 grid size-9 place-items-center rounded-md text-[var(--muted)] hover:text-[var(--ink)]"
                   >
                     {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -358,12 +352,12 @@ export function LoginPage() {
             </>
           ) : (
             <div className="space-y-3">
-              <div className="rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-900 p-3 text-xs text-sky-900 dark:text-sky-200">
-                Masukkan 6 digit kode dari aplikasi Authenticator Anda, atau gunakan salah satu Kode Pemulihan (Recovery Code).
+              <div className="rounded-lg bg-[var(--accent-wash)] border border-[var(--rule)] p-3 text-xs text-[var(--accent-text)]">
+                Masukkan 6 digit kode dari aplikasi autentikator Anda, atau gunakan salah satu kode pemulihan.
               </div>
               <div>
                 <label htmlFor="login-totp" className="block text-xs font-medium mb-1.5">
-                  Kode Autentikasi 2FA / Pemulihan
+                  Kode autentikasi 2FA / pemulihan
                 </label>
                 <input
                   id="login-totp"
@@ -374,7 +368,7 @@ export function LoginPage() {
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value)}
                   placeholder="123456 atau XXXX-XXXX"
-                  className="w-full px-3 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm font-mono tracking-wider text-center focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm font-mono tracking-wider text-center"
                 />
               </div>
               <button
@@ -385,7 +379,7 @@ export function LoginPage() {
                   setTotpCode('');
                   setErrorMsg(null);
                 }}
-                className="text-xs text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                className="text-xs text-[var(--muted)] hover:text-[var(--ink)]"
               >
                 ← Kembali ganti akun
               </button>
@@ -395,17 +389,17 @@ export function LoginPage() {
           <button
             type="submit"
             disabled={submitting || (mode === 'register' && checkingInvite)}
-            className="w-full py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-sm font-medium transition flex items-center justify-center gap-1.5"
+            className="w-full py-2.5 rounded-lg action-primary disabled:opacity-50 text-sm font-medium transition flex items-center justify-center gap-1.5"
           >
             {mode === 'register' ? (
               <>
                 <UserPlus className="w-4 h-4" />
-                <span>{submitting ? 'Mendaftarkan Akun...' : 'Buat Akun & Masuk'}</span>
+                <span>{submitting ? 'Mendaftarkan akun…' : 'Buat akun & masuk'}</span>
               </>
             ) : submitting ? (
-              'Memverifikasi...'
+              'Memverifikasi…'
             ) : needsTwoFactor ? (
-              'Verifikasi & Masuk'
+              'Verifikasi & masuk'
             ) : (
               'Masuk'
             )}
@@ -413,7 +407,7 @@ export function LoginPage() {
           </fieldset>
         </form>
 
-        <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 text-center">
+        <div className="pt-4 border-t border-[var(--rule)] text-center">
           {mode === 'login' ? (
             <button
               type="button"
@@ -425,9 +419,9 @@ export function LoginPage() {
                 setShowPwd(false);
                 setTotpCode('');
               }}
-              className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline inline-flex items-center gap-1"
+              className="text-xs font-medium text-[var(--accent-text)] hover:underline inline-flex items-center gap-1"
             >
-              <Ticket className="w-3.5 h-3.5" /> Punya kode undangan keluarga? Daftar akun
+              <Ticket className="w-3.5 h-3.5" /> Daftar dengan kode undangan
             </button>
           ) : (
             <button
@@ -440,13 +434,13 @@ export function LoginPage() {
                 setErrorMsg(null);
                 setShowPwd(false);
               }}
-              className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
+              className="text-xs font-medium text-[var(--accent-text)] hover:underline"
             >
               Sudah punya akun? Masuk di sini
             </button>
           )}
         </div>
-      </div>
+      </main>
     </div>
   );
 }

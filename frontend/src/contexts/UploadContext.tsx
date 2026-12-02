@@ -140,6 +140,9 @@ export function UploadProvider({ children }: { children: ReactNode }) {
         if (mounted.current) notifyDrive();
       } else {
         if (!job.pending.length && !job.active.size) {
+          if (item.status === 'uploading') {
+            showToast('success', `"${item.name}" berhasil diunggah`);
+          }
           item.status = 'completed';
           item.speedBps = 0;
         }

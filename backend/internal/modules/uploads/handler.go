@@ -110,6 +110,11 @@ func (h *Handler) Complete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	node, err := h.svc.CompleteUpload(r.Context(), u.ID, uploadID, req.ConflictPolicy)
+	h.writeCompleted(w, r, node, err)
+}
+
+func (h *Handler) writeCompleted(w http.ResponseWriter, r *http.Request, node *nodes.Node, err error) {
+	u := middleware.CurrentUser(r)
 	if err != nil {
 		h.writeErr(w, err)
 		return
@@ -150,6 +155,10 @@ func (h *Handler) Cancel(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) writeErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errSyncConflict):
+		response.Conflict(w, "SYNC_CONFLICT", err.Error())
+	case errors.Is(err, errSyncDigest):
+		response.ValidationError(w, err.Error(), nil)
 	case errors.Is(err, errInvalidBatch):
 		response.BadRequest(w, "INVALID_BATCH", err.Error())
 	case errors.Is(err, errBatchLimit):

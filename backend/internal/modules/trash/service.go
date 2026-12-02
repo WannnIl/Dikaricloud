@@ -19,15 +19,29 @@ import (
 )
 
 type TrashItem struct {
-	ID           string  `json:"id"`
-	Name         string  `json:"name"`
-	Type         string  `json:"type"`
-	SizeBytes    int64   `json:"sizeBytes"`
-	MimeType     string  `json:"mimeType"`
-	Extension    string  `json:"extension"`
-	OrigParentID *string `json:"origParentId"`
-	OrigPath     string  `json:"origPath"`
-	TrashedAt    string  `json:"trashedAt"`
+	ID                string             `json:"id"`
+	Name              string             `json:"name"`
+	Type              string             `json:"type"`
+	SizeBytes         int64              `json:"sizeBytes"`
+	MimeType          string             `json:"mimeType"`
+	Extension         string             `json:"extension"`
+	OrigParentID      *string            `json:"origParentId"`
+	OrigPath          string             `json:"origPath"`
+	TrashedAt         string             `json:"trashedAt"`
+	UpdatedAt         string             `json:"updatedAt"`
+	HasThumbnail      bool               `json:"hasThumbnail"`
+	IsSafeStream      bool               `json:"isSafeStream"`
+	IsTextPreviewable bool               `json:"isTextPreviewable"`
+	FolderCover       *nodes.FolderCover `json:"folderCover,omitempty"`
+}
+
+type TrashedFile struct {
+	ID          string
+	Name        string
+	MimeType    string
+	Extension   string
+	ThumbStatus string
+	DiskPath    string
 }
 
 type Service struct {
@@ -115,35 +129,10 @@ func (s *Service) TrashNodes(ctx context.Context, userID string, nodeIDs []strin
 			return trashedCount, err
 		}
 
-		_, err = tx.ExecContext(ctx, `
-			UPDATE nodes
-			SET is_trashed = 1, trash_root_item = 1, trashed_at = ?,
-			    orig_parent_id = parent_id, orig_path = rel_path, parent_id = NULL, updated_at = ?
-			WHERE id = ? AND user_id = ?
-		`, now, now, n.ID, userID)
-		if err != nil {
+		if err := nodes.MarkTrashed(ctx, tx, userID, n.ID, n.Type == "FOLDER", now); err != nil {
 			_ = tx.Rollback()
 			return trashedCount, err
 		}
-
-		if n.Type == "FOLDER" {
-			_, err = tx.ExecContext(ctx, `
-				WITH RECURSIVE subtree(id) AS (
-					SELECT id FROM nodes WHERE parent_id = ? AND user_id = ? AND is_trashed = 0
-					UNION ALL
-					SELECT c.id FROM nodes c JOIN subtree p ON c.parent_id = p.id
-					WHERE c.user_id = ? AND c.is_trashed = 0
-				)
-				UPDATE nodes
-				SET is_trashed = 1, trash_root_item = 0, trashed_at = ?, orig_path = rel_path, updated_at = ?
-				WHERE id IN (SELECT id FROM subtree)
-			`, n.ID, userID, userID, now, now)
-			if err != nil {
-				_ = tx.Rollback()
-				return trashedCount, err
-			}
-		}
-
 		if err := storage.AtomicMove(srcDisk, trashDisk); err != nil {
 			_ = tx.Rollback()
 			return trashedCount, fmt.Errorf("move to trash: %w", err)
@@ -170,9 +159,12 @@ func (s *Service) ListTrash(ctx context.Context, userID string) ([]TrashItem, er
 			WHERE c.user_id = ? AND c.is_trashed = 1 AND c.trash_root_item = 0
 		)
 		SELECT n.id, n.name, n.type, totals.size_bytes, n.mime_type, n.extension,
-		       n.orig_parent_id, COALESCE(n.orig_path, n.name), COALESCE(n.trashed_at, n.updated_at)
+		       n.orig_parent_id, COALESCE(n.orig_path, n.name), COALESCE(n.trashed_at, n.updated_at),
+		       n.thumb_status, n.updated_at,
+		       `+nodes.FolderCoverSelectSQL+`
 		FROM (SELECT root_id, SUM(file_bytes) AS size_bytes FROM subtree GROUP BY root_id) totals
 		JOIN nodes n ON n.id = totals.root_id
+		`+nodes.FolderCoverJoinSQL("n", 1)+`
 		ORDER BY n.trashed_at DESC
 	`, userID, userID)
 	if err != nil {
@@ -183,12 +175,21 @@ func (s *Service) ListTrash(ctx context.Context, userID string) ([]TrashItem, er
 	items := make([]TrashItem, 0)
 	for rows.Next() {
 		var it TrashItem
+		var thumbStatus, coverType, coverExt string
+		var cover nodes.FolderCover
 		if err := rows.Scan(
 			&it.ID, &it.Name, &it.Type, &it.SizeBytes, &it.MimeType, &it.Extension,
-			&it.OrigParentID, &it.OrigPath, &it.TrashedAt,
+			&it.OrigParentID, &it.OrigPath, &it.TrashedAt, &thumbStatus, &it.UpdatedAt,
+			&cover.ID, &cover.Name, &cover.UpdatedAt, &coverType, &cover.MimeType, &coverExt, &cover.Ready,
 		); err != nil {
 			return nil, err
 		}
+		it.HasThumbnail = thumbStatus == "READY"
+		if it.Type == "FILE" {
+			it.IsSafeStream = storage.IsSafeInlineStreamMime(it.MimeType, it.Extension)
+			it.IsTextPreviewable = storage.IsTextPreviewable(it.MimeType, it.Extension)
+		}
+		it.FolderCover = nodes.FinalizeFolderCover(cover, coverType, coverExt)
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {
@@ -196,6 +197,79 @@ func (s *Service) ListTrash(ctx context.Context, userID string) ([]TrashItem, er
 	}
 
 	return items, nil
+}
+
+func (s *Service) ThumbPath(nodeID string) string {
+	return s.thumbs.ThumbPath(nodeID)
+}
+
+func (s *Service) ResolveTrashedFile(ctx context.Context, userID, nodeID string) (*TrashedFile, error) {
+	var out TrashedFile
+	var parentID *string
+	var nodeType string
+	var rootFlag int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, parent_id, name, type, mime_type, extension, thumb_status, trash_root_item
+		FROM nodes
+		WHERE id = ? AND user_id = ? AND is_trashed = 1
+	`, strings.TrimSpace(nodeID), userID).Scan(
+		&out.ID, &parentID, &out.Name, &nodeType, &out.MimeType, &out.Extension, &out.ThumbStatus, &rootFlag,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nodes.ErrNodeNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if nodeType != "FILE" {
+		return nil, nodes.ErrNodeNotFound
+	}
+
+	var relTrashPath string
+	if rootFlag == 1 {
+		relTrashPath = out.ID
+	} else {
+		segments := []string{out.Name}
+		currParent := parentID
+		var rootID string
+		for guard := 0; guard < 64; guard++ {
+			if currParent == nil || *currParent == "" {
+				return nil, nodes.ErrNodeNotFound
+			}
+			var pid string
+			var nextParent *string
+			var pname string
+			var pRoot int
+			err := s.db.QueryRowContext(ctx, `
+				SELECT id, parent_id, name, trash_root_item
+				FROM nodes
+				WHERE id = ? AND user_id = ? AND is_trashed = 1
+			`, *currParent, userID).Scan(&pid, &nextParent, &pname, &pRoot)
+			if err != nil {
+				return nil, nodes.ErrNodeNotFound
+			}
+			if pRoot == 1 {
+				rootID = pid
+				break
+			}
+			segments = append(segments, pname)
+			currParent = nextParent
+		}
+		if rootID == "" {
+			return nil, nodes.ErrNodeNotFound
+		}
+		for i, j := 0, len(segments)-1; i < j; i, j = i+1, j-1 {
+			segments[i], segments[j] = segments[j], segments[i]
+		}
+		relTrashPath = rootID + "/" + strings.Join(segments, "/")
+	}
+
+	diskPath, err := storage.ResolveUserTrashPath(s.cfg.DataDir, userID, relTrashPath)
+	if err != nil {
+		return nil, err
+	}
+	out.DiskPath = diskPath
+	return &out, nil
 }
 
 func (s *Service) RestoreNodes(ctx context.Context, userID string, nodeIDs []string) ([]nodes.Node, error) {

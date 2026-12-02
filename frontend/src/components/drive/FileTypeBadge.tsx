@@ -21,34 +21,51 @@ interface FileTypeBadgeProps {
 
 export function FileTypeBadge({ type, mimeType, extension, size = 'md' }: FileTypeBadgeProps) {
   const kind = classifyNodeKind(type, mimeType, extension);
-  const ext = (extension || '').toLowerCase();
+  const ext = (extension || '').toLowerCase().replace(/^\./, '');
 
   const iconClass =
     size === 'lg' ? 'w-9 h-9' : size === 'sm' ? 'w-4 h-4' : 'w-5 h-5';
 
   if (kind === 'folder') {
-    return <Folder className={`${iconClass} text-sky-600 dark:text-sky-400 fill-sky-500/15 shrink-0`} />;
+    return (
+      <Folder
+        aria-hidden="true"
+        strokeWidth={1.65}
+        fill="currentColor"
+        className={`${iconClass} shrink-0`}
+        style={{ color: 'var(--ic-folder)' }}
+      />
+    );
   }
-  if (kind === 'image') {
-    return <ImageIcon className={`${iconClass} text-emerald-600 dark:text-emerald-400 shrink-0`} />;
+
+  if (['csv', 'xlsx', 'xls', 'ods'].includes(ext)) {
+    return <FileSpreadsheet aria-hidden="true" strokeWidth={1.65} className={`${iconClass} shrink-0`} style={{ color: 'var(--ic-sheet)' }} />;
   }
-  if (kind === 'video') {
-    return <Film className={`${iconClass} text-rose-600 dark:text-rose-400 shrink-0`} />;
-  }
-  if (kind === 'audio') {
-    return <Music className={`${iconClass} text-amber-600 dark:text-amber-400 shrink-0`} />;
-  }
+
   if (kind === 'pdf') {
-    return <FileText className={`${iconClass} text-red-600 dark:text-red-400 shrink-0`} />;
+    return <FileText aria-hidden="true" strokeWidth={1.65} className={`${iconClass} shrink-0`} style={{ color: 'var(--ic-pdf)' }} />;
   }
+
+  if (kind === 'audio') {
+    return <Music aria-hidden="true" strokeWidth={1.65} className={`${iconClass} shrink-0`} style={{ color: 'var(--ic-audio)' }} />;
+  }
+
+  if (kind === 'image' || kind === 'video') {
+    const MediaIcon = kind === 'image' ? ImageIcon : Film;
+    return <MediaIcon aria-hidden="true" strokeWidth={1.65} className={`${iconClass} shrink-0`} style={{ color: 'var(--ic-media)' }} />;
+  }
+
   if (kind === 'archive') {
-    return <Archive className={`${iconClass} text-orange-600 dark:text-orange-400 shrink-0`} />;
+    return <Archive aria-hidden="true" strokeWidth={1.65} className={`${iconClass} shrink-0`} style={{ color: 'var(--ic-archive)' }} />;
   }
-  if (ext === '.csv' || ext === '.xlsx' || ext === '.xls') {
-    return <FileSpreadsheet className={`${iconClass} text-teal-600 dark:text-teal-400 shrink-0`} />;
+
+  if (['doc', 'docx', 'odt', 'rtf', 'txt'].includes(ext)) {
+    return <FileText aria-hidden="true" strokeWidth={1.65} className={`${iconClass} shrink-0`} style={{ color: 'var(--ic-doc)' }} />;
   }
-  if (kind === 'code' || kind === 'markdown') {
-    return <FileCode2 className={`${iconClass} text-sky-700 dark:text-sky-300 shrink-0`} />;
+
+  if (kind === 'markdown' || kind === 'code') {
+    return <FileCode2 aria-hidden="true" strokeWidth={1.65} className={`${iconClass} shrink-0`} style={{ color: 'var(--ic-doc)' }} />;
   }
-  return <File className={`${iconClass} text-zinc-500 dark:text-zinc-400 shrink-0`} />;
+
+  return <File aria-hidden="true" strokeWidth={1.65} className={`${iconClass} shrink-0`} style={{ color: 'var(--text-secondary)' }} />;
 }

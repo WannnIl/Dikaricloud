@@ -1,5 +1,4 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
-import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 export type ToastKind = 'success' | 'error' | 'info';
 
@@ -17,6 +16,7 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const trayRef = useRef<HTMLDivElement>(null);
 
   const dismiss = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -25,38 +25,55 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const showToast = useCallback(
     (kind: ToastKind, message: string) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-4), { id, kind, message }]);
-      window.setTimeout(() => dismiss(id), 4500);
+      setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
+      window.setTimeout(() => dismiss(id), kind === 'error' ? 5000 : 3200);
     },
     [dismiss]
   );
+
+  useLayoutEffect(() => {
+    const el = trayRef.current;
+    if (!el || typeof el.showPopover !== 'function') return;
+    if (toasts.length > 0) {
+      try {
+        if (el.matches(':popover-open')) el.hidePopover();
+        el.showPopover();
+      } catch { /* ignore unsupported/disconnected states */ }
+    } else {
+      try {
+        if (el.matches(':popover-open')) el.hidePopover();
+      } catch { /* ignore */ }
+    }
+  }, [toasts]);
 
   return (
     <ToastContext.Provider value={{ showToast }}>
       {children}
       <div
+        ref={trayRef}
+        popover="manual"
         aria-live="polite"
-        className="fixed top-4 right-4 z-50 flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-sm pointer-events-none"
+        className="fixed top-auto left-auto right-4 bottom-4 z-50 m-0 border-0 bg-transparent p-0 overflow-visible flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-xs sm:max-w-sm pointer-events-none"
       >
         {toasts.map((t) => (
-          <div
+          <button
             key={t.id}
-            role="status"
-            className="pointer-events-auto flex items-start gap-2.5 rounded-lg border bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 px-3.5 py-3 shadow-lg text-sm text-zinc-900 dark:text-zinc-100"
+            type="button"
+            role={t.kind === 'error' ? 'alert' : 'status'}
+            onClick={() => dismiss(t.id)}
+            title={t.message}
+            style={{ boxShadow: 'var(--shadow-popover)' }}
+            className="toast-in pointer-events-auto flex w-full items-center gap-2.5 rounded-xl border border-[var(--rule)] bg-[var(--surface)] px-3.5 py-2.5 text-left text-[13px] text-[var(--ink)] transition-colors hover:border-[var(--border-strong)]"
           >
-            {t.kind === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />}
-            {t.kind === 'error' && <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />}
-            {t.kind === 'info' && <Info className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />}
-            <span className="flex-1 leading-snug break-words">{t.message}</span>
-            <button
-              type="button"
-              onClick={() => dismiss(t.id)}
-              aria-label="Tutup notifikasi"
-              className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 p-0.5 rounded"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 rounded-full"
+              style={{ backgroundColor: t.kind === 'error' ? 'var(--danger)' : 'var(--accent)' }}
+            />
+            <span className={t.kind === 'error' ? 'min-w-0 flex-1 leading-snug break-words' : 'min-w-0 flex-1 truncate'}>
+              {t.message}
+            </span>
+          </button>
         ))}
       </div>
     </ToastContext.Provider>

@@ -42,25 +42,79 @@ func (e *partialCopyError) Error() string {
 
 func (e *partialCopyError) Unwrap() error { return e.cause }
 
+type FolderCover struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	UpdatedAt    string `json:"updatedAt"`
+	MimeType     string `json:"mimeType,omitempty"`
+	Ready        bool   `json:"ready"`
+	IsSafeStream bool   `json:"isSafeStream,omitempty"`
+}
+
+const FolderCoverSelectSQL = `coalesce(cover.id,''), coalesce(cover.name,''), coalesce(cover.updated_at,''),
+               coalesce(cover.type,''), coalesce(cover.mime_type,''), coalesce(cover.extension,''),
+               coalesce(cover.thumb_status = 'READY',0)`
+
+func FolderCoverJoinSQL(parentAlias string, trashedFlag int) string {
+	return fmt.Sprintf(`LEFT JOIN nodes cover ON cover.id = CASE WHEN %s.type = 'FOLDER' THEN COALESCE(
+            (
+                SELECT c.id FROM nodes c
+                WHERE c.user_id = %s.user_id AND c.parent_id = %s.id AND c.is_trashed = %d AND c.type = 'FILE'
+                  AND (c.thumb_status = 'READY'
+                       OR c.mime_type IN ('image/jpeg','image/png','image/webp','image/gif','image/avif','image/bmp')
+                       OR c.mime_type LIKE 'video/%%')
+                ORDER BY (c.thumb_status = 'READY') DESC, (c.mime_type LIKE 'image/%%') DESC, c.name COLLATE NOCASE, c.id LIMIT 1
+            ),
+            (
+                SELECT c.id FROM nodes s
+                JOIN nodes c ON c.user_id = %s.user_id AND c.parent_id = s.id AND c.is_trashed = %d AND c.type = 'FILE'
+                WHERE s.user_id = %s.user_id AND s.parent_id = %s.id AND s.is_trashed = %d AND s.type = 'FOLDER'
+                  AND (c.thumb_status = 'READY'
+                       OR c.mime_type IN ('image/jpeg','image/png','image/webp','image/gif','image/avif','image/bmp')
+                       OR c.mime_type LIKE 'video/%%')
+                ORDER BY (c.thumb_status = 'READY') DESC, (c.mime_type LIKE 'image/%%') DESC, s.name COLLATE NOCASE, c.name COLLATE NOCASE, c.id LIMIT 1
+            ),
+            (
+                SELECT c.id FROM nodes c
+                WHERE c.user_id = %s.user_id AND c.parent_id = %s.id AND c.is_trashed = %d
+                ORDER BY (c.type = 'FILE') DESC, c.name COLLATE NOCASE, c.id LIMIT 1
+            )
+        ) END`,
+		parentAlias,
+		parentAlias, parentAlias, trashedFlag,
+		parentAlias, trashedFlag, parentAlias, parentAlias, trashedFlag,
+		parentAlias, parentAlias, trashedFlag,
+	)
+}
+
+func FinalizeFolderCover(c FolderCover, coverType, coverExt string) *FolderCover {
+	if c.ID == "" {
+		return nil
+	}
+	c.IsSafeStream = coverType == "FILE" && storage.IsSafeInlineStreamMime(c.MimeType, coverExt)
+	return &c
+}
+
 type Node struct {
-	ID                string  `json:"id"`
-	UserID            string  `json:"userId"`
-	ParentID          *string `json:"parentId"`
-	Name              string  `json:"name"`
-	Type              string  `json:"type"`
-	RelPath           string  `json:"relPath"`
-	SizeBytes         int64   `json:"sizeBytes"`
-	MimeType          string  `json:"mimeType"`
-	Extension         string  `json:"extension"`
-	SHA256            string  `json:"sha256"`
-	IsStarred         bool    `json:"isStarred"`
-	ThumbStatus       string  `json:"thumbStatus"`
-	HasThumbnail      bool    `json:"hasThumbnail"`
-	IsShared          bool    `json:"isShared"`
-	IsSafeStream      bool    `json:"isSafeStream"`
-	IsTextPreviewable bool    `json:"isTextPreviewable"`
-	CreatedAt         string  `json:"createdAt"`
-	UpdatedAt         string  `json:"updatedAt"`
+	FolderCover       *FolderCover `json:"folderCover,omitempty"`
+	ID                string       `json:"id"`
+	UserID            string       `json:"userId"`
+	ParentID          *string      `json:"parentId"`
+	Name              string       `json:"name"`
+	Type              string       `json:"type"`
+	RelPath           string       `json:"relPath"`
+	SizeBytes         int64        `json:"sizeBytes"`
+	MimeType          string       `json:"mimeType"`
+	Extension         string       `json:"extension"`
+	SHA256            string       `json:"sha256"`
+	IsStarred         bool         `json:"isStarred"`
+	ThumbStatus       string       `json:"thumbStatus"`
+	HasThumbnail      bool         `json:"hasThumbnail"`
+	IsShared          bool         `json:"isShared"`
+	IsSafeStream      bool         `json:"isSafeStream"`
+	IsTextPreviewable bool         `json:"isTextPreviewable"`
+	CreatedAt         string       `json:"createdAt"`
+	UpdatedAt         string       `json:"updatedAt"`
 }
 
 type Breadcrumb struct {
@@ -245,8 +299,10 @@ func (s *Service) ListNodes(ctx context.Context, p ListParams) (*ListResult, res
 		SELECT n.id, n.user_id, n.parent_id, n.name, n.type, n.rel_path, n.size_bytes,
 		       n.mime_type, n.extension, n.sha256, n.is_starred, n.thumb_status, n.created_at, n.updated_at,
 		       ((SELECT COUNT(1) FROM shares sh WHERE sh.node_id = n.id AND sh.is_active = 1) +
-		        (SELECT COUNT(1) FROM user_shares us WHERE us.node_id = n.id)) AS shared_cnt
-		FROM nodes n
+		        (SELECT COUNT(1) FROM user_shares us WHERE us.node_id = n.id)) AS shared_cnt,
+               `+FolderCoverSelectSQL+`
+        FROM nodes n
+        `+FolderCoverJoinSQL("n", 0)+`
 		`+whereSQL+` `+orderSQL+`
 		LIMIT ? OFFSET ?
 	`, queryArgs...)
@@ -258,14 +314,17 @@ func (s *Service) ListNodes(ctx context.Context, p ListParams) (*ListResult, res
 	items := make([]Node, 0)
 	for rows.Next() {
 		var n Node
+		var cover FolderCover
+		var coverType, coverExt string
 		var sharedCnt, isStarredInt int
 		if err := rows.Scan(
 			&n.ID, &n.UserID, &n.ParentID, &n.Name, &n.Type, &n.RelPath, &n.SizeBytes,
 			&n.MimeType, &n.Extension, &n.SHA256, &isStarredInt, &n.ThumbStatus, &n.CreatedAt, &n.UpdatedAt,
-			&sharedCnt,
+			&sharedCnt, &cover.ID, &cover.Name, &cover.UpdatedAt, &coverType, &cover.MimeType, &coverExt, &cover.Ready,
 		); err != nil {
 			return nil, response.PaginationMeta{}, err
 		}
+		n.FolderCover = FinalizeFolderCover(cover, coverType, coverExt)
 		n.IsStarred = isStarredInt == 1
 		n.IsShared = sharedCnt > 0
 		enrichNode(&n)
@@ -364,16 +423,18 @@ func (s *Service) CreateFolder(ctx context.Context, userID string, parentID *str
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(diskPath, 0o750); err != nil {
-		return nil, fmt.Errorf("mkdir folder: %w", err)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
 	}
-
+	defer tx.Rollback()
 	now := time.Now().UTC().Format(time.RFC3339)
 	nodeID := id.NewUUID()
-	_, err = s.db.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 		INSERT INTO nodes (id, user_id, parent_id, name, type, rel_path, size_bytes, mime_type, extension, thumb_status, is_trashed, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 'FOLDER', ?, 0, 'inode/directory', '', 'NONE', 0, ?, ?)
-	`, nodeID, userID, normalizedParentID, name, relPath, now, now)
+		SELECT ?, ?, ?, ?, 'FOLDER', ?, 0, 'inode/directory', '', 'NONE', 0, ?, ?
+		WHERE ? IS NULL OR EXISTS (SELECT 1 FROM nodes WHERE id=? AND user_id=? AND type='FOLDER' AND is_trashed=0 AND rel_path=?)
+	`, nodeID, userID, normalizedParentID, name, relPath, now, now, normalizedParentID, normalizedParentID, userID, parentRel)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, ErrNameConflict
@@ -381,6 +442,17 @@ func (s *Service) CreateFolder(ctx context.Context, userID string, parentID *str
 		return nil, err
 	}
 
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return nil, ErrNodeChanged
+	}
+	// The writer transaction keeps a concurrent directory move or Trash from
+	// separating the new physical directory from its parent in the index.
+	if err := os.MkdirAll(diskPath, 0o750); err != nil {
+		return nil, fmt.Errorf("mkdir folder: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return s.GetActiveNode(ctx, userID, nodeID)
 }
 

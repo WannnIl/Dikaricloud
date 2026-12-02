@@ -15,6 +15,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { copyToClipboard } from '../../utils/clipboard';
+import { useToast } from '../../contexts/ToastContext';
 import { classifyNodeKind, formatBytes } from '../../utils/format';
 import { FileTypeBadge } from '../drive/FileTypeBadge';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -51,6 +52,7 @@ export function PreviewModal({
   onPrev,
   onNext,
 }: PreviewModalProps) {
+  const { showToast } = useToast();
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -161,9 +163,11 @@ export function PreviewModal({
     const ok = await copyToClipboard(textContent);
     if (ok) {
       setCopied(true);
+      showToast('success', `Teks "${item.name}" disalin`);
       setTimeout(() => setCopied(false), 1800);
     } else {
       setNotice({ message: 'Gagal menyalin teks ke clipboard.', error: true });
+      showToast('error', 'Gagal menyalin teks ke clipboard');
     }
   };
 
@@ -186,14 +190,14 @@ export function PreviewModal({
         if (e.key === 'ArrowRight' && onNext) { e.preventDefault(); requestLeave('next'); }
       }}
       aria-label={`Pratinjau ${item.name}`}
-      className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none flex-col bg-zinc-950/95 p-0 text-white open:flex backdrop:bg-zinc-950/60"
+      className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none flex-col warm-preview bg-zinc-950 p-0 text-white open:flex backdrop:bg-zinc-950/60"
     >
       {/* Top Toolbar */}
-      <header className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-4 sm:py-3 border-b border-zinc-800 bg-zinc-950/80">
+      <header className="dark flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-4 sm:py-3 border-b border-zinc-800 bg-zinc-900">
         <div className="flex items-center gap-2.5 min-w-0">
           <FileTypeBadge type="FILE" mimeType={item.mimeType} extension={item.extension} />
           <div className="min-w-0">
-            <h2 className="text-sm font-medium truncate">{item.name}</h2>
+            <h2 className="text-base font-semibold tracking-tight truncate">{item.name}</h2>
             <p className="text-xs text-zinc-400">
               {formatBytes(item.sizeBytes)} · {item.mimeType}
             </p>
@@ -207,16 +211,16 @@ export function PreviewModal({
                 type="button"
                 onClick={() => setZoom((z) => Math.max(0.25, Number((z - 0.25).toFixed(2))))}
                 aria-label="Perkecil"
-                className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-300"
+                className="inline-grid size-10 place-items-center rounded-lg hover:bg-zinc-800 text-zinc-300"
               >
                 <ZoomOut className="w-4 h-4" />
               </button>
-              <span className="text-xs font-mono text-zinc-400 w-12 text-center">{Math.round(zoom * 100)}%</span>
+              <span className="text-xs tabular-nums text-zinc-300 w-12 text-center">{Math.round(zoom * 100)}%</span>
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
                 aria-label="Perbesar"
-                className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-300"
+                className="inline-grid size-10 place-items-center rounded-lg hover:bg-zinc-800 text-zinc-300"
               >
                 <ZoomIn className="w-4 h-4" />
               </button>
@@ -224,7 +228,7 @@ export function PreviewModal({
                 type="button"
                 onClick={() => setRotation((r) => (r + 90) % 360)}
                 aria-label="Putar gambar"
-                className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-300"
+                className="inline-grid size-10 place-items-center rounded-lg hover:bg-zinc-800 text-zinc-300"
               >
                 <RotateCw className="w-4 h-4" />
               </button>
@@ -265,10 +269,10 @@ export function PreviewModal({
                   type="button"
                   disabled={savingText}
                   onClick={() => void handleSaveEdit()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  {savingText ? 'Menyimpan...' : 'Simpan (Ctrl+S)'}
+                  {savingText ? 'Menyimpan…' : 'Simpan (Ctrl+S)'}
                 </button>
               </div>
             ) : (
@@ -282,7 +286,7 @@ export function PreviewModal({
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium"
               >
                 <Pencil className="w-3.5 h-3.5" />
-                Edit Teks
+                Edit teks
               </button>
             )
           )}
@@ -301,21 +305,47 @@ export function PreviewModal({
           {downloadUrl && (
             <a
               href={downloadUrl}
+              onClick={() => showToast('info', `Mengunduh "${item.name}"…`)}
               aria-label={`Unduh ${item.name}`}
               download={item.name}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-medium text-white"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg action-primary text-xs font-medium"
             >
               <Download className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Unduh</span>
             </a>
           )}
 
+          {(onPrev || onNext) && <div role="group" aria-label="Navigasi file" className="flex items-center border-l border-zinc-700 pl-1">
+            {onPrev && (
+              <button
+                type="button"
+                disabled={savingText}
+                onClick={() => requestLeave('prev')}
+                aria-label="File sebelumnya"
+                className="inline-grid size-10 place-items-center rounded-md hover:bg-zinc-800 text-zinc-200"
+              >
+                <ChevronLeft className="w-5 h-5" />
+              </button>
+            )}
+
+            {onNext && (
+              <button
+                type="button"
+                disabled={savingText}
+                onClick={() => requestLeave('next')}
+                aria-label="File berikutnya"
+                className="inline-grid size-10 place-items-center rounded-md hover:bg-zinc-800 text-zinc-200"
+              >
+                <ChevronRight className="w-5 h-5" />
+              </button>
+            )}
+          </div>}
           <button
             type="button"
             disabled={savingText}
             onClick={() => requestLeave('close')}
             aria-label="Tutup pratinjau"
-            className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white ml-1"
+            className="inline-grid size-11 place-items-center p-2 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white ml-1"
           >
             <X className="w-5 h-5" />
           </button>
@@ -324,31 +354,7 @@ export function PreviewModal({
       {notice && <p role={notice.error ? 'alert' : 'status'} className={`px-4 py-2 text-sm ${notice.error ? 'bg-rose-950 text-rose-200' : 'bg-emerald-950 text-emerald-200'}`}>{notice.message}</p>}
 
       {/* Main Content Stage */}
-      <div className="relative flex-1 flex items-center justify-center overflow-auto p-4 sm:p-6">
-        {onPrev && (
-          <button
-            type="button"
-            disabled={savingText}
-            onClick={() => requestLeave('prev')}
-            aria-label="File sebelumnya"
-            className="fixed left-3 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-zinc-900/90 border border-zinc-700 hover:bg-zinc-800 text-white shadow-lg"
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
-        )}
-
-        {onNext && (
-          <button
-            type="button"
-            disabled={savingText}
-            onClick={() => requestLeave('next')}
-            aria-label="File berikutnya"
-            className="fixed right-3 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-zinc-900/90 border border-zinc-700 hover:bg-zinc-800 text-white shadow-lg"
-          >
-            <ChevronRight className="w-5 h-5" />
-          </button>
-        )}
-
+      <div className="relative min-h-0 flex-1 flex items-center justify-center overflow-auto p-4 sm:p-6">
         {/* Video Stream (HTTP 206 Range Seeking) */}
         {kind === 'video' && item.isSafeStream && (
           <video
@@ -358,7 +364,7 @@ export function PreviewModal({
             autoPlay
             playsInline
             preload="metadata"
-            className="max-h-[82vh] max-w-full rounded-lg bg-black shadow-2xl border border-zinc-800"
+            className="max-h-full max-w-full rounded-md bg-black"
           />
         )}
 
@@ -414,14 +420,14 @@ export function PreviewModal({
 
         {/* Text / Markdown / Code Sandboxed Viewer */}
         {shouldFetchText && (
-          <div className="w-full max-w-4xl max-h-[82vh] overflow-auto rounded-xl border border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-2xl">
+          <div className="w-full max-w-4xl max-h-full overflow-auto rounded-lg bg-white text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100">
             {textTruncated && (
               <div className="px-4 py-2 text-xs bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-b border-amber-200 dark:border-amber-900">
                 Menampilkan 2 MB pertama dari file ini demi performa browser. Unduh file untuk melihat keseluruhan isi.
               </div>
             )}
             {textLoading && (
-              <div className="p-8 text-center text-sm text-zinc-500">Memuat pratinjau teks...</div>
+              <div className="p-8 text-center text-sm text-[var(--muted)]">Memuat pratinjau teks…</div>
             )}
             {textError && (
               <div role="alert" className="p-8 text-center text-sm text-rose-700 dark:text-rose-300">
@@ -437,7 +443,7 @@ export function PreviewModal({
                   onChange={(e) => setDraftText(e.target.value)}
                   autoFocus
                   spellCheck={false}
-                  className="w-full h-[76vh] p-4 sm:p-5 bg-zinc-950 text-zinc-100 font-mono text-xs leading-relaxed focus:outline-none resize-none"
+                  className="w-full h-[76vh] p-4 sm:p-5 bg-[var(--paper)] text-[var(--ink)] font-mono text-xs leading-relaxed focus:outline-none resize-none"
                 />
               ) : kind === 'markdown' && mdMode === 'rendered' ? (
                 <div className="p-6 sm:p-8">
@@ -447,7 +453,7 @@ export function PreviewModal({
                 <pre className="p-4 sm:p-5 text-xs font-mono leading-relaxed overflow-x-auto">
                   {textContent.split('\n').map((line, i) => (
                     <div key={i} className="table-row">
-                      <span className="table-cell pr-4 text-right select-none text-zinc-400 dark:text-zinc-600 w-10">
+                      <span className="table-cell pr-4 text-right select-none text-zinc-400 dark:text-zinc-500 w-10">
                         {i + 1}
                       </span>
                       <span className="table-cell whitespace-pre-wrap break-all">{line || ' '}</span>
@@ -461,7 +467,7 @@ export function PreviewModal({
 
         {/* Fallback for non-previewable binary files */}
         {!shouldFetchText && !(['video', 'audio', 'image', 'pdf'].includes(kind) && item.isSafeStream) && (
-          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900 p-8 text-center space-y-4">
+          <div className="dark w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900 p-8 text-center space-y-4">
             <div className="mx-auto w-14 h-14 rounded-xl bg-zinc-800 flex items-center justify-center">
               <FileTypeBadge type="FILE" mimeType={item.mimeType} extension={item.extension} size="lg" />
             </div>
@@ -474,10 +480,11 @@ export function PreviewModal({
             {downloadUrl && (
               <a
                 href={downloadUrl}
+                onClick={() => showToast('info', `Mengunduh "${item.name}"…`)}
                 download={item.name}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-sm font-medium text-white"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg action-primary text-sm font-medium"
               >
-                <Download className="w-4 h-4" /> Unduh File ({formatBytes(item.sizeBytes)})
+                <Download className="w-4 h-4" /> Unduh file ({formatBytes(item.sizeBytes)})
               </a>
             )}
           </div>

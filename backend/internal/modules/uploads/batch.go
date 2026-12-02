@@ -37,6 +37,7 @@ type stagedFile struct {
 	RelativePath string `json:"relativePath"`
 	Size         int64  `json:"size"`
 	Directory    bool   `json:"directory"`
+	prepared     *storage.PreparedDedup
 	tempPath     string
 	sha256       string
 	mime, ext    string

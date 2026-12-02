@@ -142,6 +142,10 @@ func (h *Handler) PreviewTextSharedWithMe(w http.ResponseWriter, r *http.Request
 		response.BadRequest(w, "NOT_A_FILE", "Hanya file yang dapat ditampilkan pratinjaunya.")
 		return
 	}
+	if r.URL.Query().Get("excerpt") == "1" {
+		nodes.ServeSafePlainTextExcerpt(w, h.cfg.DataDir, rec.OwnerID, target.RelPath)
+		return
+	}
 	nodes.ServeSafePlainTextPreview(w, h.cfg.DataDir, rec.OwnerID, target.RelPath)
 }
 

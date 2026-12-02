@@ -57,6 +57,7 @@ type ServerStats struct {
 	TotalDriveUsedBytes      int64                 `json:"totalDriveUsedBytes"`
 	TotalTrashBytes          int64                 `json:"totalTrashBytes"`
 	TotalAllocatedQuotaBytes int64                 `json:"totalAllocatedQuotaBytes"`
+	SmartDedupEnabled        bool                  `json:"smartDedupEnabled"`
 	DuplicateSavingsBytes    int64                 `json:"duplicateSavingsBytes"`
 	Backups                  []database.BackupInfo `json:"backups"`
 	Users                    []UserSummary         `json:"users"`
@@ -103,10 +104,11 @@ func (s *Service) GetStats(ctx context.Context) (*ServerStats, error) {
 	}
 
 	stats := &ServerStats{
-		Disk:        disk,
-		TotalUsers:  len(users),
-		Users:       users,
-		RecentFiles: make([]RecentSystemFile, 0),
+		SmartDedupEnabled: s.cfg.SmartDedupEnabled,
+		Disk:              disk,
+		TotalUsers:        len(users),
+		Users:             users,
+		RecentFiles:       make([]RecentSystemFile, 0),
 	}
 
 	for _, u := range users {

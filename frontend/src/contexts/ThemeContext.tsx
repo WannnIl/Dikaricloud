@@ -27,6 +27,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const apply = () => {
       const isDark = mode === 'dark' || (mode === 'system' && media.matches);
       document.documentElement.classList.toggle('dark', isDark);
+      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', isDark ? '#0E0E0F' : '#F8F7F4');
       setResolved(isDark ? 'dark' : 'light');
     };
 

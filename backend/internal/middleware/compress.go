@@ -35,6 +35,7 @@ func GzipMiddleware(next http.Handler) http.Handler {
 		p := r.URL.Path
 		if strings.HasSuffix(p, "/stream") ||
 			strings.HasSuffix(p, "/download") ||
+			strings.HasSuffix(p, "/sync-blocks") ||
 			strings.HasSuffix(p, "/archive") ||
 			strings.HasSuffix(p, "/thumbnail") ||
 			strings.Contains(p, "/chunks/") {

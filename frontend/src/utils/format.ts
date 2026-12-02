@@ -10,7 +10,7 @@ export function formatBytes(bytes: number, decimals = 1): string {
 }
 
 export function formatQuota(quotaBytes: number): string {
-  if (quotaBytes <= 0) return 'Tanpa Batas';
+  if (quotaBytes <= 0) return 'Tanpa batas';
   return formatBytes(quotaBytes);
 }
 

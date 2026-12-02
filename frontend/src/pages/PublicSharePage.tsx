@@ -3,7 +3,6 @@ import { useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   ChevronRight,
-  Cloud,
   Download,
   Eye,
   Lock,
@@ -13,6 +12,8 @@ import {
 } from 'lucide-react';
 import { ApiRequestError, publicSharesApi } from '../api/client';
 import { FileTypeBadge } from '../components/drive/FileTypeBadge';
+import { Brand } from '../components/Brand';
+import { CollectionEmpty } from '../components/layout/CollectionLayout';
 import { PreviewModal } from '../components/preview/PreviewModal';
 import { useTheme } from '../contexts/ThemeContext';
 import type { PublicNodeItem, PublicShareContent } from '../types/api';
@@ -66,7 +67,7 @@ function PublicShareView({ token }: { token: string }) {
       setPassword('');
       await loadShare();
     } catch (err) {
-      setUnlockError(err instanceof ApiRequestError ? err.message : 'Password salah');
+      setUnlockError(err instanceof ApiRequestError ? err.message : 'Kata sandi salah');
     } finally {
       setUnlocking(false);
     }
@@ -91,50 +92,46 @@ function PublicShareView({ token }: { token: string }) {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-zinc-50 dark:bg-zinc-950">
+    <div className="min-h-dvh flex flex-col bg-[var(--paper)]">
       {/* Topbar */}
-      <header className="flex items-center justify-between px-4 sm:px-8 h-14 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-sky-600 flex items-center justify-center text-white">
-            <Cloud className="w-4 h-4" />
-          </div>
-          <div>
-            <span className="text-sm font-bold">Dikaricloud</span>
-            <span className="ml-2 text-xs text-zinc-500">Tautan Berbagi</span>
-          </div>
+      <header className="flex items-center justify-between px-4 sm:px-8 h-[3.75rem] bg-[var(--surface)] border-b border-[var(--rule)]">
+        <div className="flex min-w-0 items-center gap-3">
+          <Brand />
+          <span className="border-l border-[var(--rule)] pl-3 text-xs font-medium text-[var(--muted)]">Tautan berbagi</span>
         </div>
         <button
           type="button"
           onClick={cycleTheme}
           aria-label="Ubah tema"
-          className="p-2 rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          title={resolved === 'dark' ? 'Mode terang' : 'Mode gelap'}
+          className="rail-icon"
         >
           {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
         </button>
       </header>
 
-      <main className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-8 flex flex-col">
+      <main className="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-8 flex flex-col">
         {loading ? (
-          <div role="status" className="py-20 text-center text-sm text-zinc-500">Memuat tautan berbagi...</div>
+          <div role="status" className="py-20 text-center text-sm text-[var(--muted)]">Memuat tautan berbagi…</div>
         ) : fatalError ? (
-          <div className="my-auto mx-auto w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-8 text-center space-y-3">
+          <div className="my-auto mx-auto w-full max-w-md rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-8 text-center space-y-3 shadow-sm">
             <AlertCircle className="w-10 h-10 text-rose-500 mx-auto" />
-            <h1 className="text-base font-semibold">Tautan Tidak Dapat Diakses</h1>
-            <p className="text-xs text-zinc-500 leading-relaxed">{fatalError}</p>
+            <h1 className="text-base font-semibold">Tautan tidak dapat diakses</h1>
+            <p className="text-xs text-[var(--muted)] leading-relaxed">{fatalError}</p>
             <div className="flex flex-wrap items-center justify-center gap-3 text-sm">
               <button type="button" onClick={() => void loadShare()} className="rounded-lg border px-3 py-2 font-medium">Coba lagi</button>
-              {folderId && <button type="button" onClick={() => setSearchParams({})} className="text-sky-700 underline dark:text-sky-400">Kembali ke tautan utama</button>}
+              {folderId && <button type="button" onClick={() => setSearchParams({})} className="text-[var(--accent-text)] underline">Kembali ke tautan utama</button>}
             </div>
           </div>
         ) : content?.requiresPassword ? (
           /* Password Gate */
-          <div className="my-auto mx-auto w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 sm:p-8 shadow-sm space-y-5">
+          <div className="my-auto mx-auto w-full max-w-sm rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-6 sm:p-8 shadow-sm space-y-5">
             <div className="text-center space-y-2">
               <div className="w-11 h-11 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
                 <Lock className="w-5 h-5" />
               </div>
-              <h1 className="text-base font-bold break-all">{content.share.name}</h1>
-              <p className="text-xs text-zinc-500">Masukkan password untuk membuka tautan ini.</p>
+              <h1 className="text-xl font-semibold leading-tight tracking-tight break-all">{content.share.name}</h1>
+              <p className="text-xs text-[var(--muted)]">Masukkan kata sandi untuk membuka tautan ini.</p>
             </div>
 
             {unlockError && (
@@ -150,23 +147,23 @@ function PublicShareView({ token }: { token: string }) {
                 autoFocus
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Password tautan"
-                aria-label="Password tautan"
-                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                placeholder="Kata sandi tautan"
+                aria-label="Kata sandi tautan"
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2.5 text-sm"
               />
               <button
                 type="submit"
                 disabled={unlocking}
-                className="w-full py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-sm font-medium"
+                className="w-full py-2.5 rounded-lg action-primary disabled:opacity-50 text-sm font-medium"
               >
-                {unlocking ? 'Membuka...' : 'Buka Tautan'}
+                {unlocking ? 'Membuka…' : 'Buka tautan'}
               </button>
             </form>
           </div>
         ) : content?.share.type === 'FILE' && content.rootNode ? (
           /* Single File Share Card */
-          <div className="my-auto mx-auto w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 sm:p-8 shadow-sm text-center space-y-5">
-            <div className="mx-auto w-24 h-24 rounded-2xl bg-zinc-100 dark:bg-zinc-950 flex items-center justify-center overflow-hidden border border-zinc-200 dark:border-zinc-800">
+          <div className="my-auto mx-auto grid w-full max-w-2xl items-center gap-5 rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-6 shadow-sm sm:grid-cols-[7rem_minmax(0,1fr)] sm:gap-x-7 sm:p-8">
+            <div className="flex size-20 items-center justify-center overflow-hidden rounded-xl border border-[var(--rule)] bg-[var(--paper)] sm:row-span-2 sm:size-28">
               {content.rootNode.hasThumbnail ? (
                 <img
                   src={publicSharesApi.thumbnailUrl(token, content.rootNode.id)}
@@ -184,8 +181,8 @@ function PublicShareView({ token }: { token: string }) {
             </div>
 
             <div className="space-y-1">
-              <h1 className="text-base font-bold break-all">{content.rootNode.name}</h1>
-              <p className="text-xs text-zinc-500">
+              <h1 className="page-title break-all">{content.rootNode.name}</h1>
+              <p className="text-xs text-[var(--muted)]">
                 {formatBytes(content.rootNode.sizeBytes)} · Diperbarui {formatShortDate(content.rootNode.updatedAt)}
               </p>
               {content.share.expiresAt && (
@@ -195,15 +192,15 @@ function PublicShareView({ token }: { token: string }) {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+            <div className="flex flex-wrap items-center gap-2.5">
               {(content.rootNode.isSafeStream || content.rootNode.isTextPreviewable) && (
                 <button
                   type="button"
                   onClick={() => setPreviewItem(content.rootNode!)}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
                 >
-                  <Play className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                  <span>Pratinjau / Putar</span>
+                  <Play className="w-4 h-4 text-[var(--accent-text)]" />
+                  <span>Pratinjau</span>
                 </button>
               )}
 
@@ -211,14 +208,14 @@ function PublicShareView({ token }: { token: string }) {
                 <a
                   href={publicSharesApi.downloadUrl(token, content.rootNode.id)}
                   download={content.rootNode.name}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg action-primary text-sm font-medium"
                 >
                   <Download className="w-4 h-4" />
-                  <span>Unduh File</span>
+                  <span>Unduh file</span>
                 </a>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-medium">
-                  <Eye className="w-4 h-4" /> Mode Hanya Lihat (Unduhan Dinonaktifkan)
+                  <Eye className="w-4 h-4" /> Hanya lihat · unduhan dinonaktifkan
                 </span>
               )}
             </div>
@@ -229,26 +226,24 @@ function PublicShareView({ token }: { token: string }) {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <div className="flex items-center flex-wrap gap-1 text-sm">
-                  {(content?.breadcrumbs || []).map((b, idx) => (
+                  {(content?.breadcrumbs || []).slice(0, -1).map((b, idx) => (
                     <div key={b.id} className="inline-flex min-w-0 max-w-full items-center gap-1">
                       {idx > 0 && <ChevronRight className="w-4 h-4 text-zinc-400" />}
                       <button
                         type="button"
                         onClick={() => navigateFolder(b.id)}
                         title={b.name}
-                        aria-current={idx === (content?.breadcrumbs?.length || 1) - 1 ? 'page' : undefined}
-                        className={`truncate px-2 py-1 rounded-lg hover:bg-zinc-200/70 dark:hover:bg-zinc-800 ${
-                          idx === (content?.breadcrumbs?.length || 1) - 1 ? 'font-bold' : 'text-zinc-500'
-                        }`}
+                        className="truncate rounded-md py-1 pr-2 text-[var(--muted)] hover:underline"
                       >
                         {b.name}
                       </button>
                     </div>
                   ))}
                 </div>
+                <h1 className="page-title">{content?.currentFolder?.name || content?.share.name}</h1>
                 {!allowDownload && (
                   <p className="text-xs text-amber-600 dark:text-amber-400 mt-1 inline-flex items-center gap-1">
-                    <Eye className="w-3.5 h-3.5" /> Tautan ini dalam mode Hanya Lihat (View Only)
+                    <Eye className="w-3.5 h-3.5" /> Hanya lihat · unduhan dinonaktifkan
                   </p>
                 )}
               </div>
@@ -256,26 +251,26 @@ function PublicShareView({ token }: { token: string }) {
               {allowDownload && content?.currentFolder && (
                 <a
                   href={publicSharesApi.downloadUrl(token, content.currentFolder.id)}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium self-start sm:self-auto"
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg action-primary text-xs font-medium self-start sm:self-auto"
                 >
                   <Download className="w-4 h-4" />
-                  <span>Unduh Folder (.zip)</span>
+                  <span>Unduh folder ZIP</span>
                 </a>
               )}
             </div>
 
             {(content?.items || []).length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-300 dark:border-zinc-800 py-16 text-center text-xs text-zinc-500">
-                Folder ini kosong.
-              </div>
+              <CollectionEmpty icon={<Eye className="size-6" />} title="Folder kosong">
+                Belum ada file atau subfolder yang dibagikan di lokasi ini.
+              </CollectionEmpty>
             ) : (
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
+              <div className="overflow-x-auto rounded-xl border border-[var(--rule)] bg-[var(--surface)]">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/50 text-zinc-500">
+                  <thead className="border-b border-[var(--rule)] bg-zinc-50 dark:bg-zinc-950/50 text-[var(--muted)]">
                     <tr>
                       <th className="px-4 py-3 font-semibold">Nama</th>
                       <th className="px-4 py-3 font-semibold hidden sm:table-cell">Ukuran</th>
-                      <th className="px-4 py-3 font-semibold hidden md:table-cell">Diperbarui</th>
+                      <th className="px-4 py-3 font-semibold hidden md:table-cell">Diubah</th>
                       <th className="px-4 py-3 font-semibold text-right">Aksi</th>
                     </tr>
                   </thead>
@@ -289,7 +284,7 @@ function PublicShareView({ token }: { token: string }) {
                             className="flex items-center gap-2.5 text-left group"
                           >
                             <FileTypeBadge type={it.type} mimeType={it.mimeType} extension={it.extension} />
-                            <span className="font-medium group-hover:text-sky-600 dark:group-hover:text-sky-400 break-all">
+                            <span className="text-sm font-semibold group-hover:text-[var(--accent-text)] break-all">
                               {it.name}
                             </span>
                           </button>
@@ -315,7 +310,7 @@ function PublicShareView({ token }: { token: string }) {
                               <a
                                 href={publicSharesApi.downloadUrl(token, it.id)}
                                 title="Unduh"
-                                className="p-1.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white"
+                                className="p-1.5 rounded-md action-primary"
                               >
                                 <Download className="w-3.5 h-3.5" />
                               </a>

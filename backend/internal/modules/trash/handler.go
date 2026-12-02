@@ -3,12 +3,16 @@ package trash
 import (
 	"errors"
 	"net/http"
+	"os"
 	"strings"
+
+	"github.com/go-chi/chi/v5"
 
 	"dikaricloud/backend/internal/middleware"
 	"dikaricloud/backend/internal/modules/audit"
 	"dikaricloud/backend/internal/modules/nodes"
 	"dikaricloud/backend/internal/pkg/response"
+	"dikaricloud/backend/internal/storage"
 )
 
 type Handler struct {
@@ -130,4 +134,66 @@ func (h *Handler) DeletePermanent(w http.ResponseWriter, r *http.Request) {
 		"deletedCount": deletedCount,
 		"freedBytes":   freedBytes,
 	})
+}
+
+func (h *Handler) resolveFileOrWriteErr(w http.ResponseWriter, r *http.Request) (*TrashedFile, bool) {
+	u := middleware.CurrentUser(r)
+	file, err := h.svc.ResolveTrashedFile(r.Context(), u.ID, chi.URLParam(r, "id"))
+	if err != nil {
+		switch {
+		case errors.Is(err, nodes.ErrNodeNotFound):
+			response.NotFound(w, err.Error())
+		case errors.Is(err, storage.ErrPathTraversal):
+			response.Forbidden(w, "PATH_DENIED", err.Error())
+		default:
+			response.InternalError(w)
+		}
+		return nil, false
+	}
+	return file, true
+}
+
+func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
+	file, ok := h.resolveFileOrWriteErr(w, r)
+	if !ok {
+		return
+	}
+	nodes.ServeSafeInlineStreamFile(w, r, file.DiskPath, file.Name, file.MimeType, file.Extension)
+}
+
+func (h *Handler) PreviewText(w http.ResponseWriter, r *http.Request) {
+	file, ok := h.resolveFileOrWriteErr(w, r)
+	if !ok {
+		return
+	}
+	nodes.ServeSafePlainTextFile(w, file.DiskPath, r.URL.Query().Get("excerpt") == "1")
+}
+
+func (h *Handler) Thumbnail(w http.ResponseWriter, r *http.Request) {
+	file, ok := h.resolveFileOrWriteErr(w, r)
+	if !ok {
+		return
+	}
+	if file.ThumbStatus != "READY" {
+		response.NotFound(w, "Thumbnail belum tersedia untuk file ini.")
+		return
+	}
+	thumbPath := h.svc.ThumbPath(file.ID)
+	fi, err := os.Lstat(thumbPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		response.NotFound(w, "File thumbnail tidak ditemukan.")
+		return
+	}
+	f, err := os.Open(thumbPath)
+	if err != nil {
+		response.NotFound(w, "File thumbnail tidak ditemukan.")
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; sandbox")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	http.ServeContent(w, r, file.ID+".jpg", fi.ModTime(), f)
 }

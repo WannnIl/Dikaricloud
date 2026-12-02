@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Folder,
+  File,
   Pause,
   Play,
   RotateCcw,
@@ -42,11 +43,11 @@ export function UploadQueueDrawer() {
   return (
     <aside
       aria-label="Antrean unggahan"
-      className="fixed bottom-2 right-2 z-40 flex max-h-[calc(100dvh-4.5rem)] w-[calc(100%-1rem)] max-w-md flex-col rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xl overflow-hidden sm:bottom-4 sm:right-4"
+      className="fixed bottom-2 right-2 z-40 flex max-h-[calc(100dvh-4.5rem)] w-[calc(100%-1rem)] max-w-md flex-col rounded-xl border border-[var(--rule)] bg-[var(--surface)] shadow-xl overflow-hidden sm:bottom-4 sm:right-4"
     >
-      <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-2 bg-zinc-900 dark:bg-zinc-950 text-white">
+      <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-2 bg-zinc-900 dark:bg-zinc-800 text-white">
         <div className="flex items-center gap-2.5 min-w-0">
-          <UploadCloud className="w-4 h-4 text-sky-400 shrink-0" />
+          <UploadCloud className="w-5 h-5 text-zinc-100 shrink-0" />
           <div className="min-w-0 text-sm font-medium">
             <p className="truncate">
             {activeCount > 0
@@ -63,7 +64,7 @@ export function UploadQueueDrawer() {
               onClick={clearFinished}
               aria-label="Bersihkan unggahan yang selesai dari daftar"
               title="Bersihkan unggahan yang selesai dari daftar"
-              className="text-xs px-2 py-1 rounded text-zinc-300 hover:text-white hover:bg-zinc-800"
+              className="text-xs px-2 py-1 rounded text-zinc-200 hover:text-white hover:bg-zinc-700"
             >
               Bersihkan
             </button>
@@ -75,7 +76,7 @@ export function UploadQueueDrawer() {
             aria-expanded={!isMinimized}
             aria-controls={isMinimized ? undefined : 'upload-queue-list'}
             aria-label={isMinimized ? 'Buka daftar unggahan' : 'Kecilkan daftar unggahan'}
-            className="grid size-9 place-items-center rounded text-zinc-300 hover:text-white hover:bg-zinc-800"
+            className="grid size-10 place-items-center rounded text-zinc-200 hover:text-white hover:bg-zinc-700"
           >
             {isMinimized ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>
@@ -84,7 +85,7 @@ export function UploadQueueDrawer() {
 
       {activeCount > 0 && (
         <div className="h-1 w-full shrink-0 bg-zinc-200 dark:bg-zinc-800">
-          <div className="h-full bg-sky-600 transition-all duration-200" style={{ width: `${overallPct}%` }} />
+          <div className="h-full bg-[var(--accent)] transition-all duration-200" style={{ width: `${overallPct}%` }} />
         </div>
       )}
 
@@ -92,12 +93,13 @@ export function UploadQueueDrawer() {
         <ul id="upload-queue-list" className="min-h-0 max-h-72 overflow-y-auto overscroll-contain divide-y divide-zinc-100 dark:divide-zinc-800/80">
           {tasks.map((t) => {
             const fraction = t.totalBytes ? t.uploadedBytes / t.totalBytes : t.committedItems / t.itemCount;
+            const ItemIcon = t.isFolder ? Folder : File;
             const pct = t.status === 'completed' ? 100 : Math.min(99, Math.floor(fraction * 100));
             return (
-              <li key={t.id} className="px-4 py-3 text-xs space-y-1.5">
+              <li key={t.id} className="px-4 py-3 text-sm space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex min-w-0 items-center gap-2 font-medium text-zinc-900 dark:text-zinc-100" title={t.name}>
-                    {t.isFolder && <Folder aria-label="Folder" className="w-4 h-4 shrink-0 text-sky-600 dark:text-sky-400" />}
+                    <ItemIcon aria-hidden="true" className="size-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
                     <span className="truncate">{t.name}</span>
                   </span>
                   <div className="flex items-center gap-1 shrink-0">
@@ -107,7 +109,7 @@ export function UploadQueueDrawer() {
                         onClick={() => pauseTask(t.id)}
                         aria-label={`Jeda unggahan ${t.name}`}
                         title="Jeda unggahan"
-                        className="grid size-9 place-items-center rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300"
+                        className="grid size-10 place-items-center rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300"
                       >
                         <Pause className="w-3.5 h-3.5" />
                       </button>
@@ -118,9 +120,9 @@ export function UploadQueueDrawer() {
                         onClick={() => resumeTask(t.id)}
                         aria-label={`Lanjutkan unggahan ${t.name}`}
                         title="Lanjutkan unggahan"
-                        className="grid size-9 place-items-center rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sky-600 dark:text-sky-400"
+                        className="inline-flex h-10 items-center gap-1 rounded border px-2 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 text-[var(--accent-text)]"
                       >
-                        <Play className="w-3.5 h-3.5" />
+                        <Play className="w-3.5 h-3.5" /> <span>Lanjut</span>
                       </button>
                     )}
                     {t.status === 'error' && (
@@ -129,9 +131,9 @@ export function UploadQueueDrawer() {
                         onClick={() => resumeTask(t.id)}
                         aria-label={`Coba lagi unggahan ${t.name}`}
                         title="Coba lagi"
-                        className="grid size-9 place-items-center rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-amber-600 dark:text-amber-400"
+                        className="inline-flex h-10 items-center gap-1 rounded border px-2 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 text-amber-700 dark:text-amber-400"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
+                        <RotateCcw className="w-3.5 h-3.5" /> <span>Ulangi</span>
                       </button>
                     )}
                     {t.status !== 'completed' ? (
@@ -140,7 +142,7 @@ export function UploadQueueDrawer() {
                         onClick={() => setCancelId(t.id)}
                         aria-label={`Batalkan unggahan ${t.name}`}
                         title="Batalkan unggahan"
-                        className="grid size-9 place-items-center rounded hover:bg-rose-50 dark:hover:bg-rose-950/50 text-zinc-400 hover:text-rose-600"
+                        className="grid size-10 place-items-center rounded hover:bg-rose-50 dark:hover:bg-rose-950/50 text-[var(--muted)] hover:text-rose-600"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -150,7 +152,7 @@ export function UploadQueueDrawer() {
                         onClick={() => void cancelTask(t.id)}
                         aria-label={`Hapus ${t.name} dari daftar unggahan`}
                         title="Hapus dari daftar"
-                        className="grid size-9 place-items-center rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-400"
+                        className="grid size-10 place-items-center rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-[var(--muted)]"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -159,7 +161,7 @@ export function UploadQueueDrawer() {
                 </div>
 
                 <div role="progressbar" aria-label={`Progres unggahan ${t.name}`} aria-valuenow={pct}
-                  aria-valuemin={0} aria-valuemax={100} className="h-1.5 w-full rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
+                  aria-valuemin={0} aria-valuemax={100} className="h-1 w-full rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
                   <div
                     className={`h-full transition-all duration-150 ${
                       t.status === 'completed'
@@ -168,20 +170,20 @@ export function UploadQueueDrawer() {
                         ? 'bg-rose-500'
                         : t.status === 'paused'
                         ? 'bg-amber-500'
-                        : 'bg-sky-600'
+                        : 'bg-[var(--accent)]'
                     }`}
                     style={{ width: `${pct}%` }}
                   />
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs tabular-nums text-zinc-600 dark:text-zinc-300">
                   <span>
                     {t.isFolder && (t.fileCount ? `${t.completedFiles}/${t.fileCount} file · ` : 'Folder kosong · ')}
                     {formatBytes(t.uploadedBytes)} / {formatBytes(t.totalBytes)} ({pct}%)
                   </span>
                   <span className="flex items-center gap-1">
-                    {t.status === 'uploading' && formatSpeed(t.speedBps)}
-                    {t.status === 'queued' && 'Dalam antrean...'}
+                    {t.status === 'uploading' && (t.speedBps > 0 ? formatSpeed(t.speedBps) : 'Mengunggah')}
+                    {t.status === 'queued' && 'Menunggu'}
                     {t.status === 'paused' && 'Dijeda'}
                     {t.status === 'completed' && (
                       <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">

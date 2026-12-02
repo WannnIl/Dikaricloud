@@ -54,7 +54,7 @@ export function MarkdownRenderer({ content }: { content: string }) {
         3: 'text-lg font-semibold mt-3.5 mb-1.5',
         4: 'text-base font-semibold mt-3 mb-1',
         5: 'text-sm font-semibold mt-2.5 mb-1',
-        6: 'text-xs font-semibold uppercase tracking-wider text-zinc-500 mt-2 mb-1',
+        6: 'text-xs font-semibold uppercase tracking-wider text-[var(--muted)] mt-2 mb-1',
       };
       elements.push(
         <div key={key++} role="heading" aria-level={level} className={styles[level]}>
@@ -151,7 +151,7 @@ function renderInline(text: string): ReactNode[] {
     const raw = match[0];
     if (raw.startsWith('`') && raw.endsWith('`')) {
       tokens.push(
-        <code key={k++} className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 font-mono text-xs text-sky-700 dark:text-sky-300">
+        <code key={k++} className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 font-mono text-xs text-[var(--accent-text)]">
           {raw.slice(1, -1)}
         </code>
       );
@@ -172,7 +172,7 @@ function renderInline(text: string): ReactNode[] {
               href={href}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-sky-600 dark:text-sky-400 underline underline-offset-2"
+              className="text-[var(--accent-text)] underline underline-offset-2"
             >
               {label}
             </a>

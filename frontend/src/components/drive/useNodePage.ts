@@ -8,6 +8,7 @@ export function useNodePage(query: ListNodesQuery) {
   const [position, setPosition] = useState({ key, page: 1 });
   const page = position.key === key ? position.page : 1;
   const [totalPages, setTotalPages] = useState(1);
+  const [totalItems, setTotalItems] = useState(0);
   const [items, setItems] = useState<DriveNode[]>([]);
   const [breadcrumbs, setBreadcrumbs] = useState<Breadcrumb[]>([]);
   const [loading, setLoading] = useState(true);
@@ -24,6 +25,7 @@ export function useNodePage(query: ListNodesQuery) {
         if (controller.signal.aborted) return;
         const last = Math.max(1, meta?.totalPages ?? 1);
         setTotalPages(last);
+        setTotalItems(meta?.totalItems ?? data.items.length);
         if (page > last) {
           setPosition({ key, page: last });
           return;
@@ -42,5 +44,5 @@ export function useNodePage(query: ListNodesQuery) {
   }, [key, page, parentId, q, scope, type, sortBy, sortOrder, revision]);
 
   const setPage = (next: number) => setPosition({ key, page: next });
-  return { items, setItems, breadcrumbs, loading, error, refresh, page, totalPages, setPage };
+  return { items, setItems, breadcrumbs, loading, error, refresh, page, totalPages, totalItems, setPage };
 }

@@ -1,11 +1,11 @@
 {
-  "name": "Dikaricloud — Personal Cloud Storage",
+  "name": "Dikaricloud — Penyimpanan Cloud Pribadi",
   "short_name": "Dikaricloud",
-  "description": "Self-hosted Personal Cloud Storage di Proxmox",
+  "description": "Penyimpanan cloud pribadi self-hosted",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#09090b",
-  "theme_color": "#0284c7",
+  "background_color": "#f8f7f4",
+  "theme_color": "#f8f7f4",
   "orientation": "any",
   "icons": [
     {

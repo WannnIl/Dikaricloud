@@ -118,6 +118,9 @@ func NewApp(cfg *config.Config) (*App, error) {
 		api.Group(func(priv chi.Router) {
 			priv.Use(middleware.RequireAuth(cfg.CookieName, authSvc))
 
+			priv.Get("/devices/windows-amd64/download", servePCClient)
+			priv.Head("/devices/windows-amd64/download", servePCClient)
+
 			priv.Post("/auth/logout", authHandler.Logout)
 			priv.Get("/auth/me", authHandler.Me)
 			priv.Patch("/auth/password", authHandler.ChangePassword)
@@ -130,6 +133,8 @@ func NewApp(cfg *config.Config) (*App, error) {
 			priv.Route("/nodes", func(nr chi.Router) {
 				nr.Get("/", nodesHandler.List)
 				nr.Get("/recent", nodesHandler.Recent)
+				nr.Get("/sync-manifest", nodesHandler.SyncManifest)
+				nr.Post("/sync-mutation", nodesHandler.SyncMutation)
 				nr.Get("/duplicates", nodesHandler.Duplicates)
 				nr.Post("/folders", nodesHandler.CreateFolder)
 				nr.Post("/files", nodesHandler.CreateFile)
@@ -142,6 +147,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 				nr.Patch("/{id}", nodesHandler.Rename)
 				nr.Patch("/{id}/star", nodesHandler.ToggleStar)
 				nr.Put("/{id}/content", nodesHandler.UpdateContent)
+				nr.Get("/{id}/sync-blocks", nodesHandler.SyncBlocks)
 				nr.Get("/{id}/download", nodesHandler.Download)
 				nr.Get("/{id}/stream", nodesHandler.Stream)
 				nr.Get("/{id}/preview-text", nodesHandler.PreviewText)
@@ -154,6 +160,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 				ur.Get("/{uploadId}", uploadsHandler.GetStatus)
 				ur.Put("/{uploadId}/chunks/{index}", uploadsHandler.UploadChunk)
 				ur.Post("/{uploadId}/complete", uploadsHandler.Complete)
+				ur.Post("/{uploadId}/sync-complete", uploadsHandler.SyncComplete)
 				ur.Delete("/{uploadId}", uploadsHandler.Cancel)
 			})
 
@@ -161,6 +168,9 @@ func NewApp(cfg *config.Config) (*App, error) {
 				tr.Get("/", trashHandler.List)
 				tr.Post("/restore", trashHandler.Restore)
 				tr.Delete("/", trashHandler.DeletePermanent)
+				tr.Get("/{id}/stream", trashHandler.Stream)
+				tr.Get("/{id}/preview-text", trashHandler.PreviewText)
+				tr.Get("/{id}/thumbnail", trashHandler.Thumbnail)
 			})
 
 			priv.Route("/shares", func(sr chi.Router) {

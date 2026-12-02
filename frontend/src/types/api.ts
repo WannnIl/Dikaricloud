@@ -33,6 +33,14 @@ export interface PaginationMeta {
 export type NodeType = 'FILE' | 'FOLDER';
 
 export interface DriveNode {
+  folderCover?: {
+    id: string;
+    name: string;
+    updatedAt: string;
+    mimeType?: string;
+    ready: boolean;
+    isSafeStream?: boolean;
+  };
   id: string;
   userId: string;
   parentId: string | null;
@@ -87,6 +95,11 @@ export interface TrashItem {
   origParentId: string | null;
   origPath: string;
   trashedAt: string;
+  updatedAt?: string;
+  hasThumbnail?: boolean;
+  isSafeStream?: boolean;
+  isTextPreviewable?: boolean;
+  folderCover?: DriveNode['folderCover'];
 }
 
 export type SharePermission = 'VIEW_ONLY' | 'ALLOW_DOWNLOAD';
@@ -98,6 +111,13 @@ export interface ShareRecord {
   nodeName: string;
   nodeType: NodeType;
   sizeBytes: number;
+  mimeType?: string;
+  extension?: string;
+  hasThumbnail?: boolean;
+  isSafeStream?: boolean;
+  isTextPreviewable?: boolean;
+  nodeUpdatedAt?: string;
+  folderCover?: DriveNode['folderCover'];
   hasPassword: boolean;
   permission: SharePermission;
   expiresAt: string | null;
@@ -191,6 +211,7 @@ export interface ServerStats {
   totalDriveUsedBytes: number;
   totalTrashBytes: number;
   totalAllocatedQuotaBytes: number;
+  smartDedupEnabled: boolean;
   duplicateSavingsBytes: number;
   backups: BackupInfo[];
   users: UserSummary[];

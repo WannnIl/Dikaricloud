@@ -26,7 +26,7 @@ export function DriveDialog({ titleId, width, busy, onCancel, children }: Props)
         if (!busy) onCancel();
       }}
       onKeyDown={event => event.stopPropagation()}
-      className={`fixed inset-0 m-auto w-[calc(100%-2rem)] ${width} max-h-[calc(100dvh-2rem)] overflow-auto rounded-xl bg-white p-0 text-zinc-900 shadow-xl backdrop:bg-zinc-950/60 dark:bg-zinc-900 dark:text-zinc-100`}
+      className={`fixed inset-0 m-auto w-[calc(100%-2rem)] ${width} max-h-[calc(100dvh-2rem)] overflow-auto rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-0 text-[var(--ink)] shadow-xl backdrop:bg-zinc-950/60`}
     >
       {children}
     </dialog>

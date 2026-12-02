@@ -24,14 +24,15 @@ type destination struct {
 }
 
 type publisher struct {
-	s           *Service
-	ctx         context.Context
-	tx          *sql.Tx
-	userID, now string
-	folders     map[string]destination
-	undo        []func()
-	jobs        []media.Job
-	replaced    string
+	s             *Service
+	ctx           context.Context
+	tx            *sql.Tx
+	userID, now   string
+	folders       map[string]destination
+	undo          []func()
+	jobs          []media.Job
+	replaced      string
+	linkedStaging []string
 }
 
 func (s *Service) beginPublish(ctx context.Context, userID string) (*publisher, error) {
@@ -69,6 +70,9 @@ func (p *publisher) commit() error {
 		return err
 	}
 	p.undo = nil
+	for _, temp := range p.linkedStaging {
+		_ = os.Remove(temp)
+	}
 	if p.replaced != "" && p.s.thumbs != nil {
 		p.s.thumbs.DeleteThumb(p.replaced)
 	}
@@ -140,6 +144,27 @@ func (p *publisher) folder(parent destination, name string) (destination, error)
 	return folder, nil
 }
 
+// installUpload keeps the independently writable staging inode until commit
+// when a hard link is used. A rolled-back session can safely receive chunks.
+func (p *publisher) installUpload(file stagedFile, rel, disk string) error {
+	if p.s.cfg.SmartDedupEnabled {
+		linked, err := storage.LinkVerifiedUpload(p.ctx, p.tx, p.s.cfg.DataDir, p.userID, rel, disk, file.sha256, file.Size, file.prepared)
+		if err != nil {
+			return err
+		}
+		if linked {
+			p.linkedStaging = append(p.linkedStaging, file.tempPath)
+			p.undo = append(p.undo, func() { _ = os.Remove(disk) })
+			return nil
+		}
+	}
+	if err := storage.AtomicMove(file.tempPath, disk); err != nil {
+		return err
+	}
+	p.undo = append(p.undo, func() { _ = storage.AtomicMove(disk, file.tempPath) })
+	return nil
+}
+
 // publishNew reserves a unique destination on disk without replacing a sibling.
 // The staged source is restored if any later database operation fails.
 func (p *publisher) publishNew(parent destination, desired string, file stagedFile) (string, error) {
@@ -163,11 +188,10 @@ func (p *publisher) publishNew(parent destination, desired string, file stagedFi
 		_ = os.Remove(disk)
 		return "", err
 	}
-	if err := storage.AtomicMove(file.tempPath, disk); err != nil {
+	if err := p.installUpload(file, rel, disk); err != nil {
 		_ = os.Remove(disk)
 		return "", err
 	}
-	p.undo = append(p.undo, func() { _ = storage.AtomicMove(disk, file.tempPath) })
 	nodeID := id.NewUUID()
 	_, err = p.tx.ExecContext(p.ctx, `INSERT INTO nodes
 			(id,user_id,parent_id,name,type,rel_path,size_bytes,mime_type,extension,sha256,created_at,updated_at)
@@ -212,10 +236,9 @@ func (p *publisher) replaceExisting(parent destination, name string, file staged
 		return "", "", err
 	}
 	p.undo = append(p.undo, func() { _ = os.Rename(backup, disk) })
-	if err := storage.AtomicMove(file.tempPath, disk); err != nil {
+	if err := p.installUpload(file, rel, disk); err != nil {
 		return "", "", err
 	}
-	p.undo = append(p.undo, func() { _ = storage.AtomicMove(disk, file.tempPath) })
 	_, err = p.tx.ExecContext(p.ctx, `UPDATE nodes SET size_bytes=?, mime_type=?,extension=?,sha256=?,thumb_status='NONE',updated_at=? WHERE id=?`,
 		file.Size, file.mime, file.ext, file.sha256, p.now, nodeID)
 	if err != nil {

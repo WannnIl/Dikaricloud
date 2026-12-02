@@ -158,6 +158,7 @@ export interface ListNodesQuery {
 }
 
 export const nodesApi = {
+  get: (id: string, signal?: AbortSignal) => apiFetch<DriveNode>(`/api/v1/nodes/${encodeURIComponent(id)}`, { signal }),
   list: async (query: ListNodesQuery, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (query.scope) params.set('scope', query.scope);
@@ -218,8 +219,9 @@ export const nodesApi = {
   streamUrl: (id: string) => `/api/v1/nodes/${encodeURIComponent(id)}/stream`,
   thumbnailUrl: (id: string, updatedAt?: string) =>
     `/api/v1/nodes/${encodeURIComponent(id)}/thumbnail${updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : ''}`,
-  fetchPreviewText: async (id: string): Promise<{ text: string; truncated: boolean }> => {
-    const res = await fetch(`/api/v1/nodes/${encodeURIComponent(id)}/preview-text`, {
+  fetchPreviewText: async (id: string, options?: { excerpt?: boolean; signal?: AbortSignal }): Promise<{ text: string; truncated: boolean }> => {
+    const res = await fetch(`/api/v1/nodes/${encodeURIComponent(id)}/preview-text${options?.excerpt ? '?excerpt=1' : ''}`, {
+      signal: options?.signal,
       credentials: 'include',
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
     });
@@ -314,6 +316,23 @@ export const trashApi = {
     apiFetch<{ deletedCount: number; freedBytes: number }>('/api/v1/trash?all=true', {
       method: 'DELETE',
     }),
+  streamUrl: (id: string) => `/api/v1/trash/${encodeURIComponent(id)}/stream`,
+  thumbnailUrl: (id: string, updatedAt?: string) =>
+    `/api/v1/trash/${encodeURIComponent(id)}/thumbnail${updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : ''}`,
+  fetchPreviewText: async (id: string, options?: { excerpt?: boolean; signal?: AbortSignal }): Promise<{ text: string; truncated: boolean }> => {
+    const res = await fetch(`/api/v1/trash/${encodeURIComponent(id)}/preview-text${options?.excerpt ? '?excerpt=1' : ''}`, {
+      signal: options?.signal,
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (!res.ok) {
+      throw new ApiRequestError(res.status, 'PREVIEW_FAILED', 'Tidak dapat memuat pratinjau teks untuk item Sampah.');
+    }
+    return {
+      text: await res.text(),
+      truncated: res.headers.get('X-Preview-Truncated') === 'true',
+    };
+  },
 };
 
 export const sharesApi = {
@@ -382,17 +401,28 @@ export const sharedWithMeApi = {
     `/api/v1/shared-with-me/${encodeURIComponent(shareId)}/stream${
       nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''
     }`,
-  thumbnailUrl: (shareId: string, nodeId?: string) =>
-    `/api/v1/shared-with-me/${encodeURIComponent(shareId)}/thumbnail${
-      nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''
-    }`,
+  thumbnailUrl: (shareId: string, nodeId?: string, updatedAt?: string) => {
+    const qs = new URLSearchParams();
+    if (nodeId) qs.set('nodeId', nodeId);
+    if (updatedAt) qs.set('v', updatedAt);
+    const query = qs.toString();
+    return `/api/v1/shared-with-me/${encodeURIComponent(shareId)}/thumbnail${query ? `?${query}` : ''}`;
+  },
   downloadUrl: (shareId: string, nodeId?: string) =>
     `/api/v1/shared-with-me/${encodeURIComponent(shareId)}/download${
       nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ''
     }`,
-  fetchPreviewText: async (shareId: string, nodeId?: string): Promise<{ text: string; truncated: boolean }> => {
-    const qs = nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : '';
-    const res = await fetch(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/preview-text${qs}`, {
+  fetchPreviewText: async (
+    shareId: string,
+    nodeId?: string,
+    options?: { excerpt?: boolean; signal?: AbortSignal }
+  ): Promise<{ text: string; truncated: boolean }> => {
+    const qs = new URLSearchParams();
+    if (nodeId) qs.set('nodeId', nodeId);
+    if (options?.excerpt) qs.set('excerpt', '1');
+    const query = qs.toString();
+    const res = await fetch(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/preview-text${query ? `?${query}` : ''}`, {
+      signal: options?.signal,
       credentials: 'include',
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
     });

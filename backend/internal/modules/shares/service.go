@@ -29,22 +29,29 @@ var (
 )
 
 type ShareRecord struct {
-	ID            string  `json:"id"`
-	Token         string  `json:"token"`
-	NodeID        string  `json:"nodeId"`
-	NodeName      string  `json:"nodeName"`
-	NodeType      string  `json:"nodeType"`
-	SizeBytes     int64   `json:"sizeBytes"`
-	HasPassword   bool    `json:"hasPassword"`
-	Permission    string  `json:"permission"`
-	ExpiresAt     *string `json:"expiresAt"`
-	IsExpired     bool    `json:"isExpired"`
-	MaxDownloads  int     `json:"maxDownloads"`
-	DownloadCount int     `json:"downloadCount"`
-	AccessCount   int64   `json:"accessCount"`
-	IsActive      bool    `json:"isActive"`
-	CreatedAt     string  `json:"createdAt"`
-	UpdatedAt     string  `json:"updatedAt"`
+	ID                string             `json:"id"`
+	Token             string             `json:"token"`
+	NodeID            string             `json:"nodeId"`
+	NodeName          string             `json:"nodeName"`
+	NodeType          string             `json:"nodeType"`
+	SizeBytes         int64              `json:"sizeBytes"`
+	MimeType          string             `json:"mimeType"`
+	Extension         string             `json:"extension"`
+	HasThumbnail      bool               `json:"hasThumbnail"`
+	IsSafeStream      bool               `json:"isSafeStream"`
+	IsTextPreviewable bool               `json:"isTextPreviewable"`
+	NodeUpdatedAt     string             `json:"nodeUpdatedAt"`
+	FolderCover       *nodes.FolderCover `json:"folderCover,omitempty"`
+	HasPassword       bool               `json:"hasPassword"`
+	Permission        string             `json:"permission"`
+	ExpiresAt         *string            `json:"expiresAt"`
+	IsExpired         bool               `json:"isExpired"`
+	MaxDownloads      int                `json:"maxDownloads"`
+	DownloadCount     int                `json:"downloadCount"`
+	AccessCount       int64              `json:"accessCount"`
+	IsActive          bool               `json:"isActive"`
+	CreatedAt         string             `json:"createdAt"`
+	UpdatedAt         string             `json:"updatedAt"`
 }
 
 type CreateShareInput struct {
@@ -131,9 +138,12 @@ func parseFlexibleRFC3339(raw string) (time.Time, error) {
 func (s *Service) ListUserShares(ctx context.Context, userID string) ([]ShareRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT sh.id, sh.token, sh.node_id, n.name, n.type, n.size_bytes,
+		       n.mime_type, n.extension, n.thumb_status, n.updated_at,
+		       `+nodes.FolderCoverSelectSQL+`,
 		       sh.password_hash, sh.permission, sh.expires_at, sh.max_downloads, sh.download_count, sh.access_count, sh.is_active, sh.created_at, sh.updated_at
 		FROM shares sh
 		INNER JOIN nodes n ON n.id = sh.node_id
+		`+nodes.FolderCoverJoinSQL("n", 0)+`
 		WHERE sh.creator_id = ? AND n.is_trashed = 0
 		ORDER BY sh.created_at DESC
 	`, userID)
@@ -148,12 +158,22 @@ func (s *Service) ListUserShares(ctx context.Context, userID string) ([]ShareRec
 		var r ShareRecord
 		var pwdHash *string
 		var activeInt int
+		var thumbStatus, coverType, coverExt string
+		var cover nodes.FolderCover
 		if err := rows.Scan(
 			&r.ID, &r.Token, &r.NodeID, &r.NodeName, &r.NodeType, &r.SizeBytes,
+			&r.MimeType, &r.Extension, &thumbStatus, &r.NodeUpdatedAt,
+			&cover.ID, &cover.Name, &cover.UpdatedAt, &coverType, &cover.MimeType, &coverExt, &cover.Ready,
 			&pwdHash, &r.Permission, &r.ExpiresAt, &r.MaxDownloads, &r.DownloadCount, &r.AccessCount, &activeInt, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		r.HasThumbnail = thumbStatus == "READY"
+		if r.NodeType == "FILE" {
+			r.IsSafeStream = storage.IsSafeInlineStreamMime(r.MimeType, r.Extension)
+			r.IsTextPreviewable = storage.IsTextPreviewable(r.MimeType, r.Extension)
+		}
+		r.FolderCover = nodes.FinalizeFolderCover(cover, coverType, coverExt)
 		r.HasPassword = pwdHash != nil && *pwdHash != ""
 		r.IsActive = activeInt == 1
 		if r.ExpiresAt != nil && *r.ExpiresAt != "" {
@@ -226,13 +246,19 @@ func (s *Service) CreateShare(ctx context.Context, userID string, in CreateShare
 	}
 
 	return &ShareRecord{
-		ID:            shareID,
-		Token:         token,
-		NodeID:        node.ID,
-		NodeName:      node.Name,
-		NodeType:      node.Type,
-		SizeBytes:     node.SizeBytes,
-		HasPassword:   pwdHash != nil,
+		ID:                shareID,
+		Token:             token,
+		NodeID:            node.ID,
+		NodeName:          node.Name,
+		NodeType:          node.Type,
+		SizeBytes:         node.SizeBytes,
+		MimeType:          node.MimeType,
+		Extension:         node.Extension,
+		HasThumbnail:      node.HasThumbnail,
+		IsSafeStream:      node.IsSafeStream,
+		IsTextPreviewable: node.IsTextPreviewable,
+		NodeUpdatedAt:     node.UpdatedAt,
+		HasPassword:       pwdHash != nil,
 		Permission:    perm,
 		ExpiresAt:     expiresStr,
 		IsExpired:     false,

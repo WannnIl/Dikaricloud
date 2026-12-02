@@ -29,6 +29,7 @@ type Config struct {
 	MaxChunkSizeBytes          int64
 	UploadSessionTTL           time.Duration
 	TrashRetentionDays         int
+	SmartDedupEnabled          bool
 	ThumbnailWorkers           int
 	FFmpegEnabled              bool
 	FFmpegBin                  string
@@ -61,6 +62,7 @@ func Load() (*Config, error) {
 		MaxChunkSizeBytes:          getEnvInt64("MAX_CHUNK_SIZE_BYTES", 50*1024*1024),
 		UploadSessionTTL:           time.Duration(getEnvInt("UPLOAD_SESSION_TTL_HOURS", 24)) * time.Hour,
 		TrashRetentionDays:         getEnvInt("TRASH_RETENTION_DAYS", 30),
+		SmartDedupEnabled:          getEnvBool("SMART_DEDUP_ENABLED", false),
 		ThumbnailWorkers:           getEnvInt("THUMBNAIL_WORKERS", 2),
 		FFmpegEnabled:              getEnvBool("FFMPEG_ENABLED", true),
 		FFmpegBin:                  getEnv("FFMPEG_BIN", "ffmpeg"),

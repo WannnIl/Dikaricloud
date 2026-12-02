@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 're
 import { Check, Copy, KeyRound, Laptop, ShieldCheck, Smartphone, Trash2, X } from 'lucide-react';
 import { ApiRequestError, authApi } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
+import { useToast } from '../../contexts/ToastContext';
+import { PCSyncSetup } from './PCSyncSetup';
 import { ConfirmDialog } from '../ConfirmDialog';
 import type { SessionInfo } from '../../types/api';
 import { formatDateTime } from '../../utils/format';
@@ -13,6 +15,7 @@ interface AccountSecurityModalProps {
 
 export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
   const { user, refreshUser } = useAuth();
+  const { showToast } = useToast();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const sessionRequest = useRef(0);
   const [feedback, setFeedback] = useState<{ message: string; error: boolean } | null>(null);
@@ -92,6 +95,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
       setTotpVerifyCode('');
       await refreshUser();
       notify(false, 'Autentikasi dua langkah aktif. Simpan kode pemulihan Anda.');
+      showToast('success', 'Verifikasi dua langkah (2FA) diaktifkan');
     } catch (err) {
       notify(true, err instanceof ApiRequestError ? err.message : 'Gagal mengaktifkan autentikasi dua langkah.');
     } finally {
@@ -109,6 +113,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
       setRecoveryCodes(null);
       await refreshUser();
       notify(false, 'Autentikasi dua langkah dinonaktifkan.');
+      showToast('success', 'Verifikasi dua langkah dinonaktifkan');
     } catch (err) {
       notify(true, err instanceof ApiRequestError ? err.message : 'Gagal menonaktifkan 2FA');
     } finally {
@@ -122,12 +127,13 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
     setFeedback(null);
     try {
       await authApi.changePassword(currentPassword, newPassword, revokeOthers);
-      notify(false, 'Password berhasil diperbarui.');
+      notify(false, 'Kata sandi berhasil diperbarui.');
+      showToast('success', 'Kata sandi berhasil diperbarui');
       setCurrentPassword('');
       setNewPassword('');
       await loadSessions();
     } catch (err) {
-      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal memperbarui password');
+      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal memperbarui kata sandi');
     } finally {
       setSavingPwd(false);
     }
@@ -140,6 +146,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
     try {
       await authApi.revokeSession(revokeTarget.id);
       notify(false, 'Sesi perangkat dicabut.');
+      showToast('success', 'Perangkat berhasil dikeluarkan');
       setRevokeTarget(null);
       await loadSessions();
     } catch (err) {
@@ -157,36 +164,36 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
         event.preventDefault();
         if (!busy && !revokeTarget) onClose();
       }}
-      className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg rounded-xl border border-zinc-200 bg-white p-0 text-inherit shadow-xl backdrop:bg-zinc-950/60 dark:border-zinc-800 dark:bg-zinc-900"
+      className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-xl rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-0 text-[var(--ink)] shadow-xl backdrop:bg-zinc-950/60"
     >
       <div className="flex max-h-[calc(100dvh-2.25rem)] flex-col">
-        <div className="flex shrink-0 items-center justify-between gap-2 px-4 py-2 border-b border-zinc-200 dark:border-zinc-800">
+        <div className="flex shrink-0 items-center justify-between gap-2 px-5 py-3.5 border-b border-[var(--rule)]">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-5 h-5 text-sky-600 dark:text-sky-400" />
-            <h2 id="account-security-title" className="text-base font-semibold">Keamanan Akun & Sesi Aktif</h2>
+            <ShieldCheck className="w-5 h-5 text-[var(--accent)]" />
+            <h2 id="account-security-title" className="text-base font-semibold">Keamanan akun</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             disabled={busy}
             aria-label="Tutup dialog"
-            className="grid size-11 shrink-0 place-items-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+            className="rail-icon disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {feedback && <p role={feedback.error ? 'alert' : 'status'} className={`px-4 py-2 text-sm ${feedback.error ? 'bg-rose-50 text-rose-800 dark:bg-rose-950 dark:text-rose-200' : 'bg-sky-50 text-sky-800 dark:bg-sky-950 dark:text-sky-200'}`}>{feedback.message}</p>}
-        <fieldset disabled={busy} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-6">
+        {feedback && <p role={feedback.error ? 'alert' : 'status'} className={`px-4 py-2 text-sm ${feedback.error ? 'bg-rose-50 text-rose-800 dark:bg-rose-950 dark:text-rose-200' : 'bg-[var(--accent-wash)] text-[var(--accent-text)]'}`}>{feedback.message}</p>}
+        <fieldset disabled={busy} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-7">
           {/* Change Password */}
           <form onSubmit={(e) => void handlePasswordSubmit(e)} className="space-y-3">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              <KeyRound className="w-3.5 h-3.5" /> Ganti Password
+            <h3 className="flex items-center gap-1.5 text-base font-semibold">
+              <KeyRound className="size-4 text-[var(--muted)]" /> Ganti kata sandi
             </h3>
             <div className="grid sm:grid-cols-2 gap-3">
               <div>
                 <label htmlFor="curr-pwd" className="block text-xs font-medium mb-1">
-                  Password Saat Ini
+                  Kata sandi saat ini
                 </label>
                 <input
                   id="curr-pwd"
@@ -195,12 +202,12 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                   required
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
                 />
               </div>
               <div>
                 <label htmlFor="new-pwd" className="block text-xs font-medium mb-1">
-                  Password Baru (min. 8 karakter)
+                  Kata sandi baru (min. 8 karakter)
                 </label>
                 <input
                   id="new-pwd"
@@ -210,7 +217,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                   minLength={8}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
                 />
               </div>
             </div>
@@ -221,32 +228,32 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                 onChange={(e) => setRevokeOthers(e.target.checked)}
                 className="rounded border-zinc-300"
               />
-              Logout otomatis semua perangkat lain setelah ganti password
+              Keluarkan perangkat lain setelah kata sandi diganti
             </label>
             <div>
               <button
                 type="submit"
                 disabled={savingPwd}
-                className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-medium"
+                className="px-4 py-2 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
               >
-                {savingPwd ? 'Menyimpan...' : 'Simpan Password Baru'}
+                {savingPwd ? 'Menyimpan…' : 'Simpan kata sandi'}
               </button>
             </div>
           </form>
 
           {/* Two-Factor Authentication (2FA TOTP) */}
-          <div className="space-y-3 border-t border-zinc-200 dark:border-zinc-800 pt-4">
+          <div className="space-y-3 border-t border-[var(--rule)] pt-4">
             <div className="flex items-center justify-between">
-              <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-                <Smartphone className="w-3.5 h-3.5" /> Autentikasi 2 Langkah (2FA TOTP)
+              <h3 className="flex items-center gap-1.5 text-base font-semibold">
+                <Smartphone className="size-4 text-[var(--muted)]" /> Verifikasi dua langkah
               </h3>
               {user?.totpEnabled ? (
-                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
+                <span className="px-2 py-0.5 rounded-md border border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success)] text-[11px] font-medium">
                   Aktif
                 </span>
               ) : (
-                <span className="px-2 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 text-[10px] font-semibold">
-                  Belum Aktif
+                <span className="px-2 py-0.5 rounded-md border border-[var(--rule)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[11px] font-medium">
+                  Belum aktif
                 </span>
               )}
             </div>
@@ -264,15 +271,16 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                       if (ok) {
                         setCopiedRecovery(true);
                         notify(false, 'Kode pemulihan disalin.');
+                        showToast('success', 'Kode pemulihan disalin');
                         setTimeout(() => setCopiedRecovery(false), 1800);
                       } else {
                         notify(true, 'Gagal menyalin kode pemulihan.');
                       }
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-600 text-white text-[11px]"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-medium"
                   >
                     {copiedRecovery ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    Salin Semua
+                    Salin semua
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
@@ -287,14 +295,14 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
 
             {!user?.totpEnabled ? (
               !totpSetup ? (
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 dark:border-zinc-800 p-3 text-xs">
-                  <span className="text-zinc-600 dark:text-zinc-300">
+                <div className="rounded-xl border border-[var(--rule)] bg-[var(--paper)] p-3.5 flex flex-col items-start gap-3">
+                  <span className="text-[12.5px] text-[var(--text-secondary)]">
                     Lindungi akun dengan Google Authenticator, Bitwarden, atau Ente Auth.
                   </span>
                   <button
                     type="button"
                     onClick={() => void handleStart2FA()}
-                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium shrink-0"
+                    className="px-4 py-2 rounded-lg action-accent text-xs font-semibold shrink-0"
                   >
                     Aktifkan 2FA
                   </button>
@@ -302,8 +310,8 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
               ) : (
                 <form onSubmit={(e) => void handleEnable2FA(e)} className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-3.5 space-y-3 text-xs">
                   <div>
-                    <div className="font-medium mb-1">1. Tambahkan Secret Key ke Aplikasi Authenticator:</div>
-                    <code className="block p-2 rounded bg-zinc-100 dark:bg-zinc-950 font-mono text-sky-700 dark:text-sky-300 select-all break-all">
+                    <div className="font-medium mb-1">1. Tambahkan kunci rahasia ke aplikasi autentikator:</div>
+                    <code className="block p-2 rounded border border-[var(--rule)] bg-[var(--paper)] font-mono text-[var(--accent-text)] select-all break-all">
                       {totpSetup.secret}
                     </code>
                     <p className="text-[11px] text-zinc-500 mt-1 break-all">
@@ -322,13 +330,13 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                       value={totpVerifyCode}
                       onChange={(e) => setTotpVerifyCode(e.target.value)}
                       placeholder="Masukkan 6 digit kode"
-                      className="flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-1.5 font-mono"
+                      className="flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-1.5 font-mono"
                     />
                     <button
                       type="submit"
-                      className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
+                      className="px-3.5 py-1.5 rounded-lg action-accent font-medium"
                     >
-                      Verifikasi & Aktifkan
+                      Verifikasi & aktifkan
                     </button>
                   </div>
                 </form>
@@ -338,12 +346,12 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                 <input
                   type="password"
                   autoComplete="current-password"
-                  aria-label="Password untuk menonaktifkan autentikasi dua langkah"
+                  aria-label="Kata sandi untuk menonaktifkan autentikasi dua langkah"
                   required
                   value={disablePwd}
                   onChange={(e) => setDisablePwd(e.target.value)}
-                  placeholder="Masukkan password untuk menonaktifkan 2FA"
-                  className="flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-1.5"
+                  placeholder="Masukkan kata sandi untuk menonaktifkan 2FA"
+                  className="flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-1.5"
                 />
                 <button
                   type="submit"
@@ -355,17 +363,19 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
             )}
           </div>
 
+          {user && <PCSyncSetup username={user.username} />}
+
           {/* Active Sessions */}
           <div className="space-y-2.5 border-t border-zinc-200 dark:border-zinc-800 pt-4">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              <Laptop className="w-3.5 h-3.5" /> Perangkat Login Aktif
+            <h3 className="flex items-center gap-1.5 text-base font-semibold">
+              <Laptop className="size-4 text-[var(--muted)]" /> Perangkat yang masuk
             </h3>
             {loadingSessions ? (
-              <p className="text-xs text-zinc-500">Memuat daftar sesi...</p>
+              <p className="text-xs text-zinc-500">Memuat daftar sesi…</p>
             ) : sessionError ? (
               <div className="space-y-1 text-xs">
                 <p role="alert" className="text-rose-700 dark:text-rose-300">{sessionError}</p>
-                <button type="button" onClick={() => void loadSessions()} className="rounded py-2 font-semibold text-sky-700 dark:text-sky-300">Coba lagi</button>
+                <button type="button" onClick={() => void loadSessions()} className="rounded py-2 font-semibold text-[var(--accent-text)]">Coba lagi</button>
               </div>
             ) : sessions.length === 0 ? (
               <p className="text-xs text-zinc-500">Tidak ada sesi aktif.</p>
@@ -381,12 +391,12 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                         <span className="break-all font-mono font-medium">{s.ipAddress || 'IP tidak tersedia'}</span>
                         {s.isCurrent && (
                           <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
-                            Perangkat Ini
+                            Perangkat ini
                           </span>
                         )}
                       </div>
                       <p className="text-zinc-500 truncate">{s.userAgent || 'Browser'}</p>
-                      <p className="text-[11px] text-zinc-400">Login: {formatDateTime(s.createdAt)}</p>
+                      <p className="text-[11px] text-[var(--muted)]">Masuk: {formatDateTime(s.createdAt)}</p>
                     </div>
                     {!s.isCurrent && (
                       <button

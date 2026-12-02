@@ -67,22 +67,22 @@ export function FolderPickerModal({
   return (
     <DriveDialog width="max-w-md" titleId="folder-picker-title" busy={busy} onCancel={onClose}>
       <fieldset disabled={busy} className="min-w-0 p-0">
-        <div className="flex items-center justify-between px-4 py-3.5 border-b border-zinc-200 dark:border-zinc-800">
-          <h2 id="folder-picker-title" className="text-sm font-semibold">
-            {mode === 'move' ? 'Pindahkan Item ke...' : 'Salin Item ke...'}
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--rule)]">
+          <h2 id="folder-picker-title" className="text-base font-semibold">
+            {mode === 'move' ? 'Pindahkan item ke…' : 'Salin item ke…'}
           </h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Tutup dialog"
-            className="p-1 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+            className="rail-icon"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Breadcrumbs */}
-        <div className="flex items-center gap-1 px-4 py-2 text-xs bg-zinc-50 dark:bg-zinc-950/60 border-b border-zinc-200 dark:border-zinc-800 overflow-x-auto">
+        <div className="flex items-center gap-1 px-4 py-2 text-xs bg-[var(--paper)] border-b border-[var(--rule)] overflow-x-auto">
           <button
             type="button"
             onClick={() => navigateTo(null)}
@@ -107,7 +107,7 @@ export function FolderPickerModal({
         {/* Folder List */}
         <div className="h-[min(16rem,40dvh)] overflow-y-auto p-2">
           {loading ? (
-            <div className="py-12 text-center text-xs text-zinc-500">Memuat folder...</div>
+            <div className="py-12 text-center text-xs text-zinc-500">Memuat folder…</div>
           ) : error ? (
             <div className="py-12 text-center text-xs">
               <p>{error}</p>
@@ -128,7 +128,7 @@ export function FolderPickerModal({
                       className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:pointer-events-none text-left"
                     >
                       <span className="flex items-center gap-2.5 truncate">
-                        <Folder className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                        <Folder className="w-4 h-4 shrink-0" fill="currentColor" style={{ color: 'var(--ic-folder)' }} />
                         <span className="truncate">{f.name}</span>
                       </span>
                       <ChevronRight className="w-4 h-4 text-zinc-400 shrink-0" />
@@ -145,20 +145,20 @@ export function FolderPickerModal({
 
         {/* Optional inline new folder */}
         {creatingFolder && (
-          <form onSubmit={e => { e.preventDefault(); void handleCreateSubfolder(); }} className="px-4 py-2.5 border-t border-zinc-200 dark:border-zinc-800 flex items-center gap-2">
+          <form onSubmit={e => { e.preventDefault(); void handleCreateSubfolder(); }} className="px-4 py-2.5 border-t border-[var(--rule)] flex items-center gap-2">
             <input
               type="text"
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder="Nama folder baru..."
+              placeholder="Nama folder baru…"
               aria-label="Nama folder baru"
               autoFocus
-              className="min-w-0 flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 text-xs"
+              className="min-w-0 flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-2.5 py-1.5 text-xs"
             />
             <button
               type="submit"
               disabled={!newFolderName.trim()}
-              className="px-3 py-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
+              className="px-3 py-1.5 rounded-lg action-primary text-xs font-medium disabled:opacity-50"
             >
               Buat
             </button>
@@ -166,13 +166,13 @@ export function FolderPickerModal({
         )}
 
         {operationError && <p role="alert" className="px-4 py-2 text-sm text-rose-700 dark:text-rose-400">{operationError}</p>}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/50">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-[var(--rule)] bg-[var(--paper)]">
           <button
             type="button"
             onClick={() => setCreatingFolder((v) => !v)}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-text)] hover:underline"
           >
-            <FolderPlus className="w-4 h-4" /> Folder Baru
+            <FolderPlus className="w-4 h-4" /> Folder baru
           </button>
           <div className="flex items-center gap-2">
             <button
@@ -186,9 +186,9 @@ export function FolderPickerModal({
               type="button"
               disabled={busy || loading || !!error || creatingFolder}
               onClick={() => void handleSubmit()}
-              className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-medium"
+              className="px-3.5 py-1.5 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
             >
-              {submitting ? 'Memproses...' : mode === 'move' ? 'Pindahkan ke Sini' : 'Salin ke Sini'}
+              {submitting ? 'Memproses…' : mode === 'move' ? 'Pindahkan ke sini' : 'Salin ke sini'}
             </button>
           </div>
         </div>

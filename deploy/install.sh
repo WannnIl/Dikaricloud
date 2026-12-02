@@ -442,6 +442,7 @@ UPLOAD_SESSION_TTL_HOURS=24
 TRASH_RETENTION_DAYS=30
 
 THUMBNAIL_WORKERS=2
+SMART_DEDUP_ENABLED=false
 FFMPEG_ENABLED=true
 FFMPEG_BIN=ffmpeg
 EOF
@@ -575,11 +576,15 @@ deploy_systemd_mode() {
   cp -a "${INSTALL_DIR}/frontend/dist" "${INSTALL_DIR}/dist"
   rm -rf "${INSTALL_DIR}/frontend/node_modules" "${INSTALL_DIR}/frontend/dist"
 
-  info "Mengompilasi binary tunggal Go Dikaricloud..."
+  info "Mengompilasi server dan klien sinkronisasi Windows..."
+  mkdir -p "${INSTALL_DIR}/clients"
   (
     cd "${INSTALL_DIR}/backend"
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${INSTALL_DIR}/clients/dikaricloud-sync.exe.new" ./cmd/dikaricloud-sync
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o "${INSTALL_DIR}/dikaricloud.new" ./cmd/server
   )
+  chmod 644 "${INSTALL_DIR}/clients/dikaricloud-sync.exe.new"
+  mv -f "${INSTALL_DIR}/clients/dikaricloud-sync.exe.new" "${INSTALL_DIR}/clients/dikaricloud-sync.exe"
   chmod +x "${INSTALL_DIR}/dikaricloud.new"
   mv -f "${INSTALL_DIR}/dikaricloud.new" "${INSTALL_DIR}/dikaricloud"
 
@@ -671,6 +676,7 @@ do_uninstall() {
     systemctl disable dikaricloud || true
     rm -f /etc/systemd/system/dikaricloud.service
     systemctl daemon-reload
+    rm -f "${INSTALL_DIR}/clients/dikaricloud-sync.exe"
     rm -rf "${INSTALL_DIR}/dikaricloud" "${INSTALL_DIR}/dist"
   fi
 

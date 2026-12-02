@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Check, Copy, Eye, Globe, Link2, Lock, Pencil, Trash2, Users, X } from 'lucide-react';
 import { ApiRequestError, sharesApi } from '../../api/client';
 import { useToast } from '../../contexts/ToastContext';
+import { DriveDialog } from '../drive/DriveDialog';
 import type {
   DriveNode,
   FamilyMemberOption,
@@ -26,6 +27,8 @@ export function ShareModal({ node, ...props }: ShareModalProps) {
 
 function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> & { node: DriveNode }) {
   const { showToast } = useToast();
+  const [notice, setNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const notify = (kind: 'success' | 'error', text: string) => setNotice({ kind, text });
   const [shareTab, setShareTab] = useState<'internal' | 'public'>('internal');
 
   // Public share state
@@ -86,11 +89,12 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
         isFamilyWide,
         permission: internalPerm,
       });
-      showToast('success', 'Akses berbagi internal berhasil disimpan');
+      notify('success', 'Akses berbagi internal berhasil disimpan');
+      showToast('success', `"${node.name}" dibagikan ke ${isFamilyWide ? 'semua anggota keluarga' : '@' + recipient!.username}`);
       await loadShares();
       onChanged();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membagikan ke anggota');
+      notify('error', err instanceof ApiRequestError ? err.message : 'Gagal membagikan ke anggota');
     } finally {
       setSubmittingInternal(false);
     }
@@ -102,17 +106,25 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
     const ok = await copyToClipboard(buildPublicUrl(share.token));
     if (ok) {
       setCopiedId(share.id);
+      notify(
+        'success',
+        isNewlyCreated
+          ? 'Tautan publik berhasil dibuat dan disalin'
+          : 'Tautan publik disalin',
+      );
       showToast(
         'success',
         isNewlyCreated
-          ? 'Tautan publik berhasil dibuat dan disalin ke clipboard'
-          : 'Tautan publik disalin ke clipboard',
+          ? `Tautan publik "${node.name}" dibuat & disalin`
+          : `Tautan publik "${node.name}" disalin`,
       );
       setTimeout(() => setCopiedId((prev) => (prev === share.id ? null : prev)), 2000);
     } else if (isNewlyCreated) {
-      showToast('success', 'Tautan publik berhasil dibuat (salin manual dari Tautan Aktif)');
+      notify('success', 'Tautan dibuat. Salin alamatnya dari daftar tautan.');
+      showToast('info', `Tautan publik "${node.name}" dibuat`);
     } else {
-      showToast('error', 'Gagal menyalin tautan ke clipboard');
+      notify('error', 'Gagal menyalin tautan');
+      showToast('error', 'Gagal menyalin tautan');
     }
   };
 
@@ -120,7 +132,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
     e.preventDefault();
     const trimmedPwd = password.trim();
     if (trimmedPwd.length > 0 && trimmedPwd.length < 8) {
-      showToast('error', 'Password tautan minimal harus 8 karakter');
+      notify('error', 'Kata sandi tautan minimal 8 karakter');
       return;
     }
 
@@ -132,7 +144,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
     else if (expiryPreset === 'custom') {
       const parsed = new Date(customExpiry);
       if (!customExpiry || Number.isNaN(parsed.getTime()) || parsed.getTime() <= now) {
-        showToast('error', 'Tanggal kedaluwarsa tidak valid atau sudah lewat');
+        notify('error', 'Tanggal kedaluwarsa tidak valid atau sudah lewat');
         return;
       }
       expiresAt = parsed.toISOString();
@@ -150,7 +162,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
         maxDownloads: Number.isFinite(maxDlVal) && maxDlVal > 0 ? maxDlVal : 0,
       });
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat tautan berbagi');
+      notify('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat tautan berbagi');
       setSubmitting(false);
       return;
     }
@@ -169,95 +181,96 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
     const nextPerm: SharePermission = share.permission === 'ALLOW_DOWNLOAD' ? 'VIEW_ONLY' : 'ALLOW_DOWNLOAD';
     try {
       await sharesApi.update(share.id, { permission: nextPerm });
+      showToast('success', nextPerm === 'VIEW_ONLY' ? 'Izin diubah menjadi hanya lihat' : 'Unduhan diizinkan');
       await loadShares();
     } catch {
-      showToast('error', 'Gagal memperbarui izin tautan');
+      notify('error', 'Gagal memperbarui izin tautan');
     }
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Bagikan file atau folder"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
-    >
-      <div className="flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-200 dark:border-zinc-800">
+    <DriveDialog titleId="share-form-title" width="max-w-lg" busy={submitting || submittingInternal || Boolean(revokeTarget)} onCancel={onClose}>
+      <div className="flex max-h-[calc(100dvh-2rem)] min-h-0 flex-col">
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--rule)]">
           <div className="flex items-center gap-2.5 min-w-0">
-            <Link2 className="w-5 h-5 text-sky-600 dark:text-sky-400 shrink-0" />
+            <Link2 className="w-5 h-5 text-[var(--accent)] shrink-0" />
             <div className="min-w-0">
-              <h2 className="text-base font-semibold truncate">Bagikan &ldquo;{node.name}&rdquo;</h2>
+              <h2 id="share-form-title" className="text-base font-semibold tracking-tight">Bagikan</h2>
+              <p title={node.name} className="truncate text-sm text-[var(--muted)]">{node.name}</p>
             </div>
           </div>
           <button
             type="button"
+            disabled={submitting || submittingInternal}
             onClick={onClose}
             aria-label="Tutup dialog"
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="rail-icon disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="min-h-0 p-5 space-y-5 overflow-y-auto">
-          {loading && <p role="status" className="text-xs text-zinc-500">Memuat izin berbagi…</p>}
-          {loadError && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200">
+        <div className="min-h-0 px-5 pb-5 space-y-5 overflow-y-auto">
+          {loading && <p role="status" className="pt-3 text-xs text-[var(--muted)]">Memuat izin berbagi…</p>}
+          {loadError && <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200">
             {loadError}<button type="button" onClick={() => void loadShares()} className="font-semibold underline">Coba lagi</button>
           </div>}
           {/* Tab Switcher: Internal Family Share vs Public Link */}
-          <div className="grid grid-cols-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-1 text-xs font-medium">
+          <div className="grid grid-cols-2 border-b border-[var(--rule)] text-sm font-medium">
             <button
               type="button"
-              onClick={() => setShareTab('internal')}
-              className={`inline-flex items-center justify-center gap-1.5 py-2 rounded-md transition ${
+              aria-pressed={shareTab === 'internal'}
+              onClick={() => { setNotice(null); setShareTab('internal'); }}
+              className={`-mb-px inline-flex items-center justify-center gap-1.5 min-h-11 border-b-2 transition-colors ${
                 shareTab === 'internal'
-                  ? 'bg-white dark:bg-zinc-900 shadow-xs text-sky-700 dark:text-sky-300'
-                  : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100'
+                  ? 'border-[var(--accent)] text-[var(--accent-text)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
               }`}
             >
-              <Users className="w-3.5 h-3.5" /> Anggota Keluarga
+              <Users className="w-3.5 h-3.5" /> Anggota keluarga
             </button>
             <button
               type="button"
-              onClick={() => setShareTab('public')}
-              className={`inline-flex items-center justify-center gap-1.5 py-2 rounded-md transition ${
+              aria-pressed={shareTab === 'public'}
+              onClick={() => { setNotice(null); setShareTab('public'); }}
+              className={`-mb-px inline-flex items-center justify-center gap-1.5 min-h-11 border-b-2 transition-colors ${
                 shareTab === 'public'
-                  ? 'bg-white dark:bg-zinc-900 shadow-xs text-sky-700 dark:text-sky-300'
-                  : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100'
+                  ? 'border-[var(--accent)] text-[var(--accent-text)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
               }`}
             >
-              <Globe className="w-3.5 h-3.5" /> Tautan Publik
+              <Globe className="w-3.5 h-3.5" /> Tautan publik
             </button>
           </div>
 
+          {notice && <p role={notice.kind === 'error' ? 'alert' : 'status'} className={`rounded-md px-3 py-2 text-sm ${notice.kind === 'error' ? 'bg-rose-50 text-rose-800 dark:bg-rose-950 dark:text-rose-200' : 'bg-[var(--accent-wash)] text-[var(--accent-text)]'}`}>{notice.text}</p>}
           {shareTab === 'internal' ? (
             <div className="space-y-4">
               {!loading && internalShares.length > 0 && (
                 <div className="space-y-2">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
-                    Memiliki Akses Saat Ini
+                  <h3 className="text-sm font-semibold tracking-tight">
+                    Penerima akses
                   </h3>
                   <ul className="space-y-2">
                     {internalShares.map((is) => (
                       <li
                         key={is.id}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60 px-3 py-2.5 text-xs"
+                        className="flex items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 py-2.5 text-xs"
                       >
                         <div className="min-w-0">
                           <div className="font-medium truncate">
                             {is.isFamilyWide
-                              ? 'Seluruh Anggota Keluarga'
+                              ? 'Semua anggota keluarga'
                               : `${is.recipientDisplayName || is.recipientUsername} (@${is.recipientUsername})`}
                           </div>
                           <div className="text-[11px] text-zinc-500 flex items-center gap-1 mt-0.5">
                             {is.permission === 'EDITOR' ? (
                               <>
-                                <Pencil className="w-3 h-3 text-emerald-500" /> Kolaborator (Editor)
+                                <Pencil className="w-3 h-3 text-emerald-500" /> Editor
                               </>
                             ) : (
                               <>
-                                <Eye className="w-3 h-3 text-sky-500" /> Hanya Lihat & Unduh (Viewer)
+                                <Eye className="w-3 h-3 text-sky-500" /> Lihat dan unduh
                               </>
                             )}
                           </div>
@@ -279,7 +292,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
               <form onSubmit={(e) => void handleCreateInternal(e)} className="space-y-4">
                 <div>
                   <label htmlFor="internal-recipient" className="block text-xs font-medium mb-1">
-                    Pilih Anggota Keluarga
+                    Pilih anggota keluarga
                   </label>
                   <select
                     id="internal-recipient"
@@ -287,7 +300,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                     disabled={loading || Boolean(loadError) || submittingInternal}
                     value={targetRecipient}
                     onChange={(e) => setTargetRecipient(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm"
+                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
                   >
                     <option value="" disabled>Pilih penerima…</option>
                     <option value="__FAMILY__">Semua anggota keluarga</option>
@@ -302,44 +315,47 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                 <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
+                    aria-pressed={internalPerm === 'VIEWER'}
                     onClick={() => setInternalPerm('VIEWER')}
                     className={`p-3 rounded-lg border text-left transition ${
                       internalPerm === 'VIEWER'
-                        ? 'border-sky-600 bg-sky-50/70 dark:bg-sky-950/40'
+                        ? 'border-[var(--accent)] bg-[var(--accent-wash)]'
                         : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
                     }`}
                   >
-                    <div className="text-xs font-semibold">Viewer (Lihat & Unduh)</div>
-                    <div className="text-[11px] text-zinc-500 mt-0.5">Bisa pratinjau, putar media, & unduh</div>
+                    <div className="text-xs font-semibold">Lihat dan unduh</div>
+                    <div className="text-[11px] text-[var(--muted)] mt-0.5">Buka dan unduh file.</div>
                   </button>
                   <button
                     type="button"
+                    aria-pressed={internalPerm === 'EDITOR'}
                     onClick={() => setInternalPerm('EDITOR')}
                     className={`p-3 rounded-lg border text-left transition ${
                       internalPerm === 'EDITOR'
-                        ? 'border-sky-600 bg-sky-50/70 dark:bg-sky-950/40'
+                        ? 'border-[var(--accent)] bg-[var(--accent-wash)]'
                         : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
                     }`}
                   >
-                    <div className="text-xs font-semibold">Editor (Kolaborator)</div>
-                    <div className="text-[11px] text-zinc-500 mt-0.5">Bisa ikut upload file & edit catatan</div>
+                    <div className="text-xs font-semibold">Editor</div>
+                    <div className="text-[11px] text-[var(--muted)] mt-0.5">Unggah file dan edit catatan.</div>
                   </button>
                 </div>
 
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
+                    disabled={submitting || submittingInternal}
                     onClick={onClose}
-                    className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-sm font-medium"
+                    className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
                   >
                     Tutup
                   </button>
                   <button
                     type="submit"
                     disabled={submittingInternal || loading || Boolean(loadError) || !targetRecipient}
-                    className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-sm font-medium"
+                    className="px-4 py-2 rounded-lg action-primary disabled:opacity-50 text-sm font-medium"
                   >
-                    {submittingInternal ? 'Menyimpan...' : 'Bagikan ke Anggota'}
+                    {submittingInternal ? 'Menyimpan…' : 'Bagikan ke anggota'}
                   </button>
                 </div>
               </form>
@@ -349,22 +365,22 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
           {/* Existing active links */}
           {!loading && existingShares.length > 0 && (
             <div className="space-y-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">Tautan Aktif</h3>
+              <h3 className="text-sm font-semibold tracking-tight">Tautan yang dibuat</h3>
               <ul className="space-y-2">
                 {existingShares.map((sh) => (
                   <li
                     key={sh.id}
-                    className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60 p-3 space-y-2 text-xs"
+                    className="border-b border-zinc-200 dark:border-zinc-800 py-3 space-y-2 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <code className="truncate font-mono text-sky-700 dark:text-sky-300">
+                      <code className="truncate font-mono text-[var(--accent-text)]">
                         {buildPublicUrl(sh.token)}
                       </code>
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           onClick={() => void copyShareUrl(sh)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded action-primary font-medium"
                         >
                           {copiedId === sh.id ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                           Salin
@@ -373,40 +389,40 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                           type="button"
                           onClick={() => setRevokeTarget({ kind: 'public', share: sh })}
                           aria-label="Cabut tautan"
-                          title="Cabut Tautan"
+                          title="Cabut tautan"
                           className="p-1.5 rounded text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() => void handleTogglePermission(sh)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:border-sky-500"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 bg-[var(--paper)] text-[var(--ink)] hover:border-[var(--accent)]"
                         >
                           {sh.permission === 'ALLOW_DOWNLOAD' ? (
                             <>
-                              <Globe className="w-3 h-3 text-emerald-500" /> Boleh Unduh
+                              <Globe className="w-3 h-3 text-emerald-500" /> Boleh unduh
                             </>
                           ) : (
                             <>
-                              <Eye className="w-3 h-3 text-amber-500" /> Hanya Lihat
+                              <Eye className="w-3 h-3 text-amber-500" /> Hanya lihat
                             </>
                           )}
                         </button>
                         {sh.hasPassword && (
                           <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
-                            <Lock className="w-3 h-3" /> Password
+                            <Lock className="w-3 h-3" /> Kata sandi
                           </span>
                         )}
                         <span>Dibuka {sh.accessCount}x</span>
                         <span>Unduhan {sh.downloadCount}/{sh.maxDownloads > 0 ? sh.maxDownloads : '∞'}</span>
                       </div>
                       <span>
-                        {sh.expiresAt ? `Exp: ${formatDateTime(sh.expiresAt)}` : 'Permanen'}
+                        {sh.expiresAt ? `Berlaku s.d. ${formatDateTime(sh.expiresAt)}` : 'Permanen'}
                       </span>
                     </div>
                   </li>
@@ -417,38 +433,40 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
 
           {/* New Share Form */}
           <form onSubmit={(e) => void handleCreate(e)} className="space-y-4">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">Buat Tautan Baru</h3>
+            <h3 className="text-sm font-semibold tracking-tight">Tautan baru</h3>
 
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
+                aria-pressed={permission === 'ALLOW_DOWNLOAD'}
                 onClick={() => setPermission('ALLOW_DOWNLOAD')}
                 className={`p-3 rounded-lg border text-left transition ${
                   permission === 'ALLOW_DOWNLOAD'
-                    ? 'border-sky-600 bg-sky-50/70 dark:bg-sky-950/40'
+                    ? 'border-[var(--accent)] bg-[var(--accent-wash)]'
                     : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
                 }`}
               >
-                <div className="text-xs font-semibold">Izinkan Unduh</div>
-                <div className="text-[11px] text-zinc-500 mt-0.5">Pengunjung bisa pratinjau & unduh file/ZIP</div>
+                <div className="text-xs font-semibold">Izinkan unduh</div>
+                <div className="text-[11px] text-[var(--muted)] mt-0.5">Pengunjung bisa pratinjau & unduh file/ZIP</div>
               </button>
               <button
                 type="button"
+                aria-pressed={permission === 'VIEW_ONLY'}
                 onClick={() => setPermission('VIEW_ONLY')}
                 className={`p-3 rounded-lg border text-left transition ${
                   permission === 'VIEW_ONLY'
-                    ? 'border-sky-600 bg-sky-50/70 dark:bg-sky-950/40'
+                    ? 'border-[var(--accent)] bg-[var(--accent-wash)]'
                     : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
                 }`}
               >
-                <div className="text-xs font-semibold">Hanya Lihat (View Only)</div>
-                <div className="text-[11px] text-zinc-500 mt-0.5">Bisa stream/baca di browser, tombol unduh dikunci</div>
+                <div className="text-xs font-semibold">Hanya lihat</div>
+                <div className="text-[11px] text-[var(--muted)] mt-0.5">Bisa stream/baca di browser, tombol unduh dikunci</div>
               </button>
             </div>
 
             <div>
               <label htmlFor="share-password" className="block text-xs font-medium mb-1">
-                Proteksi Password <span className="text-zinc-400 font-normal">(opsional, min. 8 karakter)</span>
+                Kata sandi <span className="text-[var(--muted)] font-normal">(opsional, min. 8 karakter)</span>
               </label>
               <input
                 id="share-password"
@@ -456,26 +474,26 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 minLength={8}
-                placeholder="Kosongkan jika tanpa password"
-                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                placeholder="Kosongkan jika tanpa kata sandi"
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
               />
             </div>
 
             <div>
               <label htmlFor="share-expiry" className="block text-xs font-medium mb-1">
-                Masa Berlaku Tautan
+                Masa berlaku tautan
               </label>
               <select
                 id="share-expiry"
                 value={expiryPreset}
                 onChange={(e) => setExpiryPreset(e.target.value as typeof expiryPreset)}
-                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
               >
                 <option value="never">Tanpa batas waktu</option>
-                <option value="1d">24 Jam</option>
-                <option value="7d">7 Hari</option>
-                <option value="30d">30 Hari</option>
-                <option value="custom">Pilih tanggal sendiri...</option>
+                <option value="1d">24 jam</option>
+                <option value="7d">7 hari</option>
+                <option value="30d">30 hari</option>
+                <option value="custom">Pilih tanggal sendiri…</option>
               </select>
 
               {expiryPreset === 'custom' && (
@@ -484,14 +502,14 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                   required
                   value={customExpiry}
                   onChange={(e) => setCustomExpiry(e.target.value)}
-                  className="mt-2 w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm"
+                  className="mt-2 w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
                 />
               )}
             </div>
 
             <div>
               <label htmlFor="share-max-downloads" className="block text-xs font-medium mb-1">
-                Batas Maksimal Unduhan <span className="text-zinc-400 font-normal">(0 = tanpa batas)</span>
+                Batas maksimal unduhan <span className="text-[var(--muted)] font-normal">(0 = tanpa batas)</span>
               </label>
               <input
                 id="share-max-downloads"
@@ -499,13 +517,14 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                 min="0"
                 value={maxDownloads}
                 onChange={(e) => setMaxDownloads(e.target.value)}
-                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
               />
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
+                disabled={submitting || submittingInternal}
                 onClick={onClose}
                 className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
               >
@@ -514,9 +533,9 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
               <button
                 type="submit"
                 disabled={submitting}
-                className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-sm font-medium"
+                className="px-4 py-2 rounded-lg action-primary disabled:opacity-50 text-sm font-medium"
               >
-                {submitting ? 'Membuat...' : 'Buat & Salin Tautan'}
+                {submitting ? 'Membuat…' : 'Buat & salin tautan'}
               </button>
             </div>
           </form>
@@ -526,9 +545,10 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
       </div>
       {revokeTarget && <RevokeShareDialog target={revokeTarget} onCancel={() => setRevokeTarget(null)} onRevoked={() => {
         setRevokeTarget(null);
+        notify('success', 'Akses berbagi dicabut.');
         void loadShares();
         onChanged();
       }} />}
-    </div>
+    </DriveDialog>
   );
 }

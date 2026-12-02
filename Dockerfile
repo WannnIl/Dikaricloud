@@ -23,6 +23,8 @@ RUN go mod download
 COPY backend/ ./
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/dikaricloud ./cmd/server
 
+RUN CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/dikaricloud-sync.exe ./cmd/dikaricloud-sync
+
 # ==============================================================================
 # Stage 3: Minimal Production Runtime (Alpine + Optional FFmpeg + Non-Root PUID/PGID)
 # ==============================================================================
@@ -42,6 +44,7 @@ WORKDIR /app
 
 COPY --from=backend-builder /out/dikaricloud /app/dikaricloud
 COPY --from=frontend-builder /src/frontend/dist /app/dist
+COPY --from=backend-builder /out/dikaricloud-sync.exe /app/clients/dikaricloud-sync.exe
 COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \

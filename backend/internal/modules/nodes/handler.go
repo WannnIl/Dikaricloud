@@ -29,20 +29,22 @@ type TrashMover interface {
 }
 
 type Handler struct {
-	svc        *Service
-	cfg        *config.Config
-	thumbs     *media.ThumbnailService
-	audit      *audit.Service
-	trashMover TrashMover
+	blockIndexSlot chan struct{}
+	svc            *Service
+	cfg            *config.Config
+	thumbs         *media.ThumbnailService
+	audit          *audit.Service
+	trashMover     TrashMover
 }
 
 func NewHandler(svc *Service, cfg *config.Config, thumbs *media.ThumbnailService, auditSvc *audit.Service, trashMover TrashMover) *Handler {
 	return &Handler{
-		svc:        svc,
-		cfg:        cfg,
-		thumbs:     thumbs,
-		audit:      auditSvc,
-		trashMover: trashMover,
+		blockIndexSlot: make(chan struct{}, 1),
+		svc:            svc,
+		cfg:            cfg,
+		thumbs:         thumbs,
+		audit:          auditSvc,
+		trashMover:     trashMover,
 	}
 }
 
@@ -380,6 +382,10 @@ func (h *Handler) PreviewText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Query().Get("excerpt") == "1" {
+		servePlainTextPreview(w, h.cfg.DataDir, u.ID, node.RelPath, 512)
+		return
+	}
 	ServeSafePlainTextPreview(w, h.cfg.DataDir, u.ID, node.RelPath)
 }
 
@@ -413,15 +419,19 @@ func (h *Handler) Thumbnail(w http.ResponseWriter, r *http.Request) {
 
 // ServeSafeInlineStream is shared between authenticated nodes and unlocked public shares.
 func ServeSafeInlineStream(w http.ResponseWriter, r *http.Request, dataDir, ownerUserID, relPath, fileName, mimeType, ext string) {
-	if !storage.IsSafeInlineStreamMime(mimeType, ext) {
-		response.Error(w, http.StatusUnsupportedMediaType, "UNSAFE_INLINE_MEDIA",
-			"Tipe file ini diblokir dari render langsung demi mencegah Stored XSS. Gunakan pratinjau teks atau unduh file.", nil)
-		return
-	}
-
 	diskPath, err := storage.ResolveUserFile(dataDir, ownerUserID, relPath)
 	if err != nil {
 		response.Forbidden(w, "PATH_DENIED", err.Error())
+		return
+	}
+	ServeSafeInlineStreamFile(w, r, diskPath, fileName, mimeType, ext)
+}
+
+// ServeSafeInlineStreamFile serves a resolved physical file safely inline after re-checking magic bytes.
+func ServeSafeInlineStreamFile(w http.ResponseWriter, r *http.Request, diskPath, fileName, mimeType, ext string) {
+	if !storage.IsSafeInlineStreamMime(mimeType, ext) {
+		response.Error(w, http.StatusUnsupportedMediaType, "UNSAFE_INLINE_MEDIA",
+			"Tipe file ini diblokir dari render langsung demi mencegah Stored XSS. Gunakan pratinjau teks atau unduh file.", nil)
 		return
 	}
 
@@ -455,10 +465,28 @@ func ServeSafeInlineStream(w http.ResponseWriter, r *http.Request, dataDir, owne
 
 // ServeSafePlainTextPreview safely serves up to 2 MiB as strict text/plain with CSP sandbox.
 func ServeSafePlainTextPreview(w http.ResponseWriter, dataDir, ownerUserID, relPath string) {
+	servePlainTextPreview(w, dataDir, ownerUserID, relPath, maxPreviewTextBytes)
+}
+
+// ServeSafePlainTextExcerpt safely serves a 512-byte text snippet as strict text/plain with CSP sandbox.
+func ServeSafePlainTextExcerpt(w http.ResponseWriter, dataDir, ownerUserID, relPath string) {
+	servePlainTextPreview(w, dataDir, ownerUserID, relPath, 512)
+}
+
+func servePlainTextPreview(w http.ResponseWriter, dataDir, ownerUserID, relPath string, readLimit int64) {
 	diskPath, err := storage.ResolveUserFile(dataDir, ownerUserID, relPath)
 	if err != nil {
 		response.Forbidden(w, "PATH_DENIED", err.Error())
 		return
+	}
+	ServeSafePlainTextFile(w, diskPath, readLimit == 512)
+}
+
+// ServeSafePlainTextFile safely serves a resolved file (or 512-byte excerpt) as strict text/plain with CSP sandbox.
+func ServeSafePlainTextFile(w http.ResponseWriter, diskPath string, excerpt bool) {
+	readLimit := int64(maxPreviewTextBytes)
+	if excerpt {
+		readLimit = 512
 	}
 
 	f, stat, err := openRegularFile(diskPath)
@@ -468,7 +496,6 @@ func ServeSafePlainTextPreview(w http.ResponseWriter, dataDir, ownerUserID, relP
 	}
 	defer f.Close()
 
-	readLimit := int64(maxPreviewTextBytes)
 	truncated := false
 	if stat.Size() > readLimit {
 		truncated = true
@@ -480,6 +507,15 @@ func ServeSafePlainTextPreview(w http.ResponseWriter, dataDir, ownerUserID, relP
 		return
 	}
 
+	if truncated && readLimit == 512 && len(buf) > 0 {
+		start := len(buf) - 1
+		for start > 0 && !utf8.RuneStart(buf[start]) {
+			start--
+		}
+		if !utf8.FullRune(buf[start:]) {
+			buf = buf[:start]
+		}
+	}
 	sample := buf
 	if len(sample) > 8192 {
 		sample = sample[:8192]
