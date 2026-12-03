@@ -77,6 +77,25 @@ func (s *Service) Log(ctx context.Context, e Entry) {
 	)
 }
 
+// AdminMetadata keeps file names and paths out of the dashboard API, including older audit records.
+func AdminMetadata(targetType string, metadata map[string]any) map[string]any {
+	switch targetType {
+	case "NODE", "SHARE", "USER_SHARE":
+		filtered := make(map[string]any)
+		for key, value := range metadata {
+			switch key {
+			case "nodeId", "nodeIds", "ownerId", "shareId", "targetParentId", "targetType",
+				"count", "sizeBytes", "mimeType", "restoredCount", "deleteAll", "deletedCount", "freedBytes",
+				"permission", "isFamilyWide", "hasPassword", "expiresAt", "isActive":
+				filtered[key] = value
+			}
+		}
+		return filtered
+	default:
+		return metadata
+	}
+}
+
 func (s *Service) List(ctx context.Context, f Filter) ([]LogRecord, response.PaginationMeta, error) {
 	if f.Page < 1 {
 		f.Page = 1

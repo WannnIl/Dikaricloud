@@ -4,6 +4,10 @@ Agar fitur **Chunked Upload bergiga-giga**, **HTTP `206 Partial Content` Video S
 
 ---
 
+Untuk proxy HTTPS yang berjalan langsung di host aplikasi, pertahankan `BIND_IP=127.0.0.1`. Arahkan upstream ke `127.0.0.1:8080`. Jika proxy ada di mesin atau namespace jaringan lain, gunakan alamat privat host Dikaricloud pada `BIND_IP` dan izinkan hanya IP proxy melalui firewall.
+
+Untuk produksi HTTPS, isi `SECURE_COOKIE=true`. Masukkan hanya IP peer proxy yang dilihat backend ke `TRUSTED_PROXIES`. Pada Docker, alamat itu dapat berupa gateway bridge. Terapkan perubahan dengan `docker compose up -d` atau jalankan kembali installer native dengan `--update`.
+
 ## 1. Nginx Proxy Manager (NPM) — Paling Umum di Proxmox
 
 1. Buka dashboard **Nginx Proxy Manager** -> **Hosts** -> **Proxy Hosts** -> **Add Proxy Host**.
@@ -34,7 +38,7 @@ proxy_send_timeout 3600s;
 
 # Teruskan informasi protokol & IP asli pengunjung ke middleware Trusted Proxy Dikaricloud
 proxy_set_header X-Real-IP $remote_addr;
-proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-For $remote_addr;
 proxy_set_header X-Forwarded-Proto $scheme;
 proxy_set_header X-Forwarded-Host $http_host;
 ```
@@ -66,7 +70,7 @@ drive.domainkamu.com {
 Akses langsung melalui IP Tailscale menggunakan alamat koneksi klien. Untuk `tailscale serve`, tambahkan alamat proxy yang terhubung ke aplikasi jika berada di luar loopback.
 
 ### Cara 1: Akses Langsung via Tailscale IP / MagicDNS
-Pasang Tailscale di dalam LXC atau subnet router Proxmox, lalu akses langsung dari HP/Laptop:
+Gunakan IP antarmuka Tailscale sebagai `BIND_IP` jika Tailscale berjalan di LXC, atau IP LAN LXC jika menggunakan subnet router. Setelah itu akses lewat HP/laptop.
 - `http://dikaricloud-lxc:8080` atau `http://100.x.y.z:8080`
 - Karena `SECURE_COOKIE=auto` di `.env`, cookie sesi `HttpOnly` otomatis menyesuaikan baik saat kamu mengakses lewat HTTP lokal/Tailscale maupun saat diakses lewat HTTPS publik!
 

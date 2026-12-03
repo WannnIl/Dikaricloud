@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"image"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -22,7 +24,7 @@ import (
 type Job struct {
 	NodeID   string
 	UserID   string
-	RelPath  string
+	Revision string
 	MimeType string
 	Ext      string
 }
@@ -55,6 +57,8 @@ func NewThumbnailService(db *sql.DB, cfg *config.Config) *ThumbnailService {
 		ts.wg.Add(1)
 		go ts.worker()
 	}
+	ts.wg.Add(1)
+	go ts.recoverPending()
 	return ts
 }
 
@@ -65,34 +69,61 @@ func (ts *ThumbnailService) Stop() {
 	})
 }
 
-func (ts *ThumbnailService) ThumbPath(nodeID string) string {
-	return filepath.Join(ts.cfg.ThumbsDir(), nodeID+".jpg")
+func (ts *ThumbnailService) ThumbPath(nodeID, revision string) string {
+	return filepath.Join(ts.cfg.ThumbsDir(), nodeID, revision+".jpg")
 }
 
-func (ts *ThumbnailService) DeleteThumb(nodeID string) {
-	_ = os.Remove(ts.ThumbPath(nodeID))
-}
-
-func (ts *ThumbnailService) CopyThumb(srcNodeID, dstNodeID string) {
-	src := ts.ThumbPath(srcNodeID)
-	if _, err := os.Stat(src); err == nil {
-		_ = storage.CopyPath(src, ts.ThumbPath(dstNodeID))
+func (ts *ThumbnailService) DeleteThumb(nodeID string) error {
+	if err := os.Remove(filepath.Join(ts.cfg.ThumbsDir(), nodeID+".jpg")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
+	return os.RemoveAll(filepath.Join(ts.cfg.ThumbsDir(), nodeID))
 }
 
 func (ts *ThumbnailService) Enqueue(j Job) bool {
-	kind := storage.IsThumbnailSupported(j.MimeType, j.Ext, ts.hasFFmpeg)
-	if kind == "" {
+	if storage.IsThumbnailSupported(j.MimeType, j.Ext, ts.hasFFmpeg) == "" || !ts.setStatus(j, "PENDING") {
 		return false
 	}
-	_, _ = ts.db.Exec("UPDATE nodes SET thumb_status = 'PENDING' WHERE id = ?", j.NodeID)
 	select {
 	case ts.jobs <- j:
 		return true
 	default:
-		// Queue full; mark NONE so it doesn't stay stuck in PENDING forever
-		_, _ = ts.db.Exec("UPDATE nodes SET thumb_status = 'NONE' WHERE id = ?", j.NodeID)
+		ts.setStatus(j, "NONE")
 		return false
+	}
+}
+
+// Replay jobs interrupted at shutdown, including thumbnails from the previous
+// cache layout. A bounded page releases the DB connection before waiting for workers.
+func (ts *ThumbnailService) recoverPending() {
+	defer ts.wg.Done()
+	var cursor int64
+	for {
+		rows, err := ts.db.Query(`SELECT rowid,id,user_id,sha256,mime_type,extension FROM nodes
+			WHERE rowid>? AND type='FILE' AND thumb_status='PENDING' ORDER BY rowid LIMIT 64`, cursor)
+		if err != nil {
+			return
+		}
+		var jobs []Job
+		for rows.Next() {
+			var j Job
+			if err = rows.Scan(&cursor, &j.NodeID, &j.UserID, &j.Revision, &j.MimeType, &j.Ext); err != nil {
+				break
+			}
+			jobs = append(jobs, j)
+		}
+		streamErr := rows.Err()
+		rows.Close()
+		if err != nil || streamErr != nil || len(jobs) == 0 {
+			return
+		}
+		for _, j := range jobs {
+			select {
+			case <-ts.stopCh:
+				return
+			case ts.jobs <- j:
+			}
+		}
 	}
 }
 
@@ -109,51 +140,118 @@ func (ts *ThumbnailService) worker() {
 }
 
 func (ts *ThumbnailService) process(job Job) {
-	srcPath, err := storage.ResolveUserFile(ts.cfg.DataDir, job.UserID, job.RelPath)
-	if err != nil {
-		ts.setStatus(job.NodeID, "FAILED")
-		return
-	}
-	if _, err := os.Stat(srcPath); err != nil {
-		ts.setStatus(job.NodeID, "FAILED")
-		return
-	}
-
 	kind := storage.IsThumbnailSupported(job.MimeType, job.Ext, ts.hasFFmpeg)
-	dstPath := ts.ThumbPath(job.NodeID)
+	if kind == "" {
+		ts.setStatus(job, "NONE")
+		return
+	}
 
-	switch kind {
-	case "image":
-		if err := generateImageThumb(srcPath, dstPath); err != nil {
-			ts.setStatus(job.NodeID, "FAILED")
+	// Linux passes the already-open file to FFmpeg. Other platforms use a
+	// private hard link to preserve seeking without copying the media.
+	var snapshot string
+	if kind == "video" && runtime.GOOS != "linux" {
+		work, err := os.MkdirTemp(ts.cfg.UploadsDir(), "thumb-")
+		if err != nil {
+			ts.setStatus(job, "FAILED")
 			return
 		}
-		ts.setStatus(job.NodeID, "READY")
-	case "video":
-		if !ts.hasFFmpeg {
-			ts.setStatus(job.NodeID, "NONE")
-			return
+		defer os.RemoveAll(work)
+		snapshot = filepath.Join(work, "source")
+	}
+	var src *os.File
+	err := storage.WithIndexedFile(context.Background(), ts.db, ts.cfg.DataDir, job.UserID, job.NodeID, job.Revision, "", true, func(p string) error {
+		if snapshot != "" && os.Link(p, snapshot) == nil {
+			return nil
 		}
-		if err := ts.generateVideoThumb(srcPath, dstPath); err != nil {
-			ts.setStatus(job.NodeID, "FAILED")
-			return
+		var openErr error
+		src, openErr = os.Open(p)
+		return openErr
+	})
+	if err != nil {
+		ts.setStatus(job, "FAILED")
+		return
+	}
+	if src != nil {
+		defer src.Close()
+	}
+
+	// Publish a complete JPEG only after confirming the same revision still exists.
+	tmp, err := os.CreateTemp(ts.cfg.ThumbsDir(), ".thumb-*.jpg")
+	if err != nil {
+		ts.setStatus(job, "FAILED")
+		return
+	}
+	out := tmp.Name()
+	defer os.Remove(out)
+	if err = tmp.Close(); err == nil {
+		if kind == "image" {
+			err = generateImageThumb(src, out)
+		} else {
+			var input *os.File
+			if snapshot == "" {
+				snapshot, input = "/proc/self/fd/3", src
+			} else if src != nil {
+				err = stageVideoSnapshot(snapshot, src)
+			}
+			if err == nil {
+				err = ts.generateVideoThumb(snapshot, out, input)
+			}
 		}
-		ts.setStatus(job.NodeID, "READY")
-	default:
-		ts.setStatus(job.NodeID, "NONE")
+	}
+	if err == nil {
+		err = ts.publish(job, out)
+	}
+	if err != nil {
+		ts.setStatus(job, "FAILED")
 	}
 }
 
-func (ts *ThumbnailService) setStatus(nodeID, status string) {
-	_, _ = ts.db.Exec("UPDATE nodes SET thumb_status = ? WHERE id = ?", status, nodeID)
-}
-
-func generateImageThumb(srcPath, dstPath string) error {
-	src, err := os.Open(srcPath)
+func (ts *ThumbnailService) publish(j Job, tmp string) error {
+	tx, err := ts.db.Begin()
 	if err != nil {
 		return err
 	}
-	defer src.Close()
+	defer tx.Rollback()
+	r, err := tx.Exec("UPDATE nodes SET thumb_status='READY' WHERE id=? AND user_id=? AND sha256=?", j.NodeID, j.UserID, j.Revision)
+	if err != nil {
+		return err
+	}
+	if n, err := r.RowsAffected(); err != nil || n != 1 {
+		return sql.ErrNoRows
+	}
+	dst := ts.ThumbPath(j.NodeID, j.Revision)
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	// Only this node's older cached revisions can be present in this directory.
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if e.Name() != filepath.Base(dst) && !e.IsDir() {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	_ = os.Remove(filepath.Join(ts.cfg.ThumbsDir(), j.NodeID+".jpg"))
+	return tx.Commit()
+}
+
+func (ts *ThumbnailService) setStatus(j Job, status string) bool {
+	r, err := ts.db.Exec("UPDATE nodes SET thumb_status=? WHERE id=? AND user_id=? AND sha256=?", status, j.NodeID, j.UserID, j.Revision)
+	if err != nil {
+		return false
+	}
+	n, err := r.RowsAffected()
+	return err == nil && n == 1
+}
+
+func generateImageThumb(src *os.File, dstPath string) error {
+	if src == nil {
+		return fmt.Errorf("file sumber thumbnail tidak tersedia")
+	}
 	cfg, _, err := image.DecodeConfig(src)
 	if err != nil {
 		return err
@@ -174,7 +272,27 @@ func generateImageThumb(srcPath, dstPath string) error {
 	return imaging.Save(thumb, dstPath, imaging.JPEGQuality(82))
 }
 
-func (ts *ThumbnailService) generateVideoThumb(srcPath, dstPath string) error {
+func stageVideoSnapshot(path string, src *os.File) error {
+	const maxSnapshotBytes = 128 << 20
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() > maxSnapshotBytes {
+		return errors.New("ukuran video melebihi batas thumbnail pada penyimpanan tanpa hard link")
+	}
+	dst, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, maxSnapshotBytes+1))
+	if n != info.Size() {
+		err = errors.Join(err, errors.New("ukuran sumber thumbnail berubah"))
+	}
+	return errors.Join(err, dst.Close())
+}
+
+func (ts *ThumbnailService) generateVideoThumb(srcPath, dstPath string, input *os.File) error {
 	for _, seek := range []string{"00:00:01", "00:00:00"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		cmd := exec.CommandContext(
@@ -191,6 +309,9 @@ func (ts *ThumbnailService) generateVideoThumb(srcPath, dstPath string) error {
 			"-q:v", "4",
 			dstPath,
 		)
+		if input != nil {
+			cmd.ExtraFiles = []*os.File{input}
+		}
 		runErr := cmd.Run()
 		cancel()
 		if fi, err := os.Stat(dstPath); runErr == nil && err == nil && fi.Size() > 0 {

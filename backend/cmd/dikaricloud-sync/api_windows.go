@@ -57,6 +57,8 @@ func (c *client) request(ctx context.Context, method, route string, body io.Read
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	req.Header.Set("User-Agent", "Dikaricloud Sync PC/1 (Windows)")
+	req.Header.Set("X-Requested-With", "DikaricloudSync")
+	req.Header.Set("X-Dikaricloud-Client", "sync-desktop")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -158,7 +160,20 @@ func (c *client) upload(ctx context.Context, f *os.File, size int64, hash, fullP
 		TotalChunks int
 	}
 	in := map[string]any{"fileName": path.Base(fullPath), "parentId": parent, "totalSize": size, "chunkSize": 4 << 20, "resume": false}
-	if err := c.json(ctx, "POST", "/uploads/init", in, &session); err != nil {
+	check := map[string]any{"expectedPath": fullPath, "sha256": hash}
+	if prior.ID != "" {
+		check["expectedNodeId"] = prior.ID
+		check["expectedSha256"] = prior.SHA256
+		in["replacement"] = check
+	}
+	err := c.json(ctx, "POST", "/uploads/init", in, &session)
+	var api *apiError
+	if prior.ID != "" && errors.As(err, &api) && api.status == 400 && api.code == "INVALID_JSON" {
+		// Older servers validate the condition at completion only.
+		delete(in, "replacement")
+		err = c.json(ctx, "POST", "/uploads/init", in, &session)
+	}
+	if err != nil {
 		return node{}, err
 	}
 	route := "/uploads/" + url.PathEscape(session.UploadID)
@@ -186,11 +201,6 @@ func (c *client) upload(ctx context.Context, f *os.File, size int64, hash, fullP
 		if err != nil {
 			return node{}, err
 		}
-	}
-	check := map[string]any{"expectedPath": fullPath, "sha256": hash}
-	if prior.ID != "" {
-		check["expectedNodeId"] = prior.ID
-		check["expectedSha256"] = prior.SHA256
 	}
 	var result node
 	if err := c.json(ctx, "POST", route+"/sync-complete", check, &result); err != nil {

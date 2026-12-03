@@ -1378,12 +1378,13 @@ export function DrivePage() {
         }
         onSaveText={
           previewNode
-            ? async (newContent) => {
-                const updated = await nodesApi.updateContent(previewNode.id, newContent);
+            ? async (newContent, expectedSha256) => {
+                const updated = await nodesApi.updateContent(previewNode.id, newContent, expectedSha256);
                 setPreviewNode(updated);
                 showToast('success', `${updated.name} berhasil disimpan`);
                 await refreshUser();
                 await fetchNodes();
+                return updated.sha256;
               }
             : undefined
         }

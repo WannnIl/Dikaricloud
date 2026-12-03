@@ -74,6 +74,10 @@ func (h *Handler) Restore(w http.ResponseWriter, r *http.Request) {
 			response.NotFound(w, err.Error())
 			return
 		}
+		if errors.Is(err, nodes.ErrNodeChanged) {
+			response.Conflict(w, "NODE_CHANGED", err.Error())
+			return
+		}
 		response.InternalError(w)
 		return
 	}
@@ -166,6 +170,10 @@ func (h *Handler) PreviewText(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !storage.IsTextPreviewable(file.MimeType, file.Extension) {
+		response.Error(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TEXT_PREVIEW", "Format file ini tidak didukung untuk pratinjau teks.", nil)
+		return
+	}
 	nodes.ServeSafePlainTextFile(w, file.DiskPath, r.URL.Query().Get("excerpt") == "1")
 }
 
@@ -178,7 +186,7 @@ func (h *Handler) Thumbnail(w http.ResponseWriter, r *http.Request) {
 		response.NotFound(w, "Thumbnail belum tersedia untuk file ini.")
 		return
 	}
-	thumbPath := h.svc.ThumbPath(file.ID)
+	thumbPath := h.svc.ThumbPath(file.ID, file.SHA256)
 	fi, err := os.Lstat(thumbPath)
 	if err != nil || !fi.Mode().IsRegular() {
 		response.NotFound(w, "File thumbnail tidak ditemukan.")

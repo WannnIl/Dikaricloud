@@ -106,7 +106,8 @@ func NewApp(cfg *config.Config) (*App, error) {
 
 		// Public Share Guest Access
 		api.Route("/public/shares/{token}", func(pub chi.Router) {
-			pub.With(publicLimiter.Middleware).Get("/", sharesHandler.PublicGet)
+			pub.Use(publicLimiter.Middleware)
+			pub.Get("/", sharesHandler.PublicGet)
 			pub.With(unlockLimiter.Middleware).Post("/unlock", sharesHandler.PublicUnlock)
 			pub.Get("/stream", sharesHandler.PublicStream)
 			pub.Get("/preview-text", sharesHandler.PublicPreviewText)
@@ -123,12 +124,12 @@ func NewApp(cfg *config.Config) (*App, error) {
 
 			priv.Post("/auth/logout", authHandler.Logout)
 			priv.Get("/auth/me", authHandler.Me)
-			priv.Patch("/auth/password", authHandler.ChangePassword)
+			priv.With(loginLimiter.Middleware).Patch("/auth/password", authHandler.ChangePassword)
 			priv.Get("/auth/sessions", authHandler.ListSessions)
 			priv.Delete("/auth/sessions/{id}", authHandler.RevokeSession)
 			priv.Post("/auth/2fa/setup", authHandler.SetupTOTP)
-			priv.Post("/auth/2fa/enable", authHandler.EnableTOTP)
-			priv.Post("/auth/2fa/disable", authHandler.DisableTOTP)
+			priv.With(loginLimiter.Middleware).Post("/auth/2fa/enable", authHandler.EnableTOTP)
+			priv.With(loginLimiter.Middleware).Post("/auth/2fa/disable", authHandler.DisableTOTP)
 
 			priv.Route("/nodes", func(nr chi.Router) {
 				nr.Get("/", nodesHandler.List)
@@ -177,6 +178,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 				sr.Get("/", sharesHandler.List)
 				sr.Post("/", sharesHandler.Create)
 				sr.Patch("/{id}", sharesHandler.Update)
+				sr.Get("/{id}/password", sharesHandler.RevealPassword)
 				sr.Delete("/{id}", sharesHandler.Delete)
 				sr.Get("/members", sharesHandler.ListMembers)
 				sr.Get("/internal", sharesHandler.ListInternal)
@@ -208,6 +210,8 @@ func NewApp(cfg *config.Config) (*App, error) {
 				ar.Get("/audit-logs", adminHandler.ListAuditLogs)
 				ar.Get("/invites", adminHandler.ListInvites)
 				ar.Post("/invites", adminHandler.CreateInvite)
+				ar.Patch("/invites/{id}", adminHandler.UpdateInvite)
+				ar.Get("/invites/{id}/redemptions", adminHandler.ListInviteRedemptions)
 				ar.Delete("/invites/{id}", adminHandler.DeleteInvite)
 				ar.Post("/maintenance/optimize", adminHandler.OptimizeDatabase)
 				ar.Post("/maintenance/backup", adminHandler.BackupDatabase)
@@ -263,17 +267,22 @@ func spaOrJSONNotFound(distDir string) http.HandlerFunc {
 			return
 		}
 
+		const spaCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'self'; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+
 		cleanRel := strings.TrimPrefix(filepath.Clean(filepath.FromSlash(r.URL.Path)), string(os.PathSeparator))
 		candidate := filepath.Join(absDist, cleanRel)
-		if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
-			if strings.HasPrefix(r.URL.Path, "/assets/") {
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		if cleanRel != "." && !strings.EqualFold(cleanRel, "index.html") {
+			if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+				if strings.HasPrefix(r.URL.Path, "/assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				fileServer.ServeHTTP(w, r)
+				return
 			}
-			fileServer.ServeHTTP(w, r)
-			return
 		}
 
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Content-Security-Policy", spaCSP)
 		http.ServeFile(w, r, indexFile)
 	}
 }

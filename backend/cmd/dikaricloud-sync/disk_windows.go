@@ -156,11 +156,32 @@ func (d *disk) save(s *state) error {
 	}
 	return d.r.Rename(tmp, privateDir+"/state.json")
 }
-func (d *disk) scan() (map[string]os.FileInfo, error) {
+
+// An unreadable subtree is unknown, so its absence must never drive reconciliation.
+type scanGaps struct {
+	paths map[string]bool
+	first error
+}
+
+func (g *scanGaps) skip(rel string, entry fs.DirEntry, err error) error {
+	if rel == "." {
+		return err
+	}
+	g.paths[rel] = true
+	if g.first == nil {
+		g.first = fmt.Errorf("gagal memindai %q: %w", rel, err)
+	}
+	if entry != nil && entry.IsDir() {
+		return fs.SkipDir
+	}
+	return nil
+}
+
+func scanMirrorFiles(root fs.FS, gaps *scanGaps) (map[string]os.FileInfo, error) {
 	local := map[string]os.FileInfo{}
-	err := fs.WalkDir(d.r.FS(), ".", func(rel string, e fs.DirEntry, err error) error {
+	err := fs.WalkDir(root, ".", func(rel string, e fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			return gaps.skip(rel, e, err)
 		}
 		if rel == "." {
 			return nil
@@ -173,7 +194,7 @@ func (d *disk) scan() (map[string]os.FileInfo, error) {
 		}
 		i, err := e.Info()
 		if err != nil {
-			return err
+			return gaps.skip(rel, e, err)
 		}
 		local[rel] = i
 		if (!safePath(rel) || reparse(i)) && e.IsDir() {

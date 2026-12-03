@@ -195,7 +195,10 @@ func TestTrashAndShareVisualPreviews(t *testing.T) {
 		r.Body.Close()
 	}
 
-	if err := os.WriteFile(filepath.Join(app.Cfg.ThumbsDir(), "trash-mp4.jpg"), []byte("\xff\xd8\xff\xe0thumb"), 0o640); err != nil {
+	if err := os.MkdirAll(filepath.Join(app.Cfg.ThumbsDir(), "trash-mp4"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app.Cfg.ThumbsDir(), "trash-mp4", ".jpg"), []byte("\xff\xd8\xff\xe0thumb"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := app.DB.Exec(`UPDATE nodes SET thumb_status = 'READY' WHERE id = 'trash-mp4'`); err != nil {

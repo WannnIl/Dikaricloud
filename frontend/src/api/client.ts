@@ -8,6 +8,7 @@ import type {
   InternalSharePermission,
   InternalShareRecord,
   InvitePublicInfo,
+  InviteRedemption,
   NodeListResult,
   PaginationMeta,
   PublicShareContent,
@@ -139,10 +140,10 @@ export const authApi = {
       method: 'POST',
       body: JSON.stringify({ code }),
     }),
-  disable2FA: (password: string) =>
+  disable2FA: (password: string, code: string) =>
     apiFetch<{ disabled: boolean }>('/api/v1/auth/2fa/disable', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, code }),
     }),
 };
 
@@ -194,10 +195,10 @@ export const nodesApi = {
       method: 'PATCH',
       body: JSON.stringify({ starred }),
     }),
-  updateContent: (id: string, content: string) =>
+  updateContent: (id: string, content: string, expectedSha256: string) =>
     apiFetch<DriveNode>(`/api/v1/nodes/${encodeURIComponent(id)}/content`, {
       method: 'PUT',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, expectedSha256 }),
     }),
   move: (nodeIds: string[], targetParentId: string | null) =>
     apiFetch<DriveNode[]>('/api/v1/nodes/move', {
@@ -219,7 +220,7 @@ export const nodesApi = {
   streamUrl: (id: string) => `/api/v1/nodes/${encodeURIComponent(id)}/stream`,
   thumbnailUrl: (id: string, updatedAt?: string) =>
     `/api/v1/nodes/${encodeURIComponent(id)}/thumbnail${updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : ''}`,
-  fetchPreviewText: async (id: string, options?: { excerpt?: boolean; signal?: AbortSignal }): Promise<{ text: string; truncated: boolean }> => {
+  fetchPreviewText: async (id: string, options?: { excerpt?: boolean; signal?: AbortSignal }) => {
     const res = await fetch(`/api/v1/nodes/${encodeURIComponent(id)}/preview-text${options?.excerpt ? '?excerpt=1' : ''}`, {
       signal: options?.signal,
       credentials: 'include',
@@ -230,7 +231,7 @@ export const nodesApi = {
     }
     const text = await res.text();
     const truncated = res.headers.get('X-Preview-Truncated') === 'true';
-    return { text, truncated };
+    return { text, truncated, sha256: res.headers.get('X-Content-SHA256') };
   },
 };
 
@@ -337,6 +338,8 @@ export const trashApi = {
 
 export const sharesApi = {
   list: () => apiFetch<ShareRecord[]>('/api/v1/shares'),
+  revealPassword: (id: string, signal: AbortSignal) =>
+    apiFetch<{ password: string }>(`/api/v1/shares/${encodeURIComponent(id)}/password`, { cache: 'no-store', signal }),
   create: (payload: {
     nodeId: string;
     password?: string;
@@ -416,7 +419,7 @@ export const sharedWithMeApi = {
     shareId: string,
     nodeId?: string,
     options?: { excerpt?: boolean; signal?: AbortSignal }
-  ): Promise<{ text: string; truncated: boolean }> => {
+  ) => {
     const qs = new URLSearchParams();
     if (nodeId) qs.set('nodeId', nodeId);
     if (options?.excerpt) qs.set('excerpt', '1');
@@ -432,12 +435,13 @@ export const sharedWithMeApi = {
     return {
       text: await res.text(),
       truncated: res.headers.get('X-Preview-Truncated') === 'true',
+      sha256: res.headers.get('X-Content-SHA256'),
     };
   },
-  updateContent: (shareId: string, nodeId: string, content: string) =>
+  updateContent: (shareId: string, nodeId: string, content: string, expectedSha256: string) =>
     apiFetch<DriveNode>(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/content`, {
       method: 'PUT',
-      body: JSON.stringify({ nodeId, content }),
+      body: JSON.stringify({ nodeId, content, expectedSha256 }),
     }),
   createFolder: (shareId: string, parentId: string, name: string) =>
     apiFetch<DriveNode>(`/api/v1/shared-with-me/${encodeURIComponent(shareId)}/folders`, {
@@ -550,6 +554,13 @@ export const adminApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateInvite: (id: string, payload: Partial<Pick<FamilyInviteRecord, 'quotaBytes' | 'maxUses' | 'expiresAt' | 'note' | 'isActive'>>) =>
+    apiFetch<FamilyInviteRecord>(`/api/v1/admin/invites/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  listInviteRedemptions: (id: string) =>
+    apiFetch<InviteRedemption[]>(`/api/v1/admin/invites/${encodeURIComponent(id)}/redemptions`),
   deleteInvite: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/v1/admin/invites/${encodeURIComponent(id)}`, {
       method: 'DELETE',

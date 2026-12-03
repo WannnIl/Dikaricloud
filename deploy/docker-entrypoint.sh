@@ -14,9 +14,12 @@ if [ "$(id -u)" = "0" ]; then
 
     mkdir -p /config /data/users /data/uploads /data/thumbs /data/backups
     chown dikaricloud:dikaricloud /config /data /data/users /data/uploads /data/thumbs /data/backups
-    if [ -f /config/dikaricloud.db ]; then
-        chown dikaricloud:dikaricloud /config/dikaricloud.db* /config/.app_secret 2>/dev/null || true
-    fi
+    for file in /config/dikaricloud.db /config/dikaricloud.db-wal /config/dikaricloud.db-shm /config/.app_secret /config/initial_admin_credentials.txt /config/initial_admin_password.txt; do
+        if [ -f "$file" ] && [ ! -L "$file" ]; then
+            chown -h dikaricloud:dikaricloud "$file"
+            chmod 0600 "$file"
+        fi
+    done
 
     exec su-exec dikaricloud:dikaricloud /app/dikaricloud "$@"
 fi

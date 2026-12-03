@@ -9,6 +9,7 @@ User=dikaricloud
 Group=dikaricloud
 WorkingDirectory=/opt/dikaricloud
 EnvironmentFile=/opt/dikaricloud/.env
+Environment=HOST=127.0.0.1
 Environment=CONFIG_DIR=/opt/dikaricloud/config
 Environment=DATA_DIR=/mnt/dikaricloud-data
 Environment=FRONTEND_DIST_DIR=/opt/dikaricloud/dist

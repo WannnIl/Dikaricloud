@@ -1,18 +1,18 @@
 import { Component, lazy, Suspense, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useSearchParams } from 'react-router-dom';
-import { AppShell } from './components/layout/AppShell';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { ToastProvider } from './contexts/ToastContext';
 import { UploadProvider } from './contexts/UploadContext';
-import { DrivePage } from './pages/DrivePage';
-import { DriveVideoPage } from './pages/DriveVideoPage';
 import { LoginPage } from './pages/LoginPage';
-import { PublicSharePage } from './pages/PublicSharePage';
-import { SharedWithMePage } from './pages/SharedWithMePage';
-import { SharesPage } from './pages/SharesPage';
-import { TrashPage } from './pages/TrashPage';
 
+const AppShell = lazy(() => import('./components/layout/AppShell').then(({ AppShell }) => ({ default: AppShell })));
+const DrivePage = lazy(() => import('./pages/DrivePage').then(({ DrivePage }) => ({ default: DrivePage })));
+const DriveVideoPage = lazy(() => import('./pages/DriveVideoPage').then(({ DriveVideoPage }) => ({ default: DriveVideoPage })));
+const PublicSharePage = lazy(() => import('./pages/PublicSharePage').then(({ PublicSharePage }) => ({ default: PublicSharePage })));
+const SharedWithMePage = lazy(() => import('./pages/SharedWithMePage').then(({ SharedWithMePage }) => ({ default: SharedWithMePage })));
+const SharesPage = lazy(() => import('./pages/SharesPage').then(({ SharesPage }) => ({ default: SharesPage })));
+const TrashPage = lazy(() => import('./pages/TrashPage').then(({ TrashPage }) => ({ default: TrashPage })));
 const AdminPage = lazy(() => import('./pages/AdminPage').then(({ AdminPage }) => ({ default: AdminPage })));
 
 function ProtectedRoutes() {
@@ -20,30 +20,46 @@ function ProtectedRoutes() {
   const location = useLocation();
   if (isLoading) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[var(--paper)] text-sm text-[var(--muted)]">
-        Memuat sesi Dikaricloud…
-      </div>
+      <PageLoading fullPage>Memuat sesi Dikaricloud…</PageLoading>
     );
   }
   if (!user) {
     return <Navigate to="/login" replace state={{ returnTo: location.pathname + location.search + location.hash }} />;
   }
   return (
-    <AppShell>
-      <Outlet />
-    </AppShell>
+    <PageLoad fullPage>
+      <AppShell>
+        <PageLoad key={location.pathname} admin={location.pathname === '/admin'}>
+          <Outlet />
+        </PageLoad>
+      </AppShell>
+    </PageLoad>
   );
 }
 
-class AdminPageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+function PageLoading({ children, fullPage }: { children: ReactNode; fullPage?: boolean }) {
+  const layout = fullPage ? 'min-h-screen flex items-center justify-center bg-[var(--paper)]' : 'p-6';
+  return <p role="status" className={`${layout} text-sm text-[var(--muted)]`}>{children}</p>;
+}
+
+class PageBoundary extends Component<{ children: ReactNode; admin?: boolean }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
   render() {
     if (!this.state.failed) return this.props.children;
     return <div role="alert" className="p-6 text-sm">
-      Panel admin gagal ditampilkan. <button type="button" onClick={() => window.location.reload()} className="font-semibold text-[var(--accent-text)] underline">Muat ulang halaman</button>
+      {this.props.admin ? 'Panel admin gagal ditampilkan.' : 'Halaman gagal dimuat.'}{' '}
+      <button type="button" onClick={() => window.location.reload()} className="font-semibold text-[var(--accent-text)] underline">Muat ulang halaman</button>
     </div>;
   }
+}
+
+function PageLoad({ children, fullPage, admin }: { children: ReactNode; fullPage?: boolean; admin?: boolean }) {
+  return <PageBoundary admin={admin}>
+    <Suspense fallback={<PageLoading fullPage={fullPage}>{admin ? 'Memuat panel admin…' : 'Memuat halaman…'}</PageLoading>}>
+      {children}
+    </Suspense>
+  </PageBoundary>;
 }
 
 function DriveRoute() {
@@ -57,9 +73,7 @@ function AdminRoute() {
   if (!user || user.role !== 'ADMIN') {
     return <Navigate to="/drive" replace />;
   }
-  return <AdminPageBoundary><Suspense fallback={<p role="status" className="p-6 text-sm text-[var(--muted)]">Memuat panel admin…</p>}>
-    <AdminPage />
-  </Suspense></AdminPageBoundary>;
+  return <AdminPage />;
 }
 
 function SessionUploads({ children }: { children: React.ReactNode }) {
@@ -76,7 +90,7 @@ export function App() {
             <SessionUploads>
               <Routes>
                 <Route path="/login" element={<LoginPage />} />
-                <Route path="/s/:token" element={<PublicSharePage />} />
+                <Route path="/s/:token" element={<PageLoad fullPage><PublicSharePage /></PageLoad>} />
 
                 <Route element={<ProtectedRoutes />}>
                   <Route path="/drive" element={<DriveRoute />} />

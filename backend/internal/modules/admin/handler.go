@@ -9,6 +9,7 @@ import (
 
 	"dikaricloud/backend/internal/middleware"
 	"dikaricloud/backend/internal/modules/audit"
+	"dikaricloud/backend/internal/modules/auth"
 	"dikaricloud/backend/internal/pkg/response"
 )
 
@@ -49,6 +50,9 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 
 	created, err := h.svc.CreateUser(r.Context(), req)
 	if err != nil {
+		if auth.WritePasswordBusy(w, err) {
+			return
+		}
 		if errors.Is(err, ErrDuplicateUser) {
 			response.Conflict(w, "DUPLICATE_USER", err.Error())
 			return
@@ -86,6 +90,9 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := h.svc.UpdateUser(r.Context(), actor.ID, targetID, req)
 	if err != nil {
+		if auth.WritePasswordBusy(w, err) {
+			return
+		}
 		switch {
 		case errors.Is(err, ErrUserNotFound):
 			response.NotFound(w, err.Error())
@@ -162,6 +169,9 @@ func (h *Handler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		response.InternalError(w)
 		return
 	}
+	for i := range items {
+		items[i].Metadata = audit.AdminMetadata(items[i].TargetType, items[i].Metadata)
+	}
 	response.JSONWithMeta(w, http.StatusOK, items, meta)
 }
 
@@ -234,6 +244,46 @@ func (h *Handler) CreateInvite(w http.ResponseWriter, r *http.Request) {
 		Metadata:    map[string]any{"code": created.Code, "maxUses": created.MaxUses, "quotaBytes": created.QuotaBytes},
 	})
 	response.JSON(w, http.StatusCreated, created)
+}
+
+func (h *Handler) UpdateInvite(w http.ResponseWriter, r *http.Request) {
+	actor := middleware.CurrentUser(r)
+	var req UpdateInviteInput
+	if err := response.DecodeJSON(w, r, &req, 16*1024); err != nil {
+		response.BadRequest(w, "INVALID_JSON", err.Error())
+		return
+	}
+	updated, err := h.svc.UpdateInvite(r.Context(), chi.URLParam(r, "id"), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrInviteNotFound):
+			response.NotFound(w, err.Error())
+		case errors.Is(err, ErrInviteSettings), errors.Is(err, ErrInviteUsesLow):
+			response.ValidationError(w, err.Error(), nil)
+		default:
+			response.InternalError(w)
+		}
+		return
+	}
+	h.audit.Log(r.Context(), audit.Entry{
+		ActorUserID: &actor.ID,
+		Action:      "ADMIN_INVITE_UPDATE",
+		TargetType:  "INVITE",
+		TargetID:    updated.ID,
+		IPAddress:   middleware.ClientIP(r),
+		UserAgent:   r.UserAgent(),
+		Metadata:    map[string]any{"maxUses": updated.MaxUses, "quotaBytes": updated.QuotaBytes, "expiresAt": updated.ExpiresAt, "isActive": updated.IsActive},
+	})
+	response.JSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) ListInviteRedemptions(w http.ResponseWriter, r *http.Request) {
+	redemptions, err := h.svc.ListInviteRedemptions(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		response.InternalError(w)
+		return
+	}
+	response.JSON(w, http.StatusOK, redemptions)
 }
 
 func (h *Handler) DeleteInvite(w http.ResponseWriter, r *http.Request) {

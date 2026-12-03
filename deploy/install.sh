@@ -12,6 +12,7 @@ GO_VERSION="1.27.4"
 NODE_VERSION="22.14.0"
 
 MODE="docker"
+BIND_IP="127.0.0.1"
 PORT="8080"
 INSTALL_DIR="/opt/dikaricloud"
 CONFIG_DIR="/opt/dikaricloud/config"
@@ -19,11 +20,11 @@ DATA_DIR="/mnt/dikaricloud-data"
 ADMIN_USER="admin"
 ADMIN_EMAIL="admin@dikaricloud.local"
 ADMIN_PASS=""
+ADMIN_PASS_FILE=""
 TZ_NAME=""
 
 UNATTENDED=0
 ACTION="install" # install | update | status | uninstall
-GENERATED_ADMIN_PASS=0
 
 if [ -r /etc/timezone ]; then
   TZ_NAME="$(tr -d ' \t\r\n' < /etc/timezone || true)"
@@ -68,11 +69,13 @@ Penggunaan:
 Opsi Utama:
   --mode <docker|systemd>    Mode instalasi: docker (default) atau systemd (tanpa Docker)
   --port <port>              Port HTTP server (default: 8080)
+  --bind-ip <alamat>         Alamat bind HTTP (default: 127.0.0.1; gunakan IP LAN untuk akses langsung)
   --install-dir <path>       Direktori aplikasi (default: /opt/dikaricloud)
   --config-dir <path>        Direktori SQLite WAL & secret (default: /opt/dikaricloud/config)
   --data-dir <path>          Direktori penyimpanan data/disk besar (default: /mnt/dikaricloud-data)
   --admin-user <username>    Username admin awal (default: admin)
   --admin-email <email>      Email admin awal (default: admin@dikaricloud.local)
+  --admin-pass-file <path>   Baca password satu baris dari file privat atau /dev/stdin
   --admin-pass <password>    Password admin awal (kosong = buat acak otomatis)
   --tz <timezone>            Zona waktu, mis. Asia/Jakarta (default: sistem / Asia/Jakarta)
   -y, --unattended           Jalankan otomatis tanpa prompt interaktif
@@ -109,6 +112,16 @@ parse_args() {
       --port)
         [ "$#" -ge 2 ] || { err "Flag --port membutuhkan nilai"; exit 1; }
         PORT="$2"
+        shift 2
+        ;;
+      --bind-ip)
+        [ "$#" -ge 2 ] || { err "Flag --bind-ip membutuhkan alamat IP (mis. 127.0.0.1 atau 0.0.0.0)"; exit 1; }
+        BIND_IP="$2"
+        shift 2
+        ;;
+      --admin-pass-file)
+        [ "$#" -ge 2 ] || { err "Flag --admin-pass-file membutuhkan path file"; exit 1; }
+        ADMIN_PASS_FILE="$2"
         shift 2
         ;;
       --install-dir)
@@ -215,19 +228,11 @@ require_root_and_os() {
   fi
 }
 
-generate_password() {
-  if command -v openssl >/dev/null 2>&1; then
-    echo "$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 16)!9Pa"
-  else
-    echo "$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)!9Pa"
-  fi
-}
-
 generate_secret() {
   if command -v openssl >/dev/null 2>&1; then
     openssl rand -base64 32 | tr -d '\n'
   else
-    tr -dc 'A-Za-z0-9+/=' </dev/urandom | head -c 44
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
   fi
 }
 
@@ -279,6 +284,9 @@ interactive_wizard() {
   local input_val
   read -r -p "Port HTTP aplikasi [${PORT}]: " input_val
   PORT="${input_val:-$PORT}"
+
+  read -r -p "Alamat bind HTTP [${BIND_IP}]: " input_val
+  BIND_IP="${input_val:-$BIND_IP}"
 
   read -r -p "Direktori aplikasi [${INSTALL_DIR}]: " input_val
   INSTALL_DIR="${input_val:-$INSTALL_DIR}"
@@ -376,6 +384,12 @@ sync_repo_to_install_dir() {
         --exclude='frontend/node_modules' \
         --exclude='frontend/dist' \
         --exclude='backend/var' \
+        --exclude='./config' \
+        --exclude='./var' \
+        --exclude='.app_secret' \
+        --exclude='initial_admin_password.txt' \
+        --exclude='initial_admin_credentials.txt' \
+        --exclude='.initial-admin-password-*' \
         --exclude='.env' \
         -cf - -C "$REPO_DIR" . | tar -xf - -C "$INSTALL_DIR"
   fi
@@ -383,24 +397,40 @@ sync_repo_to_install_dir() {
   chmod +x "${INSTALL_DIR}/deploy/"*.sh
 }
 
+# Double quotes and escaped metacharacters work in both Compose and systemd EnvironmentFile.
+quote_env_value() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//\$/\\\$}"
+  printf '"%s"' "$value"
+}
+
 write_env_if_missing() {
   local env_file="${INSTALL_DIR}/.env"
   if [ -f "$env_file" ]; then
     info "File ${env_file} sudah ada — mempertahankan konfigurasi yang ada."
+    BIND_IP="$(read_env_value "$env_file" "BIND_IP" "$BIND_IP")"
     PORT="$(read_env_value "$env_file" "HOST_PORT" "$PORT")"
     CONFIG_DIR="$(read_env_value "$env_file" "HOST_CONFIG_PATH" "$CONFIG_DIR")"
     DATA_DIR="$(read_env_value "$env_file" "HOST_DATA_PATH" "$DATA_DIR")"
     return 0
   fi
 
-  if [ -z "$ADMIN_PASS" ]; then
-    ADMIN_PASS="$(generate_password)"
-    GENERATED_ADMIN_PASS=1
-  elif [ "${#ADMIN_PASS}" -lt 8 ]; then
+  if [ -n "$ADMIN_PASS_FILE" ]; then
+    ADMIN_PASS="$(cat -- "$ADMIN_PASS_FILE")"
+  fi
+  local value
+  for value in "$ADMIN_PASS" "$ADMIN_USER" "$ADMIN_EMAIL" "$INSTALL_DIR" "$CONFIG_DIR" "$DATA_DIR" "$TZ_NAME" "$BIND_IP"; do
+    if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+      err "Nilai konfigurasi harus terdiri dari satu baris."
+      exit 1
+    fi
+  done
+  if [ -n "$ADMIN_PASS" ] && [ "${#ADMIN_PASS}" -lt 8 ]; then
     err "Password admin minimal 8 karakter."
     exit 1
   fi
-
   local app_secret
   app_secret="$(generate_secret)"
 
@@ -410,6 +440,7 @@ write_env_if_missing() {
 # Konfigurasi Produksi Dikaricloud (dibuat otomatis oleh deploy/install.sh)
 APP_ENV=production
 TZ=${TZ_NAME}
+BIND_IP=${BIND_IP}
 HOST_PORT=${PORT}
 PORT=${PORT}
 
@@ -420,12 +451,12 @@ CONTAINER_MEM_LIMIT=512m
 HOST_CONFIG_PATH=${CONFIG_DIR}
 HOST_DATA_PATH=${DATA_DIR}
 
-INITIAL_ADMIN_USER=${ADMIN_USER}
-INITIAL_ADMIN_EMAIL=${ADMIN_EMAIL}
-INITIAL_ADMIN_PASSWORD=${ADMIN_PASS}
+INITIAL_ADMIN_USER=$(quote_env_value "$ADMIN_USER")
+INITIAL_ADMIN_EMAIL=$(quote_env_value "$ADMIN_EMAIL")
+INITIAL_ADMIN_PASSWORD=$(if [ -n "$ADMIN_PASS" ]; then quote_env_value "$ADMIN_PASS"; fi)
 DEFAULT_USER_QUOTA_BYTES=0
 
-APP_SECRET=${app_secret}
+APP_SECRET=$(quote_env_value "$app_secret")
 SECURE_COOKIE=auto
 SESSION_COOKIE_NAME=dikaricloud_session
 SESSION_TTL_HOURS=168
@@ -529,10 +560,17 @@ prepare_portable_toolchain() {
     fi
   fi
   if [ "$need_go" -eq 1 ]; then
-    info "Mengunduh Go ${GO_VERSION} sementara untuk kompilasi..."
-    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${go_arch}.tar.gz" -o "${tmp_tc}/go.tar.gz"
-    tar -C "$tmp_tc" -xzf "${tmp_tc}/go.tar.gz"
-    rm -f "${tmp_tc}/go.tar.gz"
+    info "Mengunduh Go ${GO_VERSION} sementara untuk kompilasi (dengan verifikasi SHA-256)..."
+    local go_tar="go${GO_VERSION}.linux-${go_arch}.tar.gz"
+    local go_sha
+    command -v python3 >/dev/null || apt_install_packages python3
+    curl --proto '=https' -fsSL "https://go.dev/dl/${go_tar}" -o "${tmp_tc}/${go_tar}"
+    go_sha="$(curl --proto '=https' -fsSL 'https://go.dev/dl/?mode=json&include=all' |
+      python3 -c 'import json, sys; print(next(f["sha256"] for r in json.load(sys.stdin) for f in r["files"] if f["filename"] == sys.argv[1]))' "$go_tar")"
+    [[ "$go_sha" =~ ^[[:xdigit:]]{64}$ ]] || { err "Checksum Go tidak valid."; exit 1; }
+    (cd "$tmp_tc" && printf '%s  %s\n' "$go_sha" "$go_tar" | sha256sum -c -)
+    tar -C "$tmp_tc" -xzf "${tmp_tc}/${go_tar}"
+    rm -f "${tmp_tc}/${go_tar}"
     export PATH="${tmp_tc}/go/bin:${PATH}"
   fi
 
@@ -546,10 +584,16 @@ prepare_portable_toolchain() {
     fi
   fi
   if [ "$need_node" -eq 1 ]; then
-    info "Mengunduh Node.js v${NODE_VERSION} sementara untuk build frontend..."
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" -o "${tmp_tc}/node.tar.xz"
-    tar -C "$tmp_tc" -xJf "${tmp_tc}/node.tar.xz"
-    rm -f "${tmp_tc}/node.tar.xz"
+    info "Mengunduh Node.js v${NODE_VERSION} sementara untuk build frontend (dengan verifikasi SHA-256)..."
+    local node_tar="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"
+    local node_sha
+    curl --proto '=https' -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/${node_tar}" -o "${tmp_tc}/${node_tar}"
+    node_sha="$(curl --proto '=https' -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" |
+      awk -v file="$node_tar" '$2 == file { print $1 }')"
+    [[ "$node_sha" =~ ^[[:xdigit:]]{64}$ ]] || { err "Checksum Node.js tidak valid."; exit 1; }
+    (cd "$tmp_tc" && printf '%s  %s\n' "$node_sha" "$node_tar" | sha256sum -c -)
+    tar -C "$tmp_tc" -xJf "${tmp_tc}/${node_tar}"
+    rm -f "${tmp_tc}/${node_tar}"
     export PATH="${tmp_tc}/node-v${NODE_VERSION}-linux-${node_arch}/bin:${PATH}"
   fi
 
@@ -589,7 +633,14 @@ deploy_systemd_mode() {
   mv -f "${INSTALL_DIR}/dikaricloud.new" "${INSTALL_DIR}/dikaricloud"
 
   rm -rf -- "$toolchain_dir"
-  chown -R "${PUID}:${PGID}" "${INSTALL_DIR}/dist" "${INSTALL_DIR}/dikaricloud" "${INSTALL_DIR}/.env"
+  chown root:root "$INSTALL_DIR"
+  chmod 0755 "$INSTALL_DIR"
+  find "${INSTALL_DIR}/dist" -type d -exec chmod 0755 {} +
+  find "${INSTALL_DIR}/dist" -type f -exec chmod 0644 {} +
+  chown -R root:root "${INSTALL_DIR}/dist" "${INSTALL_DIR}/dikaricloud"
+  chmod 0755 "${INSTALL_DIR}/dikaricloud"
+  chown root:"${PGID}" "${INSTALL_DIR}/.env"
+  chmod 0640 "${INSTALL_DIR}/.env"
 
   info "Menulis unit /etc/systemd/system/dikaricloud.service..."
   cat > /etc/systemd/system/dikaricloud.service <<EOF
@@ -608,6 +659,7 @@ Environment=CONFIG_DIR=${CONFIG_DIR}
 Environment=DATA_DIR=${DATA_DIR}
 Environment=FRONTEND_DIST_DIR=${INSTALL_DIR}/dist
 Environment=PORT=${PORT}
+Environment=HOST=${BIND_IP}
 ExecStart=${INSTALL_DIR}/dikaricloud
 Restart=on-failure
 RestartSec=5s
@@ -629,11 +681,23 @@ EOF
   systemctl restart dikaricloud
 }
 
+health_url() {
+  local host="$BIND_IP"
+  case "$host" in
+    0.0.0.0) host=127.0.0.1 ;;
+    "::"|"[::]") host="[::1]" ;;
+    *:*) host="[${host#[}"; host="${host%]}]" ;;
+  esac
+  printf 'http://%s:%s/api/v1/health' "$host" "$PORT"
+}
+
 wait_for_health() {
-  info "Menunggu Dikaricloud siap di http://127.0.0.1:${PORT}/api/v1/health ..."
+  local url
+  url="$(health_url)"
+  info "Menunggu Dikaricloud siap di ${url} ..."
   local i
   for i in $(seq 1 30); do
-    if curl -fsS "http://127.0.0.1:${PORT}/api/v1/health" >/dev/null 2>&1; then
+    if curl --max-time 2 -fsS "$url" >/dev/null 2>&1; then
       ok "Health check lulus!"
       return 0
     fi
@@ -647,6 +711,7 @@ show_status() {
   local env_file="${INSTALL_DIR}/.env"
   PORT="$(read_env_value "$env_file" "HOST_PORT" "$PORT")"
   DATA_DIR="$(read_env_value "$env_file" "HOST_DATA_PATH" "$DATA_DIR")"
+  BIND_IP="$(read_env_value "$env_file" "BIND_IP" "$BIND_IP")"
   local detected_mode
   detected_mode="$(detect_existing_mode)"
 
@@ -658,7 +723,7 @@ show_status() {
   fi
   echo ""
   echo "Health API:"
-  curl -sS "http://127.0.0.1:${PORT}/api/v1/health" || echo "Tidak dapat terhubung ke port ${PORT}"
+  curl -sS "$(health_url)" || echo "Tidak dapat terhubung ke port ${PORT}"
   echo ""
   if [ -d "$DATA_DIR" ]; then
     echo "Kapasitas Pool Disk (${DATA_DIR}):"
@@ -700,13 +765,13 @@ print_summary() {
   echo "${C_GREEN}${C_BOLD}             Dikaricloud Berhasil Dipasang & Berjalan!          ${C_RESET}"
   echo "${C_GREEN}${C_BOLD}================================================================${C_RESET}"
   echo "  Mode Instalasi  : ${MODE}"
-  if [ -n "$lan_ip" ]; then
+  if [ "$BIND_IP" = "0.0.0.0" ] && [ -n "$lan_ip" ]; then
     echo "  Akses LAN       : http://${lan_ip}:${PORT}"
+    if [ -n "$ts_ip" ]; then echo "  Akses Tailscale : http://${ts_ip}:${PORT}"; fi
   else
-    echo "  Akses Lokal     : http://127.0.0.1:${PORT}"
-  fi
-  if [ -n "$ts_ip" ]; then
-    echo "  Akses Tailscale : http://${ts_ip}:${PORT}"
+    local url
+    url="$(health_url)"
+    echo "  Akses HTTP      : ${url%/api/v1/health}"
   fi
   echo "  Config / DB     : ${CONFIG_DIR}"
   echo "  Pool Data Disk  : ${DATA_DIR}"
@@ -717,10 +782,8 @@ print_summary() {
     echo "  ${C_BOLD}Akun Admin Pertama (Simpan baik-baik!):${C_RESET}"
     echo "    Username : ${ADMIN_USER}"
     echo "    Email    : ${ADMIN_EMAIL}"
-    if [ "$GENERATED_ADMIN_PASS" -eq 1 ]; then
-      echo "    Password : ${C_YELLOW}${ADMIN_PASS}${C_RESET} (dibuat acak otomatis)"
-    elif [ -n "$ADMIN_PASS" ]; then
-      echo "    Password : (sesuai input Anda)"
+    if [ -f "${CONFIG_DIR}/initial_admin_password.txt" ]; then
+      echo "    Password awal tersimpan di ${CONFIG_DIR}/initial_admin_password.txt (0600)."
     fi
   fi
 
@@ -770,6 +833,7 @@ main() {
   fi
 
   ensure_dikaricloud_user
+  mkdir -p -- "$INSTALL_DIR"
   sync_repo_to_install_dir
   write_env_if_missing
   prepare_directories
@@ -780,7 +844,17 @@ main() {
     deploy_systemd_mode
   fi
 
-  wait_for_health || true
+  wait_for_health
+  if grep -q '^INITIAL_ADMIN_PASSWORD=.' "${INSTALL_DIR}/.env"; then
+    sed -i 's/^INITIAL_ADMIN_PASSWORD=.*/INITIAL_ADMIN_PASSWORD=/' "${INSTALL_DIR}/.env"
+    # Ganti environment proses/container yang masih memuat password bootstrap.
+    if [ "$MODE" = "docker" ]; then
+      (cd "$INSTALL_DIR" && docker compose up -d --no-build)
+    else
+      systemctl restart dikaricloud
+    fi
+    wait_for_health
+  fi
   print_summary
 }
 

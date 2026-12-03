@@ -35,8 +35,8 @@ interface PreviewModalProps {
   item: PreviewableItem | null;
   streamUrl: string;
   downloadUrl?: string; // omitted if VIEW_ONLY
-  loadTextPreview: () => Promise<{ text: string; truncated: boolean }>;
-  onSaveText?: (newContent: string) => Promise<void>;
+  loadTextPreview: () => Promise<{ text: string; truncated: boolean; sha256?: string | null }>;
+  onSaveText?: (newContent: string, expectedSha256: string) => Promise<string>;
   onClose: () => void;
   onPrev?: () => void;
   onNext?: () => void;
@@ -56,6 +56,7 @@ export function PreviewModal({
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [textContent, setTextContent] = useState<string | null>(null);
+  const [textRevision, setTextRevision] = useState<string | null>(null);
   const [textTruncated, setTextTruncated] = useState(false);
   const [textLoading, setTextLoading] = useState(false);
   const [textError, setTextError] = useState<string | null>(null);
@@ -66,7 +67,7 @@ export function PreviewModal({
   const [notice, setNotice] = useState<{ message: string; error?: boolean } | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [copied, setCopied] = useState(false);
-  const [discardAction, setDiscardAction] = useState<'cancel' | 'close' | 'prev' | 'next' | null>(null);
+  const [pendingAction, setPendingAction] = useState<'save' | 'cancel' | 'close' | 'prev' | 'next' | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const dirty = isEditing && draftText !== textContent;
   const open = Boolean(item);
@@ -92,12 +93,13 @@ export function PreviewModal({
     setZoom(1);
     setRotation(0);
     setTextContent(null);
+    setTextRevision(null);
     setTextTruncated(false);
     setTextError(null);
     setMdMode('rendered');
     setIsEditing(false);
     setDraftText('');
-    setDiscardAction(null);
+    setPendingAction(null);
     setCopied(false);
     setNotice(null);
 
@@ -109,6 +111,7 @@ export function PreviewModal({
       .then((res) => {
         if (!cancelled) {
           setTextContent(res.text);
+          setTextRevision(res.sha256 ?? null);
           setTextTruncated(res.truncated);
         }
       })
@@ -126,13 +129,21 @@ export function PreviewModal({
     };
   }, [streamUrl, shouldFetchText, loadAttempt]);
 
+  const requestSave = () => {
+    if (!dirty || !onSaveText || savingText) return;
+    setNotice(null);
+    setPendingAction('save');
+  };
+
   const handleSaveEdit = async () => {
-    if (!onSaveText || savingText) return;
+    if (!dirty || !onSaveText || !textRevision || savingText) return;
     setSavingText(true);
     setNotice(null);
     try {
-      await onSaveText(draftText);
+      const savedRevision = await onSaveText(draftText, textRevision);
       setTextContent(draftText);
+      setTextRevision(savedRevision);
+      setPendingAction(null);
       setIsEditing(false);
       setNotice({ message: 'Perubahan disimpan.' });
     } catch (err) {
@@ -142,16 +153,16 @@ export function PreviewModal({
     }
   };
 
-  const leave = (action: NonNullable<typeof discardAction>) => {
-    setDiscardAction(null);
+  const leave = (action: Exclude<typeof pendingAction, 'save' | null>) => {
+    setPendingAction(null);
     setIsEditing(false);
     if (action === 'close') onClose();
     if (action === 'prev') onPrev?.();
     if (action === 'next') onNext?.();
   };
-  const requestLeave = (action: NonNullable<typeof discardAction>) => {
+  const requestLeave = (action: Parameters<typeof leave>[0]) => {
     if (savingText) return;
-    if (dirty) setDiscardAction(action);
+    if (dirty) setPendingAction(action);
     else leave(action);
   };
 
@@ -176,14 +187,14 @@ export function PreviewModal({
       ref={dialogRef}
       onCancel={(e) => {
         e.preventDefault();
-        if (!discardAction) requestLeave(isEditing ? 'cancel' : 'close');
+        if (!pendingAction) requestLeave(isEditing ? 'cancel' : 'close');
       }}
       onKeyDown={(e) => {
         e.stopPropagation();
-        if (discardAction) return;
+        if (pendingAction) return;
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && isEditing) {
           e.preventDefault();
-          void handleSaveEdit();
+          requestSave();
         }
         if (isEditing || (e.target instanceof Element && e.target.closest('video, audio, iframe'))) return;
         if (e.key === 'ArrowLeft' && onPrev) { e.preventDefault(); requestLeave('prev'); }
@@ -254,7 +265,7 @@ export function PreviewModal({
             </div>
           )}
 
-          {onSaveText && textContent !== null && !textTruncated && (
+          {onSaveText && textContent !== null && textRevision && !textTruncated && (
             isEditing ? (
               <div className="flex items-center gap-1.5">
                 <button
@@ -267,8 +278,9 @@ export function PreviewModal({
                 </button>
                 <button
                   type="button"
-                  disabled={savingText}
-                  onClick={() => void handleSaveEdit()}
+                  disabled={savingText || !dirty}
+                  onClick={requestSave}
+                  aria-haspopup="dialog"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
                 >
                   <Save className="w-3.5 h-3.5" />
@@ -490,9 +502,21 @@ export function PreviewModal({
           </div>
         )}
       </div>
-      {discardAction && <ConfirmDialog danger title="Buang perubahan?"
-        description={<>Perubahan pada <strong>“{item.name}”</strong> belum disimpan.</>}
-        confirmLabel="Buang perubahan" onCancel={() => setDiscardAction(null)} onConfirm={() => leave(discardAction)} />}
+      {pendingAction === 'save' ? (
+        <ConfirmDialog
+          title="Simpan perubahan?"
+          description={<>Isi <strong>“{item.name}”</strong> akan diganti dengan versi yang Anda edit.</>}
+          confirmLabel="Simpan perubahan"
+          busy={savingText}
+          error={notice?.error ? notice.message : undefined}
+          onCancel={() => setPendingAction(null)}
+          onConfirm={() => void handleSaveEdit()}
+        />
+      ) : pendingAction && (
+        <ConfirmDialog danger title="Buang perubahan?"
+          description={<>Perubahan pada <strong>“{item.name}”</strong> belum disimpan.</>}
+          confirmLabel="Buang perubahan" onCancel={() => setPendingAction(null)} onConfirm={() => leave(pendingAction)} />
+      )}
     </dialog>
   );
 }

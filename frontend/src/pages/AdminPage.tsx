@@ -6,6 +6,8 @@ import {
   Copy,
   Database,
   HardDrive,
+  History,
+  Pencil,
   Plus,
   RefreshCw,
   Shield,
@@ -24,11 +26,17 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DriveDialog } from '../components/drive/DriveDialog';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
-import type { AuditLogRecord, FamilyInviteRecord, PaginationMeta, ServerStats, UserRole, UserSummary } from '../types/api';
+import type { AuditLogRecord, FamilyInviteRecord, InviteRedemption, PaginationMeta, ServerStats, UserRole, UserSummary } from '../types/api';
 import { formatBytes, formatDateTime, formatQuota } from '../utils/format';
 import { copyToClipboard } from '../utils/clipboard';
 
 const GB = 1024 * 1024 * 1024;
+
+function localInviteExpiry(expiresAt: string) {
+  const date = new Date(expiresAt);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
 type AdminActionKind = 'deleteUser' | 'deleteInvite' | 'unlock';
 interface AdminAction {
   kind: AdminActionKind;
@@ -67,12 +75,19 @@ export function AdminPage() {
   const [newRole, setNewRole] = useState<UserRole>('USER');
   const [newQuotaGB, setNewQuotaGB] = useState('0');
 
-  // Create Family Invite Modal
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [editingInvite, setEditingInvite] = useState<FamilyInviteRecord | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteError, setInviteError] = useState('');
   const [inviteNote, setInviteNote] = useState('');
   const [inviteQuotaGB, setInviteQuotaGB] = useState('0');
   const [inviteMaxUses, setInviteMaxUses] = useState('1');
   const [inviteExpiresDays, setInviteExpiresDays] = useState('7');
+  const [inviteExpiresAt, setInviteExpiresAt] = useState('');
+  const [inviteActive, setInviteActive] = useState(true);
+  const [historyInvite, setHistoryInvite] = useState<FamilyInviteRecord | null>(null);
+  const [redemptions, setRedemptions] = useState<InviteRedemption[] | null>(null);
+  const [historyError, setHistoryError] = useState('');
 
   // Edit User Modal
   const [editingUser, setEditingUser] = useState<UserSummary | null>(null);
@@ -155,28 +170,70 @@ export function AdminPage() {
     }
   };
 
-  const handleCreateInvite = async (e: FormEvent) => {
+  useEffect(() => {
+    if (!historyInvite) return;
+    let current = true;
+    void adminApi.listInviteRedemptions(historyInvite.id).then(
+      (items) => { if (current) setRedemptions(items); },
+      (err: unknown) => {
+        if (current) setHistoryError(err instanceof ApiRequestError ? err.message : 'Riwayat gagal dimuat.');
+      },
+    );
+    return () => { current = false; };
+  }, [historyInvite]);
+
+  const openInviteForm = (invite: FamilyInviteRecord | null) => {
+    setEditingInvite(invite);
+    setInviteNote(invite?.note ?? '');
+    setInviteQuotaGB(String(invite ? invite.quotaBytes / GB : 0));
+    setInviteMaxUses(String(invite?.maxUses ?? 1));
+    setInviteExpiresDays('7');
+    setInviteExpiresAt(invite ? localInviteExpiry(invite.expiresAt) : '');
+    setInviteActive(invite?.isActive ?? true);
+    setInviteError('');
+    setInviteOpen(true);
+  };
+
+  const openInviteHistory = (invite: FamilyInviteRecord) => {
+    setHistoryError('');
+    setRedemptions(null);
+    setHistoryInvite(invite);
+  };
+
+  const handleSaveInvite = async (e: FormEvent) => {
     e.preventDefault();
-    const qVal = Number.parseFloat(inviteQuotaGB);
-    const quotaBytes = Number.isFinite(qVal) && qVal > 0 ? Math.round(qVal * GB) : 0;
-    const maxUses = Math.max(1, Number.parseInt(inviteMaxUses, 10) || 1);
-    const expiresInDays = Math.max(1, Number.parseInt(inviteExpiresDays, 10) || 7);
+    if (inviteBusy) return;
+
+    const quotaBytes = Math.round(Number(inviteQuotaGB) * GB);
+    const maxUses = Number(inviteMaxUses);
+    if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 0) {
+      setInviteError('Masukkan kuota yang valid.');
+      return;
+    }
+    const note = inviteNote.trim();
+
+    setInviteBusy(true);
+    setInviteError('');
     try {
-      const created = await adminApi.createInvite({
-        quotaBytes,
-        maxUses,
-        expiresInDays,
-        note: inviteNote.trim(),
-      });
-      showToast('success', `Kode undangan ${created.code} berhasil dibuat`);
+      const saved = editingInvite
+        ? await adminApi.updateInvite(editingInvite.id, {
+            quotaBytes, maxUses, note, isActive: inviteActive,
+            expiresAt: inviteExpiresAt !== localInviteExpiry(editingInvite.expiresAt)
+              ? new Date(inviteExpiresAt).toISOString()
+              : undefined,
+          })
+        : await adminApi.createInvite({
+            quotaBytes, maxUses, note, expiresInDays: Number(inviteExpiresDays),
+          });
+      setInvites((previous) => editingInvite
+        ? previous.map((invite) => invite.id === saved.id ? saved : invite)
+        : [saved, ...previous]);
+      showToast('success', editingInvite ? 'Perubahan undangan disimpan.' : `Kode undangan ${saved.code} dibuat.`);
       setInviteOpen(false);
-      setInviteNote('');
-      setInviteQuotaGB('0');
-      setInviteMaxUses('1');
-      setInviteExpiresDays('7');
-      await loadStats();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat undangan keluarga');
+      setInviteError(err instanceof ApiRequestError ? err.message : 'Undangan gagal disimpan.');
+    } finally {
+      setInviteBusy(false);
     }
   };
 
@@ -501,7 +558,7 @@ export function AdminPage() {
                   Zero-Peek Privacy Aktif
                 </div>
                 <p className="text-emerald-800/90 dark:text-emerald-300/90 mt-0.5">
-                  Semua anggota keluarga berbagi pool penyimpanan disk yang sama secara dinamis dengan isolasi direktori pribadi penuh. Daftar nama file milik pengguna lain disembunyikan dari Dashboard Admin demi privasi.
+                  Semua anggota keluarga berbagi pool penyimpanan disk yang sama secara dinamis dengan isolasi direktori pribadi penuh. Log audit memakai ID untuk mengenali file dan folder.
                 </p>
               </div>
             </div>
@@ -515,7 +572,7 @@ export function AdminPage() {
                 </h2>
                 <button
                   type="button"
-                  onClick={() => setInviteOpen(true)}
+                  onClick={() => openInviteForm(null)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--accent)] text-[var(--accent-text)] hover:bg-[var(--accent-wash)] text-xs font-medium"
                 >
                   <Plus className="w-4 h-4" /> Buat kode undangan
@@ -553,15 +610,20 @@ export function AdminPage() {
                               {inv.quotaBytes > 0 ? formatQuota(inv.quotaBytes) : 'Ruang bersama'}
                             </td>
                             <td className="px-4 py-2.5">
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold ${
-                                  usable
-                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                    : 'bg-zinc-200/70 dark:bg-zinc-800 text-zinc-500'
-                                }`}
+                              <button
+                                type="button"
+                                onClick={() => openInviteHistory(inv)}
+                                aria-label={`Riwayat pemakaian ${inv.code}`}
+                                className="inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-[var(--paper)]"
                               >
-                                {inv.usedCount} / {inv.maxUses} {inv.isExpired ? '(Kedaluwarsa)' : exhausted ? '(Penuh)' : ''}
-                              </span>
+                                <History className="size-3.5 text-[var(--muted)]" />
+                                <span className="whitespace-nowrap tabular-nums">{inv.usedCount} / {inv.maxUses}</span>
+                              </button>
+                              {!usable && (
+                                <p className="px-2 text-[var(--muted)]">
+                                  {!inv.isActive ? 'Nonaktif' : exhausted ? 'Penuh' : 'Kedaluwarsa'}
+                                </p>
+                              )}
                             </td>
                             <td className="px-4 py-2.5 hidden md:table-cell text-zinc-500">
                               {formatDateTime(inv.expiresAt)}
@@ -582,6 +644,14 @@ export function AdminPage() {
                                       <Copy className="w-3.5 h-3.5" /> Salin tautan
                                     </>
                                   )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openInviteForm(inv)}
+                                  aria-label={`Edit undangan ${inv.code}`}
+                                  className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-[var(--rule)] px-2.5 font-medium hover:bg-[var(--paper)]"
+                                >
+                                  <Pencil className="size-3.5" /> Edit
                                 </button>
                                 <button
                                   type="button"
@@ -923,23 +993,29 @@ export function AdminPage() {
         </DriveDialog>
       )}
 
-      {/* Create Family Invite Modal */}
       {inviteOpen && (
-        <DriveDialog titleId="admin-invite-title" width="max-w-md" onCancel={() => setInviteOpen(false)}>
-          <form onSubmit={(e) => void handleCreateInvite(e)} className="p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 id="admin-invite-title" className="text-base font-semibold">Buat undangan keluarga</h2>
-              <button type="button" onClick={() => setInviteOpen(false)} aria-label="Tutup" className="rail-icon">
-                <X className="w-4 h-4" />
+        <DriveDialog titleId="admin-invite-title" width="max-w-md" busy={inviteBusy} onCancel={() => setInviteOpen(false)}>
+          <form onSubmit={(e) => void handleSaveInvite(e)} className="space-y-4 p-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="admin-invite-title" className="text-base font-semibold">
+                  {editingInvite ? 'Edit undangan keluarga' : 'Buat undangan keluarga'}
+                </h2>
+                {editingInvite && <p className="mt-1 font-mono text-xs text-[var(--muted)]">{editingInvite.code}</p>}
+              </div>
+              <button type="button" disabled={inviteBusy} onClick={() => setInviteOpen(false)} aria-label="Tutup" className="rail-icon">
+                <X className="size-4" />
               </button>
             </div>
 
-            <p className="text-xs text-[var(--muted)]">
-              Bagikan tautan undangan ini kepada anggota keluarga agar mereka bisa membuat username dan kata sandi pribadi tanpa diketahui Admin.
-            </p>
+            {editingInvite && (
+              <p className="text-xs text-[var(--muted)]">Perubahan berlaku untuk pendaftaran berikutnya.</p>
+            )}
+
+            {inviteError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{inviteError}</p>}
 
             <div>
-              <label htmlFor="admin-invite-note" className="block text-xs font-medium mb-1">Catatan undangan (opsional)</label>
+              <label htmlFor="admin-invite-note" className="mb-1 block text-xs font-medium">Catatan untuk penerima (opsional)</label>
               <input
                 id="admin-invite-note"
                 type="text"
@@ -950,14 +1026,15 @@ export function AdminPage() {
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <label htmlFor="admin-invite-quota" className="block text-xs font-medium mb-1">Kuota GB (0 = bersama)</label>
                 <input
                   id="admin-invite-quota"
                   type="number"
                   min="0"
-                  step="0.5"
+                  step="any"
+                  required
                   value={inviteQuotaGB}
                   onChange={(e) => setInviteQuotaGB(e.target.value)}
                   className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
@@ -968,43 +1045,125 @@ export function AdminPage() {
                 <input
                   id="admin-invite-uses"
                   type="number"
-                  min="1"
-                  max="50"
+                  min={Math.max(1, editingInvite?.usedCount ?? 0)}
+                  max={Math.max(50, editingInvite?.maxUses ?? 0)}
+                  required
                   value={inviteMaxUses}
                   onChange={(e) => setInviteMaxUses(e.target.value)}
                   className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
                 />
               </div>
-              <div>
-                <label htmlFor="admin-invite-days" className="block text-xs font-medium mb-1">Berlaku (hari)</label>
-                <input
-                  id="admin-invite-days"
-                  type="number"
-                  min="1"
-                  max="365"
-                  value={inviteExpiresDays}
-                  onChange={(e) => setInviteExpiresDays(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
-                />
-              </div>
+              {editingInvite ? (
+                <div className="sm:col-span-2">
+                  <label htmlFor="admin-invite-expiry" className="mb-1 block text-xs font-medium">Tanggal dan jam kedaluwarsa</label>
+                  <input
+                    id="admin-invite-expiry"
+                    type="datetime-local"
+                    required
+                    value={inviteExpiresAt}
+                    onChange={(e) => setInviteExpiresAt(e.target.value)}
+                    className="min-h-10 w-full rounded-lg border border-[var(--rule)] bg-[var(--paper)] px-3 py-2 text-sm"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label htmlFor="admin-invite-days" className="block text-xs font-medium mb-1">Berlaku (hari)</label>
+                  <input
+                    id="admin-invite-days"
+                    type="number"
+                    min="1"
+                    max="365"
+                    required
+                    value={inviteExpiresDays}
+                    onChange={(e) => setInviteExpiresDays(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--rule)] bg-[var(--paper)] px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
+            {editingInvite && (
+              <label className="flex min-h-10 items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={inviteActive}
+                  onChange={(e) => setInviteActive(e.target.checked)}
+                  className="size-4 accent-[var(--accent)]"
+                />
+                Izinkan pendaftaran
+              </label>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <button
                 type="button"
+                disabled={inviteBusy}
                 onClick={() => setInviteOpen(false)}
-                className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
+                className="min-h-10 rounded-lg border border-[var(--rule)] px-4 text-sm font-medium disabled:opacity-50"
               >
                 Batal
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-lg action-primary text-xs font-medium"
+                disabled={inviteBusy}
+                className="action-primary min-h-10 rounded-lg px-4 text-sm font-medium disabled:opacity-50"
               >
-                Buat kode undangan
+                {inviteBusy ? 'Menyimpan…' : editingInvite ? 'Simpan perubahan' : 'Buat kode undangan'}
               </button>
             </div>
           </form>
+        </DriveDialog>
+      )}
+
+      {historyInvite && (
+        <DriveDialog titleId="admin-invite-history-title" width="max-w-lg" onCancel={() => setHistoryInvite(null)}>
+          <div className="space-y-4 p-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="admin-invite-history-title" className="text-base font-semibold">Riwayat pendaftaran</h2>
+                <p className="mt-1 text-xs text-[var(--muted)]">
+                  <span className="font-mono">{historyInvite.code}</span> · {historyInvite.usedCount} pendaftaran
+                </p>
+              </div>
+              <button type="button" onClick={() => setHistoryInvite(null)} aria-label="Tutup" className="rail-icon">
+                <X className="size-4" />
+              </button>
+            </div>
+
+            {historyError ? (
+              <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{historyError}</p>
+            ) : redemptions === null ? (
+              <p role="status" className="text-sm text-[var(--muted)]">Memuat riwayat…</p>
+            ) : (
+              <>
+                {redemptions.length > 0 ? (
+                  <ul className="divide-y divide-[var(--rule)] border-y border-[var(--rule)]">
+                    {redemptions.map((entry) => (
+                      <li key={entry.userId} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 text-sm">
+                        <div className="min-w-0 break-words">
+                          {entry.displayName && <p className="font-medium">{entry.displayName}</p>}
+                          <p className="text-xs text-[var(--muted)]">
+                            {entry.username ? `@${entry.username}` : 'Nama pengguna tidak tersedia'}
+                            {!entry.accountExists ? ' · Akun dihapus' : ''}
+                          </p>
+                        </div>
+                        <time dateTime={entry.registeredAt} className="text-xs tabular-nums text-[var(--muted)]">
+                          {formatDateTime(entry.registeredAt)}
+                        </time>
+                      </li>
+                    ))}
+                  </ul>
+                ) : historyInvite.usedCount === 0 && (
+                  <p className="text-sm text-[var(--muted)]">Undangan ini belum dipakai untuk mendaftar.</p>
+                )}
+                {redemptions.length < historyInvite.usedCount && (
+                  <p className="text-sm text-[var(--muted)]">
+                    Rincian {historyInvite.usedCount - redemptions.length} pendaftaran lama tidak tersedia.
+                  </p>
+                )}
+              </>
+            )}
+          </div>
         </DriveDialog>
       )}
 
@@ -1130,7 +1289,7 @@ export function AdminPage() {
             action.kind === 'deleteUser'
               ? `Akun @${action.name} dan seluruh file miliknya akan dihapus permanen. Tindakan ini tidak dapat dibatalkan.`
               : action.kind === 'deleteInvite'
-                ? `Kode ${action.name} dan tautan undangannya tidak dapat digunakan lagi untuk mendaftar.`
+                ? `Kode ${action.name} beserta riwayat pemakaiannya akan dihapus. Akun yang sudah terdaftar tetap dapat masuk.`
                 : `Pengguna @${action.name} dapat mencoba masuk lagi setelah kunci dibuka.`
           }
           confirmLabel={actionLabels[action.kind]}

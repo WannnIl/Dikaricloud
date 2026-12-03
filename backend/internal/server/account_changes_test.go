@@ -58,6 +58,65 @@ func TestActiveTwoFactorSettingsAndRecoveryCode(t *testing.T) {
 	if successes != 1 {
 		t.Fatalf("expected one successful recovery, got %d", successes)
 	}
+
+	_, _, _, err = service.Login(context.Background(), "admin", credentials["password"], code, "", "")
+	if err != auth.ErrInvalidTOTP {
+		t.Fatalf("enrollment code reused for login: %v", err)
+	}
+	nextCode, err := auth.GenerateTOTPCode(secret, time.Now().Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := service.Login(context.Background(), "admin", credentials["password"], nextCode, "", ""); err != nil {
+		t.Fatalf("fresh TOTP step rejected: %v", err)
+	}
+	if _, _, _, err := service.Login(context.Background(), "admin", credentials["password"], nextCode, "", ""); err != auth.ErrInvalidTOTP {
+		t.Fatalf("repeated login code accepted: %v", err)
+	}
+	disable := map[string]string{"password": credentials["password"]}
+	resp, result := doJSON(t, client, http.MethodPost, base+"/2fa/disable", disable, nil)
+	if resp.StatusCode != http.StatusBadRequest || result["error"].(map[string]any)["code"] != "INVALID_TOTP" {
+		t.Fatalf("expected missing code to be rejected, got %d %v", resp.StatusCode, result)
+	}
+	disable["code"] = enabled["data"].(map[string]any)["recoveryCodes"].([]any)[1].(string)
+	resp, result = doJSON(t, client, http.MethodPost, base+"/2fa/disable", disable, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable 2FA with recovery code: %d %v", resp.StatusCode, result)
+	}
+	var sessions int
+	if err := app.DB.QueryRow("SELECT count(*) FROM sessions").Scan(&sessions); err != nil || sessions != 1 {
+		t.Fatalf("expected only the current session, count %d, err %v", sessions, err)
+	}
+	resp, _ = doJSON(t, client, http.MethodGet, base+"/me", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("current session lost after disable: %d", resp.StatusCode)
+	}
+}
+
+func TestAdminDemotionRevokesSessions(t *testing.T) {
+	_, ts := setupTestApp(t)
+	admin, peer := newClient(t), newClient(t)
+	base := ts.URL + "/api/v1"
+	doJSON(t, admin, http.MethodPost, base+"/auth/login", map[string]string{"identifier": "admin", "password": "AdminStrongPass123!"}, nil)
+	resp, created := doJSON(t, admin, http.MethodPost, base+"/admin/users", map[string]string{
+		"username": "second-admin", "email": "peer@example.test", "password": "PeerAdminPass123!", "role": "ADMIN",
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create second admin: %d", resp.StatusCode)
+	}
+	id := created["data"].(map[string]any)["id"].(string)
+	resp, _ = doJSON(t, peer, http.MethodPost, base+"/auth/login", map[string]string{"identifier": "second-admin", "password": "PeerAdminPass123!"}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second admin login: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, admin, http.MethodPatch, base+"/admin/users/"+id, map[string]string{"role": "USER"}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("demote second admin: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, peer, http.MethodGet, base+"/auth/me", nil, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("demoted admin session is still active: %d", resp.StatusCode)
+	}
 }
 
 func TestInvalidAdminUpdateLeavesProfileIntact(t *testing.T) {

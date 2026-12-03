@@ -3,26 +3,56 @@ package storage
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"io"
+	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
+var (
+	ErrArchiveBusy = errors.New("server sedang sibuk memproses unduhan arsip lain, silakan coba beberapa saat lagi")
+	zipStreamSlots = make(chan struct{}, 3)
+)
+
+const zipChunkWriteTimeout = 60 * time.Second
+
+// AcquireZipSlot bounds concurrent on-the-fly ZIP compression to protect CPU and disk I/O.
+func AcquireZipSlot(ctx context.Context) (func(), error) {
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case zipStreamSlots <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-zipStreamSlots })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, ErrArchiveBusy
+	}
+}
+
 type ZipEntry struct {
-	DiskPath    string
+	Open        func() (*os.File, error)
 	ArchiveName string
 	IsDir       bool
 }
 
-// StreamZip writes multiple files and directories recursively to w without buffering archives in RAM.
+// StreamZip writes exactly the catalog entries authorized by the caller.
 func StreamZip(ctx context.Context, w io.Writer, entries []ZipEntry) error {
-	zw := zip.NewWriter(w)
-	defer zw.Close()
+	var rc *http.ResponseController
+	if rw, ok := w.(http.ResponseWriter); ok {
+		rc = http.NewResponseController(rw)
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	}
 
-	usedRootNames := make(map[string]int, len(entries))
+	zw := zip.NewWriter(w)
+
 	buf := make([]byte, 128*1024)
 
 	for _, e := range entries {
@@ -32,115 +62,60 @@ func StreamZip(ctx context.Context, w io.Writer, entries []ZipEntry) error {
 		default:
 		}
 
-		rootName := deduplicateZipName(e.ArchiveName, usedRootNames)
 		if e.IsDir {
-			if err := addDirToZip(ctx, zw, e.DiskPath, rootName, buf); err != nil {
+			if rc != nil {
+				_ = rc.SetWriteDeadline(time.Now().Add(zipChunkWriteTimeout))
+			}
+			hdr := &zip.FileHeader{Name: strings.TrimSuffix(e.ArchiveName, "/") + "/", Method: zip.Store}
+			if _, err := zw.CreateHeader(hdr); err != nil {
 				return err
 			}
-		} else {
-			if err := addFileToZip(ctx, zw, e.DiskPath, rootName, buf); err != nil {
-				return err
-			}
+		} else if err := addFileToZip(ctx, zw, rc, e, buf); err != nil {
+			return err
 		}
+	}
+	if rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(zipChunkWriteTimeout))
 	}
 	return zw.Close()
 }
 
-func deduplicateZipName(name string, seen map[string]int) string {
-	key := strings.ToLower(name)
-	count := seen[key]
-	seen[key] = count + 1
-	if count == 0 {
-		return name
-	}
-	ext := path.Ext(name)
-	base := strings.TrimSuffix(name, ext)
-	return base + " (" + itoa(count) + ")" + ext
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
-}
-
-func addDirToZip(ctx context.Context, zw *zip.Writer, diskDir, archivePrefix string, buf []byte) error {
-	dirEntries, err := os.ReadDir(diskDir)
+func addFileToZip(ctx context.Context, zw *zip.Writer, rc *http.ResponseController, e ZipEntry, buf []byte) error {
+	f, err := e.Open()
 	if err != nil {
 		return err
 	}
-	if len(dirEntries) == 0 {
-		hdr := &zip.FileHeader{
-			Name:     strings.TrimSuffix(archivePrefix, "/") + "/",
-			Method:   zip.Store,
-			Modified: time.Now().UTC(),
-		}
-		_, err := zw.CreateHeader(hdr)
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
 		return err
 	}
-	for _, de := range dirEntries {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		fullPath := filepath.Join(diskDir, de.Name())
-		fi, err := os.Lstat(fullPath)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		nextArchive := archivePrefix + "/" + de.Name()
-		if fi.IsDir() {
-			if err := addDirToZip(ctx, zw, fullPath, nextArchive, buf); err != nil {
-				return err
-			}
-		} else {
-			if err := addFileToZip(ctx, zw, fullPath, nextArchive, buf); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func addFileToZip(ctx context.Context, zw *zip.Writer, diskFile, archivePath string, buf []byte) error {
-	fi, err := os.Lstat(diskFile)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		return nil
+	if !fi.Mode().IsRegular() {
+		return errors.New("entri arsip bukan file biasa")
 	}
 	hdr, err := zip.FileInfoHeader(fi)
 	if err != nil {
 		return err
 	}
-	hdr.Name = strings.ReplaceAll(archivePath, "\\", "/")
-	if isAlreadyCompressedExt(filepath.Ext(diskFile)) {
+	hdr.Name = e.ArchiveName
+	if isAlreadyCompressedExt(filepath.Ext(e.ArchiveName)) {
 		hdr.Method = zip.Store
 	} else {
 		hdr.Method = zip.Deflate
 	}
 
+	if rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(zipChunkWriteTimeout))
+	}
 	writer, err := zw.CreateHeader(hdr)
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(diskFile)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 
-	return copyWithContext(ctx, writer, f, buf)
+	return copyWithContext(ctx, writer, f, rc, buf)
 }
 
-func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) error {
+func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, rc *http.ResponseController, buf []byte) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -149,6 +124,9 @@ func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, buf []by
 		}
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
+			if rc != nil {
+				_ = rc.SetWriteDeadline(time.Now().Add(zipChunkWriteTimeout))
+			}
 			nw, werr := dst.Write(buf[:nr])
 			if werr != nil {
 				return werr

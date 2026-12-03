@@ -262,15 +262,18 @@ func CopyPath(src, dst string) error {
 }
 
 func copySingleFile(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return err
-	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	return CopyOpenedFile(in, dst)
+}
 
+func CopyOpenedFile(in *os.File, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return err
+	}
 	// Build a new inode before publishing. The destination may be a hard link
 	// shared with another user's logical file, including during rollback.
 	out, err := os.CreateTemp(filepath.Dir(dst), ".copy-*")

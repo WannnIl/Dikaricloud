@@ -14,10 +14,10 @@ import (
 )
 
 type RequestContextExtractor struct {
-	ClientIP  func(*http.Request) string
-	IsHTTPS   func(*http.Request) bool
-	CurrUser  func(*http.Request) *User
-	CurrSess  func(*http.Request) string
+	ClientIP func(*http.Request) string
+	IsHTTPS  func(*http.Request) bool
+	CurrUser func(*http.Request) *User
+	CurrSess func(*http.Request) string
 }
 
 type Handler struct {
@@ -59,6 +59,9 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 
 	user, rawToken, expiresAt, err := h.svc.Login(r.Context(), ident, req.Password, req.TOTPCode, ip, ua)
 	if err != nil {
+		if WritePasswordBusy(w, err) {
+			return
+		}
 		if errors.Is(err, ErrTOTPRequired) {
 			response.JSON(w, http.StatusOK, map[string]any{"requiresTwoFactor": true})
 			return
@@ -110,12 +113,15 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		UserAgent:   ua,
 	})
 
-	response.JSON(w, http.StatusOK, map[string]any{
-		"token":       rawToken,
+	payload := map[string]any{
 		"user":        user,
 		"storagePool": h.svc.GetStoragePoolInfo(r.Context(), user),
 		"expiresAt":   expiresAt.Format(time.RFC3339),
-	})
+	}
+	if wantsExplicitBearerToken(r) {
+		payload["token"] = rawToken
+	}
+	response.JSON(w, http.StatusOK, payload)
 }
 
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +184,16 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.svc.ChangePassword(r.Context(), u.ID, sessID, req.CurrentPassword, req.NewPassword, req.RevokeOtherSessions); err != nil {
+		var lock *accountLockError
+		if errors.As(err, &lock) {
+			seconds := max(0, int((time.Until(lock.until)+time.Second-1)/time.Second))
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			response.Error(w, http.StatusLocked, "ACCOUNT_LOCKED", err.Error(), nil)
+			return
+		}
+		if WritePasswordBusy(w, err) {
+			return
+		}
 		if errors.Is(err, ErrInvalidCredentials) {
 			response.BadRequest(w, "WRONG_CURRENT_PASSWORD", "Password saat ini tidak sesuai.")
 			return
@@ -255,6 +271,13 @@ func (h *Handler) EnableTOTP(w http.ResponseWriter, r *http.Request) {
 	}
 	codes, err := h.svc.EnableTOTP(r.Context(), u.ID, req.Code)
 	if err != nil {
+		var lock *accountLockError
+		if errors.As(err, &lock) {
+			seconds := max(0, int((time.Until(lock.until)+time.Second-1)/time.Second))
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			response.Error(w, http.StatusLocked, "ACCOUNT_LOCKED", err.Error(), nil)
+			return
+		}
 		response.ValidationError(w, err.Error(), nil)
 		return
 	}
@@ -274,18 +297,34 @@ func (h *Handler) EnableTOTP(w http.ResponseWriter, r *http.Request) {
 
 type disableTOTPRequest struct {
 	Password string `json:"password"`
+	Code     string `json:"code"`
 }
 
 func (h *Handler) DisableTOTP(w http.ResponseWriter, r *http.Request) {
 	u := h.ext.CurrUser(r)
+	sessID := h.ext.CurrSess(r)
 	var req disableTOTPRequest
 	if err := response.DecodeJSON(w, r, &req, 8*1024); err != nil {
 		response.BadRequest(w, "INVALID_JSON", err.Error())
 		return
 	}
-	if err := h.svc.DisableTOTP(r.Context(), u.ID, req.Password); err != nil {
+	if err := h.svc.DisableTOTP(r.Context(), u.ID, sessID, req.Password, req.Code); err != nil {
+		var lock *accountLockError
+		if errors.As(err, &lock) {
+			seconds := max(0, int((time.Until(lock.until)+time.Second-1)/time.Second))
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			response.Error(w, http.StatusLocked, "ACCOUNT_LOCKED", err.Error(), nil)
+			return
+		}
+		if WritePasswordBusy(w, err) {
+			return
+		}
 		if errors.Is(err, ErrInvalidCredentials) {
 			response.BadRequest(w, "WRONG_PASSWORD", "Password tidak sesuai.")
+			return
+		}
+		if errors.Is(err, ErrTOTPRequired) || errors.Is(err, ErrInvalidTOTP) {
+			response.BadRequest(w, "INVALID_TOTP", "Kode autentikasi 2FA atau kode pemulihan wajib diisi dan harus valid.")
 			return
 		}
 		response.InternalError(w)
@@ -323,6 +362,9 @@ func (h *Handler) RegisterInvite(w http.ResponseWriter, r *http.Request) {
 
 	user, rawToken, expiresAt, err := h.svc.RegisterWithInvite(r.Context(), req, ip, ua)
 	if err != nil {
+		if WritePasswordBusy(w, err) {
+			return
+		}
 		switch {
 		case errors.Is(err, ErrInviteInvalid):
 			response.BadRequest(w, "INVITE_INVALID", err.Error())
@@ -355,21 +397,30 @@ func (h *Handler) RegisterInvite(w http.ResponseWriter, r *http.Request) {
 		Metadata:    map[string]any{"username": user.Username, "inviteCode": req.InviteCode},
 	})
 
-	response.JSON(w, http.StatusCreated, map[string]any{
-		"token":       rawToken,
+	payload := map[string]any{
 		"user":        user,
 		"storagePool": h.svc.GetStoragePoolInfo(r.Context(), user),
 		"expiresAt":   expiresAt.Format(time.RFC3339),
-	})
+	}
+	if wantsExplicitBearerToken(r) {
+		payload["token"] = rawToken
+	}
+	response.JSON(w, http.StatusCreated, payload)
+}
+
+func WritePasswordBusy(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, ErrPasswordBusy) {
+		return false
+	}
+	w.Header().Set("Retry-After", "2")
+	response.Error(w, http.StatusServiceUnavailable, "PASSWORD_BUSY", err.Error(), nil)
+	return true
+}
+
+func wantsExplicitBearerToken(r *http.Request) bool {
+	return r.Header.Get("X-Dikaricloud-Client") == "sync-desktop"
 }
 
 func (h *Handler) shouldUseSecureCookie(r *http.Request) bool {
-	switch h.cfg.SecureCookieMode {
-	case "true", "1":
-		return true
-	case "false", "0":
-		return false
-	default:
-		return h.ext.IsHTTPS(r)
-	}
+	return h.cfg.UseSecureCookie(h.ext.IsHTTPS(r))
 }

@@ -2,6 +2,7 @@ package nodes
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -247,12 +248,19 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 
 	// If downloading a single folder directly, stream it as a .zip!
 	if node.Type == "FOLDER" {
+		releaseZip, err := storage.AcquireZipSlot(r.Context())
+		if err != nil {
+			response.Error(w, http.StatusServiceUnavailable, "ARCHIVE_BUSY", storage.ErrArchiveBusy.Error(), nil)
+			return
+		}
+		defer releaseZip()
+		entries, err := h.svc.ArchiveEntries(r.Context(), u.ID, []Node{*node})
+		if err != nil {
+			h.writeServiceErr(w, err)
+			return
+		}
 		SetAttachmentHeaders(w, node.Name+".zip", "application/zip")
-		_ = storage.StreamZip(r.Context(), w, []storage.ZipEntry{{
-			DiskPath:    diskPath,
-			ArchiveName: node.Name,
-			IsDir:       true,
-		}})
+		_ = storage.StreamZip(r.Context(), w, entries)
 		return
 	}
 
@@ -315,23 +323,21 @@ func (h *Handler) Archive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entries := make([]storage.ZipEntry, 0, len(topNodes))
-	for _, n := range topNodes {
-		diskPath, err := storage.ResolveUserFile(h.cfg.DataDir, u.ID, n.RelPath)
-		if err != nil {
-			response.Forbidden(w, "PATH_DENIED", err.Error())
-			return
-		}
-		entries = append(entries, storage.ZipEntry{
-			DiskPath:    diskPath,
-			ArchiveName: n.Name,
-			IsDir:       n.Type == "FOLDER",
-		})
-	}
-
 	zipName := "dikaricloud-archive.zip"
 	if len(topNodes) == 1 {
 		zipName = topNodes[0].Name + ".zip"
+	}
+
+	releaseZip, err := storage.AcquireZipSlot(r.Context())
+	if err != nil {
+		response.Error(w, http.StatusServiceUnavailable, "ARCHIVE_BUSY", storage.ErrArchiveBusy.Error(), nil)
+		return
+	}
+	defer releaseZip()
+	entries, err := h.svc.ArchiveEntries(r.Context(), u.ID, topNodes)
+	if err != nil {
+		h.writeServiceErr(w, err)
+		return
 	}
 
 	h.audit.Log(r.Context(), audit.Entry{
@@ -341,7 +347,7 @@ func (h *Handler) Archive(w http.ResponseWriter, r *http.Request) {
 		TargetID:    strings.Join(nodeIDs, ","),
 		IPAddress:   middleware.ClientIP(r),
 		UserAgent:   r.UserAgent(),
-		Metadata:    map[string]any{"count": len(entries)},
+		Metadata:    map[string]any{"count": len(topNodes)},
 	})
 
 	SetAttachmentHeaders(w, zipName, "application/zip")
@@ -381,6 +387,10 @@ func (h *Handler) PreviewText(w http.ResponseWriter, r *http.Request) {
 		response.BadRequest(w, "NOT_A_FILE", "Hanya file yang dapat ditampilkan pratinjaunya.")
 		return
 	}
+	if !storage.IsTextPreviewable(node.MimeType, node.Extension) {
+		response.Error(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TEXT_PREVIEW", "Format file ini tidak didukung untuk pratinjau teks.", nil)
+		return
+	}
 
 	if r.URL.Query().Get("excerpt") == "1" {
 		servePlainTextPreview(w, h.cfg.DataDir, u.ID, node.RelPath, 512)
@@ -402,7 +412,7 @@ func (h *Handler) Thumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	thumbPath := h.thumbs.ThumbPath(node.ID)
+	thumbPath := h.thumbs.ThumbPath(node.ID, node.SHA256)
 	f, stat, err := openRegularFile(thumbPath)
 	if err != nil {
 		response.NotFound(w, "File thumbnail tidak ditemukan.")
@@ -489,25 +499,22 @@ func ServeSafePlainTextFile(w http.ResponseWriter, diskPath string, excerpt bool
 		readLimit = 512
 	}
 
-	f, stat, err := openRegularFile(diskPath)
+	f, _, err := openRegularFile(diskPath)
 	if err != nil {
 		response.NotFound(w, "File fisik tidak ditemukan.")
 		return
 	}
 	defer f.Close()
 
-	truncated := false
-	if stat.Size() > readLimit {
-		truncated = true
-	}
-
-	buf, err := io.ReadAll(io.LimitReader(f, readLimit))
+	buf, err := io.ReadAll(io.LimitReader(f, readLimit+1))
 	if err != nil {
 		response.InternalError(w)
 		return
 	}
 
-	if truncated && readLimit == 512 && len(buf) > 0 {
+	truncated := int64(len(buf)) > readLimit
+	if truncated {
+		buf = buf[:readLimit]
 		start := len(buf) - 1
 		for start > 0 && !utf8.RuneStart(buf[start]) {
 			start--
@@ -516,20 +523,12 @@ func ServeSafePlainTextFile(w http.ResponseWriter, diskPath string, excerpt bool
 			buf = buf[:start]
 		}
 	}
-	sample := buf
-	if len(sample) > 8192 {
-		sample = sample[:8192]
+	if bytes.IndexByte(buf, 0) >= 0 || !utf8.Valid(buf) {
+		response.Error(w, http.StatusUnsupportedMediaType, "BINARY_FILE", "File biner tidak dapat ditampilkan sebagai teks.", nil)
+		return
 	}
-	if bytes.IndexByte(sample, 0) >= 0 || !utf8.Valid(sample) {
-		// Trim trailing incomplete rune in case 2 MiB cut mid-UTF8 sequence
-		if truncated && len(buf) > 4 && bytes.IndexByte(sample, 0) < 0 && utf8.Valid(buf[:len(buf)-4]) {
-			for len(buf) > 0 && !utf8.Valid(buf) {
-				buf = buf[:len(buf)-1]
-			}
-		} else {
-			response.Error(w, http.StatusUnsupportedMediaType, "BINARY_FILE", "File biner tidak dapat ditampilkan sebagai teks.", nil)
-			return
-		}
+	if !truncated && !excerpt {
+		w.Header().Set("X-Content-SHA256", fmt.Sprintf("%x", sha256.Sum256(buf)))
 	}
 
 	hdr := w.Header()
@@ -638,7 +637,8 @@ func (h *Handler) CreateFile(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateContentRequest struct {
-	Content string `json:"content"`
+	Content        string  `json:"content"`
+	ExpectedSHA256 *string `json:"expectedSha256"`
 }
 
 func (h *Handler) UpdateContent(w http.ResponseWriter, r *http.Request) {
@@ -649,9 +649,9 @@ func (h *Handler) UpdateContent(w http.ResponseWriter, r *http.Request) {
 		response.BadRequest(w, "INVALID_JSON", err.Error())
 		return
 	}
-	updated, err := h.svc.UpdateTextContent(r.Context(), u.ID, nodeID, req.Content)
+	updated, err := h.svc.UpdateTextContentChecked(r.Context(), u.ID, nodeID, req.Content, req.ExpectedSHA256, nil)
 	if err != nil {
-		if errors.Is(err, ErrNodeNotFound) || errors.Is(err, ErrQuotaExceeded) || errors.Is(err, storage.ErrPathTraversal) {
+		if errors.Is(err, ErrNodeNotFound) || errors.Is(err, ErrNodeChanged) || errors.Is(err, ErrQuotaExceeded) || errors.Is(err, storage.ErrPathTraversal) {
 			h.writeServiceErr(w, err)
 			return
 		}

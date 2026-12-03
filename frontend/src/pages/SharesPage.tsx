@@ -1,9 +1,10 @@
 import { CollectionHeading, CollectionEmpty } from '../components/layout/CollectionLayout';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Copy, ExternalLink, Eye, Globe, Grid2x2, Link2, List, Lock, Trash2 } from 'lucide-react';
+import { Check, Copy, ExternalLink, Eye, Globe, Grid2x2, Link2, List, Lock, Pencil, Trash2 } from 'lucide-react';
 import { ApiRequestError, nodesApi, sharesApi } from '../api/client';
 import { FileVisual, type FileVisualNode } from '../components/drive/FileVisual';
 import { PreviewModal, type PreviewableItem } from '../components/preview/PreviewModal';
+import { EditShareDialog } from '../components/shares/EditShareDialog';
 import { RevokeShareDialog } from '../components/shares/RevokeShareDialog';
 import { useToast } from '../contexts/ToastContext';
 import type { ShareRecord } from '../types/api';
@@ -67,7 +68,7 @@ export function SharesPage() {
     localStorage.getItem('dikaricloud_shares_view') === 'list' ? 'list' : 'grid'
   );
   const [loadError, setLoadError] = useState('');
-  const [updating, setUpdating] = useState<Set<string>>(new Set());
+  const [editTarget, setEditTarget] = useState<ShareRecord | null>(null);
 
   const loadShares = useCallback(async () => {
     setLoading(true);
@@ -98,19 +99,10 @@ export function SharesPage() {
     }
   };
 
-  const togglePermission = async (s: ShareRecord) => {
-    if (updating.has(s.id)) return;
-    setUpdating((ids) => new Set(ids).add(s.id));
-    const permission = s.permission === 'ALLOW_DOWNLOAD' ? 'VIEW_ONLY' : 'ALLOW_DOWNLOAD';
-    try {
-      await sharesApi.update(s.id, { permission });
-      setShares((list) => list.map((item) => item.id === s.id ? { ...item, permission } : item));
-      showToast('success', permission === 'VIEW_ONLY' ? 'Izin diubah menjadi hanya lihat' : 'Unduhan diizinkan');
-    } catch {
-      showToast('error', 'Gagal mengubah izin tautan');
-    } finally {
-      setUpdating((ids) => { const next = new Set(ids); next.delete(s.id); return next; });
-    }
+  const onShareSaved = (updated: ShareRecord) => {
+    setShares((list) => list.map((item) => item.id === updated.id ? updated : item));
+    setEditTarget(null);
+    showToast('success', 'Perubahan tautan disimpan');
   };
 
   const toggleViewMode = (mode: 'grid' | 'list') => {
@@ -236,21 +228,15 @@ export function SharesPage() {
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => void togglePermission(s)}
-                      disabled={updating.has(s.id)}
-                      title={s.permission === 'ALLOW_DOWNLOAD' ? 'Ubah menjadi hanya lihat' : 'Izinkan unduhan'}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--rule)] bg-[var(--paper)] hover:border-[var(--border-strong)] font-medium"
-                    >
+                    <span className="inline-flex items-center gap-1 font-medium">
                       {s.permission === 'ALLOW_DOWNLOAD' ? (
-                        <><Globe className="w-3 h-3 text-[var(--success)]" /> Boleh unduh</>
+                        <><Globe className="size-3 text-[var(--success)]" /> Boleh unduh</>
                       ) : (
-                        <><Eye className="w-3 h-3 text-[var(--warning)]" /> Hanya lihat</>
+                        <><Eye className="size-3 text-[var(--warning)]" /> Hanya lihat</>
                       )}
-                    </button>
+                    </span>
                     <span className={s.isExpired ? 'text-[var(--danger)] font-medium' : 'text-[var(--muted)]'}>
-                      {s.isExpired ? 'Kedaluwarsa' : s.expiresAt ? formatDateTime(s.expiresAt) : 'Permanen'}
+                      {!s.isActive ? 'Nonaktif' : s.isExpired ? 'Kedaluwarsa' : s.expiresAt ? formatDateTime(s.expiresAt) : 'Permanen'}
                     </span>
                   </div>
 
@@ -274,6 +260,15 @@ export function SharesPage() {
                       >
                         <ExternalLink className="w-4 h-4" />
                       </a>
+                      <button
+                        type="button"
+                        onClick={() => setEditTarget(s)}
+                        aria-label={`Edit tautan untuk ${s.nodeName}`}
+                        title="Edit tautan"
+                        className="inline-grid size-8 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]"
+                      >
+                        <Pencil aria-hidden className="size-4" />
+                      </button>
                       <button
                         type="button"
                         onClick={() => setRevokeTarget(s)}
@@ -332,23 +327,13 @@ export function SharesPage() {
                     </td>
                     <td className="md:px-4 md:py-3">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void togglePermission(s)}
-                          disabled={updating.has(s.id)}
-                          title={s.permission === 'ALLOW_DOWNLOAD' ? 'Ubah menjadi hanya lihat' : 'Izinkan unduhan'}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--rule)] hover:border-[var(--border-strong)] font-medium"
-                        >
+                        <span className="inline-flex items-center gap-1 font-medium">
                           {s.permission === 'ALLOW_DOWNLOAD' ? (
-                            <>
-                              <Globe className="w-3.5 h-3.5 text-[var(--success)]" /> Boleh unduh
-                            </>
+                            <><Globe className="size-3.5 text-[var(--success)]" /> Boleh unduh</>
                           ) : (
-                            <>
-                              <Eye className="w-3.5 h-3.5 text-[var(--warning)]" /> Hanya lihat
-                            </>
+                            <><Eye className="size-3.5 text-[var(--warning)]" /> Hanya lihat</>
                           )}
-                        </button>
+                        </span>
                         {s.hasPassword && (
                           <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--warning-bg)] text-[var(--warning)] font-medium">
                             <Lock className="w-3 h-3" /> Kata sandi
@@ -358,7 +343,7 @@ export function SharesPage() {
                     </td>
                     <td className="md:px-4 md:py-3 text-[var(--muted)] whitespace-nowrap">
                       <span className="md:hidden">Masa berlaku · </span>
-                      {s.isExpired ? (
+                      {!s.isActive ? 'Nonaktif' : s.isExpired ? (
                         <span className="text-[var(--danger)] font-medium">Kedaluwarsa</span>
                       ) : s.expiresAt ? (
                         formatDateTime(s.expiresAt)
@@ -391,6 +376,15 @@ export function SharesPage() {
                         </a>
                         <button
                           type="button"
+                          onClick={() => setEditTarget(s)}
+                          aria-label={`Edit tautan untuk ${s.nodeName}`}
+                          title="Edit tautan"
+                          className="inline-grid size-11 place-items-center rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--muted)]"
+                        >
+                          <Pencil aria-hidden className="size-4" />
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setRevokeTarget(s)}
                           aria-label={`Cabut tautan untuk ${s.nodeName}`}
                           className="inline-grid size-11 place-items-center rounded-lg hover:bg-[var(--danger-bg)] text-[var(--muted)] hover:text-[var(--danger)]"
@@ -417,6 +411,7 @@ export function SharesPage() {
         onPrev={previewIdx > 0 ? () => setPreviewTarget(shareFiles[previewIdx - 1]) : undefined}
         onNext={previewIdx >= 0 && previewIdx < shareFiles.length - 1 ? () => setPreviewTarget(shareFiles[previewIdx + 1]) : undefined}
       />
+      {editTarget && <EditShareDialog key={editTarget.id} share={editTarget} onClose={() => setEditTarget(null)} onSaved={onShareSaved} />}
       {revokeTarget && <RevokeShareDialog target={{ kind: 'public', share: revokeTarget }}
         onCancel={() => setRevokeTarget(null)} onRevoked={() => {
           setShares((list) => list.filter((share) => share.id !== revokeTarget.id));

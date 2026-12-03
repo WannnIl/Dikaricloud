@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,7 @@ var (
 )
 
 type InitInput struct {
+	Replacement  *syncCondition `json:"replacement,omitempty"`
 	UserID       string
 	ParentID     *string `json:"parentId"`
 	FileName     string  `json:"fileName"`
@@ -164,15 +166,37 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 	}
 
 	// Attempt to resume existing active upload session if identical file target & size exist
-	if allowResume && in.TotalSize > 0 {
+	if allowResume && in.Replacement == nil && in.TotalSize > 0 {
 		if existing, err := s.findResumableSession(ctx, in.UserID, targetParentID, cleanFileName, in.TotalSize); err == nil && existing != nil {
 			return existing, nil
 		}
 	}
 
-	if err := s.nodesSvc.CheckQuotaAvailable(ctx, in.UserID, in.TotalSize); err != nil {
+	var credit int64
+	var guard string
+	if cond := in.Replacement; cond != nil {
+		if cond.ExpectedNodeID == "" || !isSHA256(cond.ExpectedSHA256) || !isSHA256(cond.SHA256) {
+			return nil, errSyncConflict
+		}
+		var priorSize int64
+		err := s.db.QueryRowContext(ctx, `SELECT size_bytes FROM nodes
+			WHERE id=? AND user_id=? AND type='FILE' AND is_trashed=0 AND sha256=?
+			AND rel_path=? AND name=? AND parent_id IS ?`,
+			cond.ExpectedNodeID, in.UserID, cond.ExpectedSHA256, cond.ExpectedPath, cleanFileName, targetParentID).Scan(&priorSize)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errSyncConflict
+		}
+		if err != nil {
+			return nil, err
+		}
+		credit = min(priorSize, in.TotalSize)
+		guard = cond.fingerprint()
+	}
+	disk, err := storage.GetDiskUsage(s.cfg.UploadsDir())
+	if err != nil {
 		return nil, err
 	}
+	diskBudget := max(int64(min(disk.FreeBytes, uint64(math.MaxInt64)))-nodes.UploadDiskMargin, 0)
 
 	uploadID := id.NewUUID()
 	tempPath := filepath.Join(s.cfg.UploadsDir(), uploadID+".part")
@@ -196,15 +220,18 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 	insert, err := s.db.ExecContext(ctx, `
 		INSERT INTO upload_sessions (
 			id, user_id, target_parent_id, file_name, relative_path, mime_type,
-			total_size, chunk_size, total_chunks, uploaded_bitmap, temp_path, expires_at, created_at, updated_at
-		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			total_size, chunk_size, total_chunks, uploaded_bitmap, temp_path, expires_at, created_at, updated_at,
+			replacement_credit, replacement_guard
+		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		FROM users WHERE id = ? AND (quota_bytes <= 0 OR ? = 0 OR
-			? <= quota_bytes - used_bytes - (SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE user_id = ? AND expires_at > ?))
+			? <= quota_bytes - used_bytes - (SELECT COALESCE(SUM(total_size-replacement_credit), 0) FROM upload_sessions WHERE user_id = ? AND expires_at > ?))
+		AND (? = 0 OR ? <= ? - (SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE expires_at > ?))
 	`,
 		uploadID, in.UserID, targetParentID, cleanFileName, cleanRelPath, mimeType,
 		in.TotalSize, chunkSize, totalChunks, bitmapHex, tempPath,
 		expiresAt.Format(time.RFC3339), now.Format(time.RFC3339), now.Format(time.RFC3339),
-		in.UserID, in.TotalSize, in.TotalSize, in.UserID, now.Format(time.RFC3339),
+		credit, guard, in.UserID, in.TotalSize-credit, in.TotalSize-credit, in.UserID, now.Format(time.RFC3339),
+		in.TotalSize, in.TotalSize, diskBudget, now.Format(time.RFC3339),
 	)
 	if err == nil {
 		var n int64
@@ -370,6 +397,9 @@ func (s *Service) completeUpload(ctx context.Context, userID, uploadID, conflict
 	if err != nil {
 		return nil, err
 	}
+	if rec.replacementGuard != "" && (condition == nil || condition.fingerprint() != rec.replacementGuard) {
+		return nil, errSyncConflict
+	}
 	if !allChunksUploaded(rec.bitmap, rec.totalChunks) {
 		return nil, ErrUploadIncomplete
 	}
@@ -486,16 +516,17 @@ func (s *Service) CancelUpload(ctx context.Context, userID, uploadID string) (bo
 }
 
 type sessionRow struct {
-	id             string
-	userID         string
-	targetParentID *string
-	fileName       string
-	totalSize      int64
-	chunkSize      int64
-	totalChunks    int
-	bitmap         []byte
-	tempPath       string
-	expiresAt      string
+	replacementGuard string
+	id               string
+	userID           string
+	targetParentID   *string
+	fileName         string
+	totalSize        int64
+	chunkSize        int64
+	totalChunks      int
+	bitmap           []byte
+	tempPath         string
+	expiresAt        string
 }
 
 func (s *Service) loadSession(ctx context.Context, userID, uploadID string) (*sessionRow, error) {
@@ -504,12 +535,12 @@ func (s *Service) loadSession(ctx context.Context, userID, uploadID string) (*se
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, user_id, target_parent_id, file_name, total_size, chunk_size, total_chunks, uploaded_bitmap, temp_path, expires_at
+		SELECT id, user_id, target_parent_id, file_name, total_size, chunk_size, total_chunks, uploaded_bitmap, temp_path, expires_at, replacement_guard
 		FROM upload_sessions
 		WHERE id = ? AND user_id = ? AND expires_at > ?
 	`, uploadID, userID, nowStr).Scan(
 		&r.id, &r.userID, &r.targetParentID, &r.fileName,
-		&r.totalSize, &r.chunkSize, &r.totalChunks, &bitmapHex, &r.tempPath, &r.expiresAt,
+		&r.totalSize, &r.chunkSize, &r.totalChunks, &bitmapHex, &r.tempPath, &r.expiresAt, &r.replacementGuard,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUploadNotFound
@@ -532,13 +563,13 @@ func (s *Service) findResumableSession(ctx context.Context, userID string, paren
 	if parentID == nil {
 		err = s.db.QueryRowContext(ctx, `
 			SELECT id FROM upload_sessions
-			WHERE user_id = ? AND target_parent_id IS NULL AND file_name = ? AND total_size = ? AND expires_at > ?
+			WHERE user_id = ? AND target_parent_id IS NULL AND file_name = ? AND total_size = ? AND expires_at > ? AND replacement_guard = ''
 			ORDER BY updated_at DESC LIMIT 1
 		`, userID, fileName, totalSize, nowStr).Scan(&uploadID)
 	} else {
 		err = s.db.QueryRowContext(ctx, `
 			SELECT id FROM upload_sessions
-			WHERE user_id = ? AND target_parent_id = ? AND file_name = ? AND total_size = ? AND expires_at > ?
+			WHERE user_id = ? AND target_parent_id = ? AND file_name = ? AND total_size = ? AND expires_at > ? AND replacement_guard = ''
 			ORDER BY updated_at DESC LIMIT 1
 		`, userID, *parentID, fileName, totalSize, nowStr).Scan(&uploadID)
 	}

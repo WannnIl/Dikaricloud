@@ -41,6 +41,7 @@ type TrashedFile struct {
 	MimeType    string
 	Extension   string
 	ThumbStatus string
+	SHA256      string
 	DiskPath    string
 }
 
@@ -50,6 +51,7 @@ type Service struct {
 	nodesSvc *nodes.Service
 	thumbs   *media.ThumbnailService
 	stopOnce sync.Once
+	wg       sync.WaitGroup
 	stopCh   chan struct{}
 }
 
@@ -61,15 +63,15 @@ func NewService(db *sql.DB, cfg *config.Config, nodesSvc *nodes.Service, thumbs 
 		thumbs:   thumbs,
 		stopCh:   make(chan struct{}),
 	}
-	if cfg.TrashRetentionDays > 0 {
-		go svc.autoPurgeLoop()
-	}
+	svc.wg.Add(1)
+	go svc.autoPurgeLoop()
 	return svc
 }
 
 func (s *Service) Stop() {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
+		s.wg.Wait()
 	})
 }
 
@@ -129,7 +131,7 @@ func (s *Service) TrashNodes(ctx context.Context, userID string, nodeIDs []strin
 			return trashedCount, err
 		}
 
-		if err := nodes.MarkTrashed(ctx, tx, userID, n.ID, n.Type == "FOLDER", now); err != nil {
+		if err := nodes.MarkTrashed(ctx, tx, userID, n.ID, n.RelPath, n.Type == "FOLDER", now); err != nil {
 			_ = tx.Rollback()
 			return trashedCount, err
 		}
@@ -199,8 +201,8 @@ func (s *Service) ListTrash(ctx context.Context, userID string) ([]TrashItem, er
 	return items, nil
 }
 
-func (s *Service) ThumbPath(nodeID string) string {
-	return s.thumbs.ThumbPath(nodeID)
+func (s *Service) ThumbPath(nodeID, revision string) string {
+	return s.thumbs.ThumbPath(nodeID, revision)
 }
 
 func (s *Service) ResolveTrashedFile(ctx context.Context, userID, nodeID string) (*TrashedFile, error) {
@@ -209,11 +211,11 @@ func (s *Service) ResolveTrashedFile(ctx context.Context, userID, nodeID string)
 	var nodeType string
 	var rootFlag int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, parent_id, name, type, mime_type, extension, thumb_status, trash_root_item
+		SELECT id, parent_id, name, type, mime_type, extension, thumb_status, sha256, trash_root_item
 		FROM nodes
 		WHERE id = ? AND user_id = ? AND is_trashed = 1
 	`, strings.TrimSpace(nodeID), userID).Scan(
-		&out.ID, &parentID, &out.Name, &nodeType, &out.MimeType, &out.Extension, &out.ThumbStatus, &rootFlag,
+		&out.ID, &parentID, &out.Name, &nodeType, &out.MimeType, &out.Extension, &out.ThumbStatus, &out.SHA256, &rootFlag,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nodes.ErrNodeNotFound
@@ -330,17 +332,22 @@ func (s *Service) RestoreNodes(ctx context.Context, userID string, nodeIDs []str
 			return nil, err
 		}
 
-		_, err = tx.ExecContext(ctx, `
+		result, err := tx.ExecContext(ctx, `
 			UPDATE nodes
 			SET parent_id = ?, name = ?, rel_path = ?, is_trashed = 0, trash_root_item = 0,
 			    trashed_at = NULL, orig_parent_id = NULL, orig_path = NULL, updated_at = ?
-			WHERE id = ? AND user_id = ?
+			WHERE id = ? AND user_id = ? AND is_trashed=1 AND trash_root_item=1
+			  AND NOT EXISTS (SELECT 1 FROM pending_trash_purges WHERE node_id=nodes.id)
 		`, dstParentID, finalName, newRelPath, now, nid, userID)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
 		}
 
+		if n, e := result.RowsAffected(); e != nil || n != 1 {
+			_ = tx.Rollback()
+			return nil, nodes.ErrNodeChanged
+		}
 		if nodeType == "FOLDER" {
 			_, err = tx.ExecContext(ctx, `
 				WITH RECURSIVE subtree(id, new_path) AS (
@@ -422,11 +429,36 @@ func (s *Service) DeletePermanent(ctx context.Context, userID string, nodeIDs []
 }
 
 func (s *Service) purgeSingleTrashRoot(ctx context.Context, userID, rootNodeID string) (int64, bool, error) {
+	// The durable claim excludes restore while deletion is in progress. A crash
+	// or partial RemoveAll leaves the indexed subtree and quota available to retry.
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO pending_trash_purges(node_id,user_id)
+		SELECT id,user_id FROM nodes WHERE id=? AND user_id=? AND is_trashed=1 AND trash_root_item=1`, rootNodeID, userID)
+	if err != nil {
+		return 0, false, err
+	}
+	var pending bool
+	if err = s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pending_trash_purges WHERE node_id=? AND user_id=?)", rootNodeID, userID).Scan(&pending); err != nil || !pending {
+		return 0, false, err
+	}
+	trashDisk, err := storage.ResolveUserTrash(s.cfg.DataDir, userID, rootNodeID)
+	if err != nil {
+		return 0, false, err
+	}
+	if err = os.RemoveAll(trashDisk); err != nil {
+		return 0, false, fmt.Errorf("hapus isi Sampah: %w", err)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, false, err
 	}
 	defer tx.Rollback()
+	r, err := tx.ExecContext(ctx, "DELETE FROM pending_trash_purges WHERE node_id=? AND user_id=?", rootNodeID, userID)
+	if err != nil {
+		return 0, false, err
+	}
+	if n, e := r.RowsAffected(); e != nil || n != 1 {
+		return 0, false, e
+	}
 	var nodeType string
 	var sizeBytes int64
 	err = tx.QueryRowContext(ctx, `
@@ -498,33 +530,43 @@ func (s *Service) purgeSingleTrashRoot(ctx context.Context, userID, rootNodeID s
 		_ = tx.Rollback()
 		return 0, false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, false, err
-	}
-
-	if trashDisk, err := storage.ResolveUserTrash(s.cfg.DataDir, userID, rootNodeID); err == nil {
-		_ = os.RemoveAll(trashDisk)
-	}
 	if s.thumbs != nil {
 		for _, tid := range thumbIDs {
-			s.thumbs.DeleteThumb(tid)
+			if err := s.thumbs.DeleteThumb(tid); err != nil {
+				return 0, false, err
+			}
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
 	}
 
 	return freedBytes, true, nil
 }
 
 func (s *Service) autoPurgeLoop() {
+	defer s.wg.Done()
+	s.retryPendingPurges()
+	retries := time.NewTicker(5 * time.Minute)
+	defer retries.Stop()
 	ticker := time.NewTicker(6 * time.Hour)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.stopCh:
 			return
+		case <-retries.C:
+			s.retryPendingPurges()
 		case <-ticker.C:
 			s.runExpiredTrashPurge()
 		}
 	}
+}
+
+func (s *Service) retryPendingPurges() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	s.purgeQuery(ctx, "SELECT user_id,node_id FROM pending_trash_purges")
 }
 
 func (s *Service) runExpiredTrashPurge() {
@@ -535,10 +577,11 @@ func (s *Service) runExpiredTrashPurge() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT user_id, id FROM nodes
-		WHERE is_trashed = 1 AND trash_root_item = 1 AND trashed_at <= ?
-	`, cutoff)
+	s.purgeQuery(ctx, `SELECT user_id,id FROM nodes WHERE is_trashed=1 AND trash_root_item=1 AND trashed_at<=?`, cutoff)
+}
+
+func (s *Service) purgeQuery(ctx context.Context, query string, args ...any) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return
 	}
@@ -553,7 +596,9 @@ func (s *Service) runExpiredTrashPurge() {
 	rows.Close()
 
 	for _, p := range expired {
-		if _, ok, _ := s.purgeSingleTrashRoot(ctx, p.uid, p.nid); ok {
+		if _, ok, err := s.purgeSingleTrashRoot(ctx, p.uid, p.nid); err != nil {
+			log.Printf("[TRASH-GC] Cleanup pending node=%s: %v", p.nid, err)
+		} else if ok {
 			log.Printf("[TRASH-GC] Auto-purged expired trash item node=%s user=%s", p.nid, p.uid)
 		}
 	}

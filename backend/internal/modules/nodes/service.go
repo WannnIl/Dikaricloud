@@ -159,9 +159,13 @@ func enrichNode(n *Node) {
 }
 
 func (s *Service) GetActiveNode(ctx context.Context, userID, nodeID string) (*Node, error) {
+	return getActiveNode(ctx, s.db, userID, nodeID)
+}
+
+func getActiveNode(ctx context.Context, db rowQuerier, userID, nodeID string) (*Node, error) {
 	var n Node
 	var sharedCount, isStarredInt int
-	err := s.db.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT n.id, n.user_id, n.parent_id, n.name, n.type, n.rel_path, n.size_bytes,
 		       n.mime_type, n.extension, n.sha256, n.is_starred, n.thumb_status, n.created_at, n.updated_at,
 		       ((SELECT COUNT(1) FROM shares sh WHERE sh.node_id = n.id AND sh.is_active = 1) +
@@ -389,7 +393,21 @@ func (s *Service) ListRecent(ctx context.Context, userID string, limit int) ([]N
 	return out, rows.Err()
 }
 
+// WriteGuard rechecks authorization after the transaction acquires the SQLite writer lock.
+type WriteGuard func(*sql.Tx) error
+
+func (g WriteGuard) check(tx *sql.Tx) error {
+	if g == nil {
+		return nil
+	}
+	return g(tx)
+}
+
 func (s *Service) CreateFolder(ctx context.Context, userID string, parentID *string, rawName string) (*Node, error) {
+	return s.CreateFolderChecked(ctx, userID, parentID, rawName, nil)
+}
+
+func (s *Service) CreateFolderChecked(ctx context.Context, userID string, parentID *string, rawName string, guard WriteGuard) (*Node, error) {
 	name, err := storage.ValidateName(rawName)
 	if err != nil {
 		return nil, err
@@ -444,6 +462,9 @@ func (s *Service) CreateFolder(ctx context.Context, userID string, parentID *str
 
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return nil, ErrNodeChanged
+	}
+	if err := guard.check(tx); err != nil {
+		return nil, err
 	}
 	// The writer transaction keeps a concurrent directory move or Trash from
 	// separating the new physical directory from its parent in the index.
@@ -820,27 +841,29 @@ func (s *Service) CheckQuotaAvailable(ctx context.Context, userID string, additi
 	return nil
 }
 
+const UploadDiskMargin = 64 << 20
+
 func (s *Service) AvailableUploadBytes(ctx context.Context, userID string) (int64, error) {
-	var quota, used, reserved int64
+	var quota, used, reserved, staged int64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT quota_bytes, used_bytes, (SELECT COALESCE(SUM(total_size), 0)
-			FROM upload_sessions WHERE user_id = u.id AND expires_at > ?)
-		FROM users u WHERE u.id = ?
-	`, time.Now().UTC().Format(time.RFC3339), userID).Scan(&quota, &used, &reserved)
+		SELECT quota_bytes, used_bytes, (SELECT COALESCE(SUM(total_size-replacement_credit), 0)
+			FROM upload_sessions WHERE user_id = u.id AND expires_at > ?1),
+			(SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE expires_at > ?1)
+		FROM users u WHERE u.id = ?2
+	`, time.Now().UTC().Format(time.RFC3339), userID).Scan(&quota, &used, &reserved, &staged)
 	if err != nil {
 		return 0, err
 	}
 	available := int64(math.MaxInt64)
 	if quota > 0 {
-		available = max(quota-used, 0)
+		available = max(quota-used-reserved, 0)
 	}
 	disk, err := storage.GetDiskUsage(s.cfg.DataDir)
 	if err != nil {
 		return 0, err
 	}
-	const safetyMargin = 64 << 20
-	available = min(available, max(int64(min(disk.FreeBytes, uint64(math.MaxInt64)))-safetyMargin, 0))
-	return max(available-reserved, 0), nil
+	available = min(available, max(int64(min(disk.FreeBytes, uint64(math.MaxInt64)))-UploadDiskMargin-staged, 0))
+	return available, nil
 }
 
 // ChargeQuota applies the size change under the same write transaction as the node.
@@ -850,7 +873,7 @@ func ChargeQuota(ctx context.Context, tx *sql.Tx, userID string, delta int64) er
 	result, err := tx.ExecContext(ctx, `
 		UPDATE users SET used_bytes = MAX(0, used_bytes + ?), updated_at = ?
 		WHERE id = ? AND (? <= 0 OR quota_bytes = 0 OR ? <= quota_bytes - used_bytes -
-			(SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE user_id = ? AND expires_at > ?))
+			(SELECT COALESCE(SUM(total_size-replacement_credit), 0) FROM upload_sessions WHERE user_id = ? AND expires_at > ?))
 	`, delta, now, userID, delta, delta, userID, now)
 	if err != nil {
 		return err
@@ -908,10 +931,6 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 		newRelPath = dstParentRel + "/" + targetName
 	}
 
-	srcDisk, err := storage.ResolveUserFile(s.cfg.DataDir, userID, src.RelPath)
-	if err != nil {
-		return nil, err
-	}
 	dstDisk, err := storage.ResolveUserFile(s.cfg.DataDir, userID, newRelPath)
 	if err != nil {
 		return nil, err
@@ -923,7 +942,15 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 	if src.Type == "FILE" {
 		tempPath := filepath.Join(s.cfg.UploadsDir(), "copy-"+newID)
 		defer os.Remove(tempPath)
-		if err := storage.CopyPath(srcDisk, tempPath); err != nil {
+		source, err := storage.OpenIndexedFile(ctx, s.db, s.cfg.DataDir, userID, src.ID, src.SHA256, src.RelPath)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNodeChanged
+		}
+		if err != nil {
+			return nil, err
+		}
+		copyErr := storage.CopyOpenedFile(source, tempPath)
+		if err := errors.Join(copyErr, source.Close()); err != nil {
 			return nil, err
 		}
 		tx, err := s.db.BeginTx(ctx, nil)
@@ -935,7 +962,7 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 			return nil, err
 		}
 		thumbStatus := src.ThumbStatus
-		if thumbStatus == "PENDING" {
+		if thumbStatus == "PENDING" || thumbStatus == "READY" {
 			thumbStatus = "NONE"
 		}
 		result, err := tx.ExecContext(ctx, `
@@ -968,7 +995,7 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 		}
 		(*committed)++
 		if src.ThumbStatus == "READY" && s.thumbs != nil {
-			s.thumbs.CopyThumb(src.ID, newID)
+			s.thumbs.Enqueue(media.Job{NodeID: newID, UserID: userID, Revision: src.SHA256, MimeType: src.MimeType, Ext: src.Extension})
 		}
 		return s.GetActiveNode(ctx, userID, newID)
 	}
@@ -1127,6 +1154,10 @@ func (s *Service) SetStarred(ctx context.Context, userID, nodeID string, starred
 }
 
 func (s *Service) CreateTextFile(ctx context.Context, userID string, parentID *string, rawName, content string) (*Node, error) {
+	return s.CreateTextFileChecked(ctx, userID, parentID, rawName, content, nil)
+}
+
+func (s *Service) CreateTextFileChecked(ctx context.Context, userID string, parentID *string, rawName, content string, guard WriteGuard) (*Node, error) {
 	name, err := storage.ValidateName(rawName)
 	if err != nil {
 		return nil, err
@@ -1145,6 +1176,9 @@ func (s *Service) CreateTextFile(ctx context.Context, userID string, parentID *s
 	}
 	defer tx.Rollback()
 	if err := ChargeQuota(ctx, tx, userID, sizeBytes); err != nil {
+		return nil, err
+	}
+	if err := guard.check(tx); err != nil {
 		return nil, err
 	}
 	var parentRel string
@@ -1217,6 +1251,10 @@ func (s *Service) CreateTextFile(ctx context.Context, userID string, parentID *s
 }
 
 func (s *Service) UpdateTextContent(ctx context.Context, userID, nodeID, content string) (*Node, error) {
+	return s.UpdateTextContentChecked(ctx, userID, nodeID, content, nil, nil)
+}
+
+func (s *Service) UpdateTextContentChecked(ctx context.Context, userID, nodeID, content string, expectedSHA256 *string, guard WriteGuard) (*Node, error) {
 	if len(content) > 5*1024*1024 {
 		return nil, ErrTextTooLarge
 	}
@@ -1229,6 +1267,23 @@ func (s *Service) UpdateTextContent(ctx context.Context, userID, nodeID, content
 	}
 	if !storage.IsTextPreviewable(node.MimeType, node.Extension) {
 		return nil, errors.New("format file biner tidak didukung untuk editor teks")
+	}
+
+	if expectedSHA256 != nil {
+		if node.SHA256 == "" {
+			// Older databases did not record hashes. Only complete previews are editable.
+			if node.SizeBytes > maxPreviewTextBytes {
+				return nil, ErrNodeChanged
+			}
+			entry := manifestEntry{ID: node.ID, RelPath: node.RelPath, SizeBytes: node.SizeBytes}
+			if err := s.populateLegacyDigest(ctx, userID, &entry); err != nil {
+				return nil, err
+			}
+			node.SHA256 = entry.SHA256
+		}
+		if *expectedSHA256 != node.SHA256 {
+			return nil, ErrNodeChanged
+		}
 	}
 
 	newSize := int64(len(content))
@@ -1270,7 +1325,15 @@ func (s *Service) UpdateTextContent(ctx context.Context, userID, nodeID, content
 	if affected != 1 {
 		return nil, ErrNodeChanged
 	}
+	if err := guard.check(tx); err != nil {
+		return nil, err
+	}
 	if err := ChargeQuota(ctx, tx, userID, delta); err != nil {
+		return nil, err
+	}
+	// Return the revision written by this transaction even if another edit follows immediately.
+	updated, err := getActiveNode(ctx, tx, userID, node.ID)
+	if err != nil {
 		return nil, err
 	}
 	backupPath := tmpPath + ".bak"
@@ -1287,7 +1350,7 @@ func (s *Service) UpdateTextContent(ctx context.Context, userID, nodeID, content
 	}
 	_ = os.Remove(backupPath)
 
-	return s.GetActiveNode(ctx, userID, node.ID)
+	return updated, nil
 }
 
 func (s *Service) FindDuplicates(ctx context.Context, userID string) ([]DuplicateGroup, int64, error) {

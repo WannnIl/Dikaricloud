@@ -7,6 +7,11 @@
 frontend/dist
 backend/var
 var
+config
+**/.app_secret
+**/initial_admin_password.txt
+**/initial_admin_credentials.txt
+**/.initial-admin-password-*
 **/*.db
 **/*.db-wal
 **/*.db-shm

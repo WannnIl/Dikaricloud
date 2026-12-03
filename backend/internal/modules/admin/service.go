@@ -24,6 +24,9 @@ var (
 	ErrCannotSelfHarm = errors.New("anda tidak dapat menonaktifkan, menurunkan role, atau menghapus akun Anda sendiri")
 	ErrLastAdmin      = errors.New("sistem wajib memiliki minimal satu akun Administrator aktif")
 	ErrUserNotFound   = errors.New("pengguna tidak ditemukan")
+	ErrInviteNotFound = errors.New("undangan tidak ditemukan")
+	ErrInviteUsesLow  = errors.New("batas pemakaian tidak boleh lebih rendah dari jumlah akun yang sudah terdaftar")
+	ErrInviteSettings = errors.New("pengaturan undangan tidak valid")
 
 	usernameRegex = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,40}$`)
 )
@@ -227,7 +230,7 @@ func (s *Service) CreateUser(ctx context.Context, in CreateUserInput) (*UserSumm
 		quota = *in.QuotaBytes
 	}
 
-	pwdHash, err := auth.HashPassword(in.Password)
+	pwdHash, err := auth.HashPassword(ctx, in.Password)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +279,7 @@ func (s *Service) CreateUser(ctx context.Context, in CreateUserInput) (*UserSumm
 func (s *Service) UpdateUser(ctx context.Context, actorAdminID, targetUserID string, in UpdateUserInput) (*UserSummary, error) {
 	var passwordHash *string
 	if in.Password != nil && strings.TrimSpace(*in.Password) != "" {
-		hash, err := auth.HashPassword(*in.Password)
+		hash, err := auth.HashPassword(ctx, *in.Password)
 		if err != nil {
 			return nil, err
 		}
@@ -374,7 +377,7 @@ func (s *Service) UpdateUser(ctx context.Context, actorAdminID, targetUserID str
 		return nil, err
 	}
 
-	if !newActive || passwordHash != nil {
+	if !newActive || passwordHash != nil || (curr.Role == "ADMIN" && newRole == "USER") {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", targetUserID); err != nil {
 			return nil, err
 		}
@@ -427,7 +430,7 @@ func (s *Service) DeleteUser(ctx context.Context, actorAdminID, targetUserID str
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, 'thumb' FROM nodes WHERE user_id = ? AND thumb_status != 'NONE'
+		SELECT id, 'thumb' FROM nodes WHERE user_id = ? AND type = 'FILE'
 		UNION ALL
 		SELECT id, 'upload' FROM upload_sessions WHERE user_id = ?
 	`, targetUserID, targetUserID)
@@ -444,7 +447,7 @@ func (s *Service) DeleteUser(ctx context.Context, actorAdminID, targetUserID str
 		if kind == "upload" {
 			files = append(files, filepath.Join(s.cfg.UploadsDir(), id+".part"))
 		} else {
-			files = append(files, filepath.Join(s.cfg.ThumbsDir(), id+".jpg"))
+			files = append(files, filepath.Join(s.cfg.ThumbsDir(), id+".jpg"), filepath.Join(s.cfg.ThumbsDir(), id))
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -462,7 +465,7 @@ func (s *Service) DeleteUser(ctx context.Context, actorAdminID, targetUserID str
 	userDir := filepath.Join(s.cfg.DataDir, "users", targetUserID)
 	cleanupErr := os.RemoveAll(userDir)
 	for _, file := range files {
-		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.RemoveAll(file); err != nil {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
@@ -497,6 +500,33 @@ type CreateInviteInput struct {
 	Note          string `json:"note"`
 }
 
+type UpdateInviteInput struct {
+	QuotaBytes *int64  `json:"quotaBytes"`
+	MaxUses    *int    `json:"maxUses"`
+	ExpiresAt  *string `json:"expiresAt"`
+	Note       *string `json:"note"`
+	IsActive   *bool   `json:"isActive"`
+}
+
+type InviteRedemption struct {
+	UserID        string `json:"userId"`
+	Username      string `json:"username"`
+	DisplayName   string `json:"displayName"`
+	RegisteredAt  string `json:"registeredAt"`
+	AccountExists bool   `json:"accountExists"`
+}
+
+func scanInvite(row interface{ Scan(...any) error }) (FamilyInviteRecord, error) {
+	var invite FamilyInviteRecord
+	err := row.Scan(&invite.ID, &invite.Code, &invite.QuotaBytes, &invite.MaxUses,
+		&invite.UsedCount, &invite.ExpiresAt, &invite.IsActive, &invite.Note, &invite.CreatedAt)
+	if err == nil {
+		exp, parseErr := time.Parse(time.RFC3339, invite.ExpiresAt)
+		invite.IsExpired = parseErr != nil || !exp.After(time.Now()) || invite.UsedCount >= invite.MaxUses
+	}
+	return invite, err
+}
+
 func (s *Service) ListInvites(ctx context.Context) ([]FamilyInviteRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, code, quota_bytes, max_uses, used_count, expires_at, is_active, note, created_at
@@ -508,22 +538,13 @@ func (s *Service) ListInvites(ctx context.Context) ([]FamilyInviteRecord, error)
 	}
 	defer rows.Close()
 
-	now := time.Now().UTC()
 	out := make([]FamilyInviteRecord, 0)
 	for rows.Next() {
-		var r FamilyInviteRecord
-		var activeInt int
-		if err := rows.Scan(&r.ID, &r.Code, &r.QuotaBytes, &r.MaxUses, &r.UsedCount, &r.ExpiresAt, &activeInt, &r.Note, &r.CreatedAt); err != nil {
+		invite, err := scanInvite(rows)
+		if err != nil {
 			return nil, err
 		}
-		r.IsActive = activeInt == 1
-		if exp, tErr := time.Parse(time.RFC3339, r.ExpiresAt); tErr == nil && !exp.After(now) {
-			r.IsExpired = true
-		}
-		if r.UsedCount >= r.MaxUses {
-			r.IsExpired = true
-		}
-		out = append(out, r)
+		out = append(out, invite)
 	}
 	return out, rows.Err()
 }
@@ -570,6 +591,74 @@ func (s *Service) CreateInvite(ctx context.Context, adminID string, in CreateInv
 		Note:       note,
 		CreatedAt:  nowStr,
 	}, nil
+}
+
+func (s *Service) UpdateInvite(ctx context.Context, inviteID string, in UpdateInviteInput) (*FamilyInviteRecord, error) {
+	if in.QuotaBytes != nil && *in.QuotaBytes < 0 {
+		return nil, fmt.Errorf("%w: kuota tidak boleh negatif", ErrInviteSettings)
+	}
+	if in.MaxUses != nil && *in.MaxUses < 1 {
+		return nil, fmt.Errorf("%w: batas pemakaian minimal satu akun", ErrInviteSettings)
+	}
+	var expiresAt *string
+	if in.ExpiresAt != nil {
+		exp, err := time.Parse(time.RFC3339, *in.ExpiresAt)
+		if err != nil {
+			return nil, fmt.Errorf("%w: waktu kedaluwarsa tidak valid", ErrInviteSettings)
+		}
+		value := exp.UTC().Format(time.RFC3339)
+		expiresAt = &value
+	}
+	var note *string
+	if in.Note != nil {
+		value := strings.TrimSpace(*in.Note)
+		note = &value
+	}
+	invite, err := scanInvite(s.db.QueryRowContext(ctx, `
+		UPDATE family_invites SET quota_bytes = COALESCE(?, quota_bytes),
+		    max_uses = COALESCE(?, max_uses), expires_at = COALESCE(?, expires_at),
+		    is_active = COALESCE(?, is_active), note = COALESCE(?, note)
+		WHERE id = ? AND (COALESCE(?, max_uses) >= used_count)
+		RETURNING id, code, quota_bytes, max_uses, used_count, expires_at, is_active, note, created_at
+	`, in.QuotaBytes, in.MaxUses, expiresAt, in.IsActive, note, inviteID, in.MaxUses))
+	if errors.Is(err, sql.ErrNoRows) {
+		var exists bool
+		if lookupErr := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM family_invites WHERE id = ?)", inviteID).Scan(&exists); lookupErr != nil {
+			return nil, lookupErr
+		}
+		if exists {
+			return nil, ErrInviteUsesLow
+		}
+		return nil, ErrInviteNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &invite, nil
+}
+
+func (s *Service) ListInviteRedemptions(ctx context.Context, inviteID string) ([]InviteRedemption, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT r.user_id, COALESCE(u.username, r.username), COALESCE(u.display_name, ''),
+		       r.registered_at, u.id IS NOT NULL
+		FROM family_invite_redemptions r
+		LEFT JOIN users u ON u.id = r.user_id
+		WHERE r.invite_id = ?
+		ORDER BY r.registered_at DESC, r.user_id
+	`, inviteID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]InviteRedemption, 0)
+	for rows.Next() {
+		var r InviteRedemption
+		if err := rows.Scan(&r.UserID, &r.Username, &r.DisplayName, &r.RegisteredAt, &r.AccountExists); err != nil {
+			return nil, err
+		}
+		result = append(result, r)
+	}
+	return result, rows.Err()
 }
 
 func (s *Service) DeleteInvite(ctx context.Context, inviteID string) (bool, error) {

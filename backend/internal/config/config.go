@@ -111,6 +111,17 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
+func (c *Config) UseSecureCookie(isHTTPS bool) bool {
+	switch c.SecureCookieMode {
+	case "true", "1":
+		return true
+	case "false", "0":
+		return false
+	default:
+		return isHTTPS
+	}
+}
+
 func EnsureDirectories(cfg *Config) error {
 	dirs := []string{
 		cfg.ConfigDir,

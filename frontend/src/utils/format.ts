@@ -1,4 +1,4 @@
-import type { NodeType } from '../types/api';
+import type { DriveNode, NodeType } from '../types/api';
 
 export function formatBytes(bytes: number, decimals = 1): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -77,4 +77,13 @@ export function classifyNodeKind(type: NodeType, mimeType: string, extension: st
     return 'code';
   }
   return 'file';
+}
+
+export function getSharedOpenLabel(node: Pick<DriveNode, 'type' | 'mimeType' | 'extension' | 'isSafeStream' | 'isTextPreviewable'>): 'Buka' | 'Putar' | 'Lihat' | 'Baca' | null {
+  const kind = classifyNodeKind(node.type, node.mimeType, node.extension);
+  if (kind === 'folder') return 'Buka';
+  if (node.isSafeStream && (kind === 'video' || kind === 'audio')) return 'Putar';
+  if (node.isSafeStream && (kind === 'image' || kind === 'pdf')) return 'Lihat';
+  if (node.isTextPreviewable) return 'Baca';
+  return null;
 }

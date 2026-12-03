@@ -83,7 +83,7 @@ func (s *Service) syncMutation(ctx context.Context, user string, req syncmutatio
 	if req.Action == "trash" {
 		dst, err = storage.ResolveUserTrash(s.cfg.DataDir, user, req.ID)
 		if err == nil {
-			err = MarkTrashed(ctx, tx, user, req.ID, isFolder, now)
+			err = MarkTrashed(ctx, tx, user, req.ID, req.Path, isFolder, now)
 		}
 	} else {
 		dst, err = storage.ResolveUserFile(s.cfg.DataDir, user, req.Destination)
@@ -178,15 +178,20 @@ func moveSyncNode(ctx context.Context, tx *sql.Tx, user string, req syncmutation
 
 // MarkTrashed records a recoverable Trash root and its descendants in the current
 // transaction. Both the web Trash command and conditional sync use this layout.
-func MarkTrashed(ctx context.Context, tx *sql.Tx, user, id string, folder bool, now string) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE nodes SET is_trashed=1,trash_root_item=1,trashed_at=?,
-		orig_parent_id=parent_id,orig_path=rel_path,parent_id=NULL,updated_at=? WHERE id=? AND user_id=?`, now, now, id, user); err != nil {
+func MarkTrashed(ctx context.Context, tx *sql.Tx, user, id, relPath string, folder bool, now string) error {
+	result, err := tx.ExecContext(ctx, `UPDATE nodes SET is_trashed=1,trash_root_item=1,trashed_at=?,
+		orig_parent_id=parent_id,orig_path=rel_path,parent_id=NULL,updated_at=?
+		WHERE id=? AND user_id=? AND is_trashed=0 AND rel_path=?`, now, now, id, user, relPath)
+	if err != nil {
 		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrNodeChanged
 	}
 	if !folder {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `WITH RECURSIVE subtree(id) AS (
+	_, err = tx.ExecContext(ctx, `WITH RECURSIVE subtree(id) AS (
 		SELECT id FROM nodes WHERE parent_id=? AND user_id=? AND is_trashed=0
 		UNION ALL SELECT c.id FROM nodes c JOIN subtree p ON c.parent_id=p.id WHERE c.user_id=? AND c.is_trashed=0)
 		UPDATE nodes SET is_trashed=1,trash_root_item=0,trashed_at=?,orig_path=rel_path,updated_at=? WHERE id IN (SELECT id FROM subtree)`, id, user, user, now, now)

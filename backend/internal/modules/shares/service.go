@@ -203,13 +203,15 @@ func (s *Service) CreateShare(ctx context.Context, userID string, in CreateShare
 		return nil, errors.New("permission harus VIEW_ONLY atau ALLOW_DOWNLOAD")
 	}
 
+	shareID := id.NewUUID()
 	var pwdHash *string
+	var ciphertext []byte
 	if strings.TrimSpace(in.Password) != "" {
-		h, err := auth.HashPassword(in.Password)
+		hash, encrypted, err := s.protectSharePassword(ctx, shareID, in.Password)
 		if err != nil {
 			return nil, err
 		}
-		pwdHash = &h
+		pwdHash, ciphertext = &hash, encrypted
 	}
 
 	var expiresStr *string
@@ -234,13 +236,12 @@ func (s *Service) CreateShare(ctx context.Context, userID string, in CreateShare
 	if err != nil {
 		return nil, err
 	}
-	shareID := id.NewUUID()
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO shares (id, token, node_id, creator_id, password_hash, permission, expires_at, max_downloads, download_count, access_count, is_active, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
-	`, shareID, token, node.ID, userID, pwdHash, perm, expiresStr, maxDL, now, now)
+		INSERT INTO shares (id, token, node_id, creator_id, password_hash, password_ciphertext, permission, expires_at, max_downloads, download_count, access_count, is_active, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
+	`, shareID, token, node.ID, userID, pwdHash, ciphertext, perm, expiresStr, maxDL, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -259,48 +260,43 @@ func (s *Service) CreateShare(ctx context.Context, userID string, in CreateShare
 		IsTextPreviewable: node.IsTextPreviewable,
 		NodeUpdatedAt:     node.UpdatedAt,
 		HasPassword:       pwdHash != nil,
-		Permission:    perm,
-		ExpiresAt:     expiresStr,
-		IsExpired:     false,
-		MaxDownloads:  maxDL,
-		DownloadCount: 0,
-		AccessCount:   0,
-		IsActive:      true,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		Permission:        perm,
+		ExpiresAt:         expiresStr,
+		IsExpired:         false,
+		MaxDownloads:      maxDL,
+		DownloadCount:     0,
+		AccessCount:       0,
+		IsActive:          true,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}, nil
 }
 
 func (s *Service) UpdateShare(ctx context.Context, userID, shareID string, in UpdateShareInput) (*ShareRecord, error) {
-	var pwdHash *string
-	var perm string
-	var expiresAt *string
-	var activeInt, maxDL int
-
-	err := s.db.QueryRowContext(ctx, `
-		SELECT password_hash, permission, expires_at, max_downloads, is_active
-		FROM shares WHERE id = ? AND creator_id = ?
-	`, shareID, userID).Scan(&pwdHash, &perm, &expiresAt, &maxDL, &activeInt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrShareNotFound
-	}
-	if err != nil {
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM shares sh JOIN nodes n ON n.id = sh.node_id
+		WHERE sh.id = ? AND sh.creator_id = ? AND n.is_trashed = 0
+	`, shareID, userID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrShareNotFound
+		}
 		return nil, err
 	}
 
-	if in.ClearPassword {
-		pwdHash = nil
-	} else if in.Password != nil && strings.TrimSpace(*in.Password) != "" {
-		h, err := auth.HashPassword(*in.Password)
+	var pwdHash *string
+	var ciphertext []byte
+	replacePassword := in.ClearPassword
+	if !in.ClearPassword && in.Password != nil && strings.TrimSpace(*in.Password) != "" {
+		hash, encrypted, err := s.protectSharePassword(ctx, shareID, *in.Password)
 		if err != nil {
 			return nil, err
 		}
-		pwdHash = &h
+		pwdHash, ciphertext, replacePassword = &hash, encrypted, true
 	}
 
-	if in.ClearExpiry {
-		expiresAt = nil
-	} else if in.ExpiresAt != nil && strings.TrimSpace(*in.ExpiresAt) != "" {
+	var expiresAt *string
+	if !in.ClearExpiry && in.ExpiresAt != nil && strings.TrimSpace(*in.ExpiresAt) != "" {
 		expTime, err := parseFlexibleRFC3339(*in.ExpiresAt)
 		if err != nil {
 			return nil, errors.New("format tanggal kedaluwarsa harus RFC3339 (ISO-8601)")
@@ -309,37 +305,35 @@ func (s *Service) UpdateShare(ctx context.Context, userID, shareID string, in Up
 		expiresAt = &formatted
 	}
 
+	var perm *string
 	if in.Permission != nil {
 		p := strings.ToUpper(strings.TrimSpace(*in.Permission))
 		if p != "VIEW_ONLY" && p != "ALLOW_DOWNLOAD" {
 			return nil, errors.New("permission harus VIEW_ONLY atau ALLOW_DOWNLOAD")
 		}
-		perm = p
+		perm = &p
 	}
 
-	if in.MaxDownloads != nil {
-		if *in.MaxDownloads < 0 {
-			maxDL = 0
-		} else {
-			maxDL = *in.MaxDownloads
-		}
-	}
-
-	if in.IsActive != nil {
-		if *in.IsActive {
-			activeInt = 1
-		} else {
-			activeInt = 0
-		}
-	}
-
-	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE shares
-		SET password_hash = ?, permission = ?, expires_at = ?, max_downloads = ?, is_active = ?, updated_at = ?
+		SET password_hash = CASE WHEN ? THEN ? ELSE password_hash END,
+		    password_ciphertext = CASE WHEN ? THEN ? ELSE password_ciphertext END,
+		    permission = COALESCE(?, permission),
+		    expires_at = CASE WHEN ? THEN ? ELSE expires_at END,
+		    max_downloads = COALESCE(MAX(0, ?), max_downloads),
+		    is_active = COALESCE(?, is_active),
+		    updated_at = ?
 		WHERE id = ? AND creator_id = ?
-	`, pwdHash, perm, expiresAt, maxDL, activeInt, now, shareID, userID); err != nil {
+		  AND EXISTS (SELECT 1 FROM nodes WHERE id = shares.node_id AND is_trashed = 0)
+	`, replacePassword, pwdHash, replacePassword, ciphertext, perm, in.ClearExpiry || expiresAt != nil, expiresAt,
+		in.MaxDownloads, in.IsActive, time.Now().UTC().Format(time.RFC3339), shareID, userID)
+	if err != nil {
 		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrShareNotFound
 	}
 
 	list, err := s.ListUserShares(ctx, userID)
@@ -363,8 +357,12 @@ func (s *Service) DeleteShare(ctx context.Context, userID, shareID string) (bool
 	return n > 0, nil
 }
 
-// ResolvePublicShare validates active status, owner status, non-trashed node, and expiration.
+// ResolvePublicShare validates active status, owner status, non-trashed node, expiration, and download limits.
 func (s *Service) ResolvePublicShare(ctx context.Context, token string) (*ResolvedShare, error) {
+	return s.resolvePublicShare(ctx, token, true)
+}
+
+func (s *Service) resolvePublicShare(ctx context.Context, token string, enforceDownloadLimit bool) (*ResolvedShare, error) {
 	var rs ResolvedShare
 	var shareActive, ownerActive, nodeTrashed int
 
@@ -372,7 +370,7 @@ func (s *Service) ResolvePublicShare(ctx context.Context, token string) (*Resolv
 		SELECT sh.id, sh.token, sh.creator_id, sh.password_hash, sh.permission, sh.expires_at, sh.max_downloads, sh.download_count, sh.is_active,
 		       u.is_active,
 		       n.id, n.user_id, n.parent_id, n.name, n.type, n.rel_path, n.size_bytes,
-		       n.mime_type, n.extension, n.thumb_status, n.is_trashed, n.created_at, n.updated_at
+		       n.mime_type, n.extension, n.sha256, n.thumb_status, n.is_trashed, n.created_at, n.updated_at
 		FROM shares sh
 		INNER JOIN users u ON u.id = sh.creator_id
 		INNER JOIN nodes n ON n.id = sh.node_id
@@ -383,7 +381,7 @@ func (s *Service) ResolvePublicShare(ctx context.Context, token string) (*Resolv
 		&ownerActive,
 		&rs.RootNode.ID, &rs.RootNode.UserID, &rs.RootNode.ParentID, &rs.RootNode.Name, &rs.RootNode.Type,
 		&rs.RootNode.RelPath, &rs.RootNode.SizeBytes, &rs.RootNode.MimeType, &rs.RootNode.Extension,
-		&rs.RootNode.ThumbStatus, &nodeTrashed, &rs.RootNode.CreatedAt, &rs.RootNode.UpdatedAt,
+		&rs.RootNode.SHA256, &rs.RootNode.ThumbStatus, &nodeTrashed, &rs.RootNode.CreatedAt, &rs.RootNode.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrShareNotFound
@@ -403,6 +401,10 @@ func (s *Service) ResolvePublicShare(ctx context.Context, token string) (*Resolv
 		}
 	}
 
+	if enforceDownloadLimit && rs.MaxDownloads > 0 && rs.DownloadCount >= rs.MaxDownloads {
+		return nil, ErrShareDownloadLimit
+	}
+
 	rs.RootNode.HasThumbnail = rs.RootNode.ThumbStatus == "READY"
 	if rs.RootNode.Type == "FILE" {
 		rs.RootNode.IsSafeStream = storage.IsSafeInlineStreamMime(rs.RootNode.MimeType, rs.RootNode.Extension)
@@ -411,12 +413,15 @@ func (s *Service) ResolvePublicShare(ctx context.Context, token string) (*Resolv
 	return &rs, nil
 }
 
-func (s *Service) VerifySharePasswordAndSign(rs *ResolvedShare, plainPassword string, ttl time.Duration) (string, time.Time, error) {
+func (s *Service) VerifySharePasswordAndSign(ctx context.Context, rs *ResolvedShare, plainPassword string, ttl time.Duration) (string, time.Time, error) {
 	if rs.PasswordHash == nil || *rs.PasswordHash == "" {
 		exp := time.Now().UTC().Add(ttl)
 		return s.signGuestGrant(rs.ID, "", exp), exp, nil
 	}
-	ok, err := auth.VerifyPassword(plainPassword, *rs.PasswordHash)
+	ok, err := auth.VerifyPassword(ctx, plainPassword, *rs.PasswordHash)
+	if errors.Is(err, auth.ErrPasswordBusy) {
+		return "", time.Time{}, err
+	}
 	if err != nil || !ok {
 		return "", time.Time{}, ErrShareWrongPass
 	}
@@ -429,28 +434,20 @@ func (s *Service) IsShareUnlocked(rs *ResolvedShare, cookieVal string) bool {
 	if rs.PasswordHash == nil || *rs.PasswordHash == "" {
 		return true
 	}
-	parts := strings.Split(cookieVal, ".")
-	if len(parts) != 4 {
+	return s.validGrant(rs.ID, id.SHA256Hex(*rs.PasswordHash)[:16], cookieVal)
+}
+
+func (s *Service) validGrant(shareID, fingerprint, token string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 4 || parts[0] != shareID || parts[2] != fingerprint {
 		return false
 	}
-	shareID, expStr, fp, sigHex := parts[0], parts[1], parts[2], parts[3]
-	if shareID != rs.ID {
-		return false
-	}
-	expUnix, err := strconv.ParseInt(expStr, 10, 64)
+	expUnix, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || time.Now().UTC().Unix() >= expUnix {
 		return false
 	}
-	expectedFP := id.SHA256Hex(*rs.PasswordHash)[:16]
-	if fp != expectedFP {
-		return false
-	}
-	expectedToken := s.signGuestGrant(shareID, fp, time.Unix(expUnix, 0).UTC())
-	expectedParts := strings.Split(expectedToken, ".")
-	if len(expectedParts) != 4 {
-		return false
-	}
-	return hmac.Equal([]byte(sigHex), []byte(expectedParts[3]))
+	expected := s.signGuestGrant(shareID, fingerprint, time.Unix(expUnix, 0))
+	return hmac.Equal([]byte(token), []byte(expected))
 }
 
 func (s *Service) signGuestGrant(shareID, pwdFingerprint string, exp time.Time) string {
@@ -459,6 +456,10 @@ func (s *Service) signGuestGrant(shareID, pwdFingerprint string, exp time.Time) 
 	_, _ = mac.Write([]byte(payload))
 	sig := hex.EncodeToString(mac.Sum(nil))
 	return payload + "." + sig
+}
+
+func transferFingerprint(kind string, n *nodes.Node) string {
+	return id.SHA256Hex("transfer:" + kind + ":" + n.ID + ":" + n.SHA256 + ":" + n.UpdatedAt)[:32]
 }
 
 // ResolveTargetWithinShare strictly guarantees that requestedNodeID is either the shared root node
@@ -587,9 +588,21 @@ func toPublicItem(n *nodes.Node) PublicNodeItem {
 }
 
 func (s *Service) reserveDownload(ctx context.Context, rs *ResolvedShare, startsDownload bool) error {
+	return s.reserveShareTransfer(ctx, rs, startsDownload, true)
+}
+
+func (s *Service) reservePreviewTransfer(ctx context.Context, rs *ResolvedShare) error {
+	return s.reserveShareTransfer(ctx, rs, true, false)
+}
+
+func (s *Service) reserveShareTransfer(ctx context.Context, rs *ResolvedShare, startsDownload bool, requireAllowDownload bool) error {
+	permClause := ""
+	if requireAllowDownload {
+		permClause = " AND permission = 'ALLOW_DOWNLOAD'"
+	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE shares SET download_count = download_count + CASE WHEN max_downloads > 0 OR ? THEN 1 ELSE 0 END
-		WHERE id = ? AND is_active = 1 AND permission = 'ALLOW_DOWNLOAD' AND password_hash IS ?
+		WHERE id = ? AND is_active = 1`+permClause+` AND password_hash IS ?
 		  AND (expires_at IS NULL OR unixepoch(expires_at) > unixepoch())
 		  AND (max_downloads = 0 OR download_count < max_downloads)
 		  AND EXISTS (SELECT 1 FROM users WHERE id = creator_id AND is_active = 1)

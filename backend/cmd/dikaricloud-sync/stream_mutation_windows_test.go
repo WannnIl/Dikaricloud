@@ -199,4 +199,30 @@ func TestStreamNativeMoveAndOfflineTrash(t *testing.T) {
 		return os.IsNotExist(err)
 	})
 
+	// Both server operations occur between passes, so the same NTFS directory
+	// must adopt its new identity before a subsequent Explorer delete is recorded.
+	var original, replacement node
+	if err := c.json(ctx, "POST", "/nodes/folders", map[string]string{"name": "Recreated"}, &original); err != nil {
+		t.Fatal(err)
+	}
+	folderPath := filepath.Join(root, "Recreated")
+	hasIdentity := func(n node) bool {
+		s, err := inspectCloudFile(folderPath)
+		return err == nil && string(s.Identity) == string(streamID(streamRecord(n)))
+	}
+	until("original folder identity", func() bool { return hasIdentity(original) })
+	shutdown()
+	if err := c.json(ctx, "POST", "/nodes/trash", map[string][]string{"nodeIds": {original.ID}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.json(ctx, "POST", "/nodes/folders", map[string]string{"name": "Recreated"}, &replacement); err != nil {
+		t.Fatal(err)
+	}
+	start()
+	until("replacement folder identity", func() bool { return hasIdentity(replacement) })
+	child("Recreated", "")
+	until("replacement folder deleted from Explorer", func() bool {
+		var trashed bool
+		return app.DB.QueryRow("SELECT is_trashed FROM nodes WHERE id=?", replacement.ID).Scan(&trashed) == nil && trashed
+	})
 }

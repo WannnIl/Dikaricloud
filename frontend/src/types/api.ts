@@ -154,14 +154,16 @@ export interface PublicNodeItem {
   updatedAt: string;
 }
 
-export interface PublicShareContent {
-  requiresPassword: boolean;
-  share: PublicShareInfo;
-  rootNode?: PublicNodeItem;
-  currentFolder?: PublicNodeItem;
-  breadcrumbs?: Breadcrumb[];
-  items?: PublicNodeItem[];
-}
+export type PublicShareContent =
+  | { requiresPassword: true; share: { hasPassword: true } }
+  | {
+      requiresPassword: false;
+      share: PublicShareInfo;
+      rootNode?: PublicNodeItem;
+      currentFolder?: PublicNodeItem;
+      breadcrumbs?: Breadcrumb[];
+      items?: PublicNodeItem[];
+    };
 
 export interface DiskUsage {
   totalBytes: number;
@@ -260,6 +262,14 @@ export interface FamilyInviteRecord {
   isActive: boolean;
   note: string;
   createdAt: string;
+}
+
+export interface InviteRedemption {
+  userId: string;
+  username: string;
+  displayName: string;
+  registeredAt: string;
+  accountExists: boolean;
 }
 
 export interface FamilyMemberOption {

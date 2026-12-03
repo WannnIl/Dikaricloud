@@ -98,11 +98,9 @@ func (s *streamCatalog) fetch(ctx context.Context, id []byte, off, length int64,
 func (s *streamCatalog) verifiedRange(ctx context.Context, r record, off, length int64) (*os.File, string, error) {
 	// A prefetch on the reconciliation worker has no Explorer callback or timer.
 	if ctx.Value(cloudProgressKey{}) == nil {
-		work, cancel := context.WithCancel(ctx)
-		defer cancel()
-		idle := time.AfterFunc(2*time.Minute, cancel)
-		defer idle.Stop()
-		ctx = context.WithValue(work, cloudProgressKey{}, func(_, _ int64) { idle.Reset(2 * time.Minute) })
+		var stop func()
+		ctx, stop = withDownloadIdleTimeout(ctx, 2*time.Minute)
+		defer stop()
 	}
 	cloudProgress(ctx, 0, r.Size)
 	res, e := s.client.request(ctx, "GET", "/nodes/"+url.PathEscape(r.ID)+"/download", nil, "", 0)
@@ -141,6 +139,16 @@ func (s *streamCatalog) verifiedRange(ctx context.Context, r record, off, length
 	return f, name, nil
 }
 
+func withDownloadIdleTimeout(ctx context.Context, timeout time.Duration) (context.Context, func()) {
+	work, cancel := context.WithCancel(ctx)
+	idle := time.AfterFunc(timeout, cancel)
+	progress := func(_, _ int64) { idle.Reset(timeout) }
+	return context.WithValue(work, cloudProgressKey{}, progress), func() {
+		idle.Stop()
+		cancel()
+	}
+}
+
 type streamProgressReader struct {
 	ctx         context.Context
 	reader      io.Reader
@@ -150,7 +158,9 @@ type streamProgressReader struct {
 func (p *streamProgressReader) Read(buf []byte) (int, error) {
 	n, err := p.reader.Read(buf)
 	p.done += int64(n)
-	cloudProgress(p.ctx, p.done, p.total)
+	if n > 0 {
+		cloudProgress(p.ctx, p.done, p.total)
+	}
 	return n, err
 }
 
@@ -338,21 +348,22 @@ func (s *streamCatalog) pass(ctx context.Context) error {
 	local := map[string]fs.FileInfo{}
 	identities := map[string]record{}
 	unsafeLocal := map[string]bool{}
+	gaps := scanGaps{paths: unsafeLocal}
 	settled := map[string]bool{}
 	cache := []cachedStreamItem{}
 	var allocated int64
 	err := filepath.WalkDir(s.root, func(abs string, ent fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if abs == s.root {
-			return nil
-		}
 		rel, e := filepath.Rel(s.root, abs)
 		if e != nil {
 			return e
 		}
 		p := filepath.ToSlash(rel)
+		if err != nil {
+			return gaps.skip(p, ent, err)
+		}
+		if abs == s.root {
+			return nil
+		}
 		if !safePath(p) {
 			if !strings.EqualFold(ent.Name(), privateDir) && !strings.EqualFold(ent.Name(), "desktop.ini") && !strings.EqualFold(ent.Name(), "thumbs.db") {
 				unsafeLocal[p] = true
@@ -364,12 +375,12 @@ func (s *streamCatalog) pass(ctx context.Context) error {
 		}
 		i, e := ent.Info()
 		if e != nil {
-			return e
+			return gaps.skip(p, ent, e)
 		}
 		if reparse(i) {
 			cs, e := inspectCloudFile(abs)
 			if e != nil {
-				return e
+				return gaps.skip(p, ent, e)
 			}
 			if !cs.Placeholder {
 				unsafeLocal[p] = true
@@ -472,6 +483,24 @@ func (s *streamCatalog) pass(ctx context.Context) error {
 				r := streamRecord(n)
 				if !cs.Placeholder {
 					e = convertCloudFile(abs, streamID(r))
+				} else if string(cs.Identity) != string(streamID(r)) {
+					prior := identities[p]
+					if guarded[p] || !prior.Folder || prior.ID == "" || auth[prior.ID].ID != "" {
+						return old, errConflict
+					}
+					// A folder deleted and recreated at the same server path has a new ID.
+					// Keep its children and pin state, and verify the identity on the locked handle.
+					e = withCloud(abs, 3, func(h uintptr) error {
+						current, err := checkedStreamItem(h, abs)
+						if err != nil {
+							return err
+						}
+						if !current.Placeholder || string(current.Identity) != string(cs.Identity) {
+							return errConflict
+						}
+						id := streamID(r)
+						return cloudCall(cfUpdate, h, 0, uintptr(unsafe.Pointer(unsafe.SliceData(id))), uintptr(len(id)), 0, 0, 0, 0, 0)
+					})
 				}
 				return r, e
 			}
@@ -617,6 +646,9 @@ func (s *streamCatalog) pass(ctx context.Context) error {
 	}
 	if firstErr != nil {
 		return firstErr
+	}
+	if gaps.first != nil {
+		return gaps.first
 	}
 	return nameErr
 }

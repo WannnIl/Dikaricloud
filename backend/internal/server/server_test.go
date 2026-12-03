@@ -721,6 +721,14 @@ func TestSecurity2FALockoutDuplicatesInlineEditAndMaintenance(t *testing.T) {
 		t.Fatalf("expected 423 ACCOUNT_LOCKED after 5 failed attempts, got %d", lockedResp.StatusCode)
 	}
 
+	wrongPassword, _ := doJSON(t, newClient(t), http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{
+		"identifier": "eve",
+		"password":   "wrong-password",
+	}, map[string]string{"X-Forwarded-For": "198.51.100.98"})
+	if wrongPassword.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("incorrect password disclosed lock status: %d", wrongPassword.StatusCode)
+	}
+
 	// Admin unlocks Eve's account
 	_, usersBody := doJSON(t, adminClient, http.MethodGet, ts.URL+"/api/v1/admin/users", nil, nil)
 	var eveID string
@@ -921,6 +929,9 @@ func TestFamilyMultiUserStoragePoolInvitesAndInternalSharing(t *testing.T) {
 	if regBudi.StatusCode != http.StatusCreated {
 		t.Fatalf("budi self-register failed: %d %v", regBudi.StatusCode, regBudiBody)
 	}
+	if _, leaked := regBudiBody["data"].(map[string]any)["token"]; leaked {
+		t.Fatal("browser registration exposed a bearer token")
+	}
 
 	citraClient := newClient(t)
 	regCitra, _ := doJSON(t, citraClient, http.MethodPost, ts.URL+"/api/v1/auth/register-invite", map[string]string{
@@ -962,14 +973,19 @@ func TestFamilyMultiUserStoragePoolInvitesAndInternalSharing(t *testing.T) {
 		t.Fatalf("citra create file failed: %v", citraPrivRes)
 	}
 
-	// Verify Shared Storage Pool in /auth/me for Citra shows Budi's anonymous usage in otherMembersBytes
+	// Verify Shared Storage Pool in /auth/me hides otherMembersBytes from non-admin Citra while Admin still sees aggregate usage
 	_, citraMe := doJSON(t, citraClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, nil)
 	pool := citraMe["data"].(map[string]any)["storagePool"].(map[string]any)
-	if int64(pool["otherMembersBytes"].(float64)) <= 0 {
-		t.Fatalf("expected otherMembersBytes > 0 in shared pool, got %v", pool)
+	if int64(pool["otherMembersBytes"].(float64)) != 0 {
+		t.Fatalf("expected non-admin otherMembersBytes to be hidden (0), got %v", pool)
 	}
 	if int64(pool["diskFreeBytes"].(float64)) <= 0 {
 		t.Fatalf("expected diskFreeBytes > 0 in shared pool, got %v", pool)
+	}
+	_, adminMe := doJSON(t, adminClient, http.MethodGet, ts.URL+"/api/v1/auth/me", nil, nil)
+	adminSharedPool := adminMe["data"].(map[string]any)["storagePool"].(map[string]any)
+	if int64(adminSharedPool["otherMembersBytes"].(float64)) <= 0 {
+		t.Fatalf("expected admin otherMembersBytes > 0 in shared pool, got %v", adminSharedPool)
 	}
 
 	// Verify Zero-Peek Privacy Shield: Admin /stats MUST return empty recentFiles
@@ -1157,20 +1173,43 @@ func TestUploadThenPublicShareAndStoragePool(t *testing.T) {
 	if int64(mayaAfterPool["userUsedBytes"].(float64)) != int64(len(payload)) {
 		t.Fatalf("expected userUsedBytes=%d, got %v", len(payload), mayaAfterPool["userUsedBytes"])
 	}
+	if mayaAfterPool["otherMembersBytes"] != float64(0) || mayaAfterPool["totalFamilyUsedBytes"] != float64(0) {
+		t.Fatal("family usage is visible to a regular member")
+	}
 	if int64(mayaAfterPool["effectiveFreeBytes"].(float64)) > quotaBytes-int64(len(payload)) {
 		t.Fatalf("expected effectiveFreeBytes <= %d after upload, got %v", quotaBytes-int64(len(payload)), mayaAfterPool["effectiveFreeBytes"])
 	}
 }
 
-func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
+func TestDesktopBearerAuthAndShareGrantCompatibility(t *testing.T) {
 	_, ts := setupTestApp(t)
 	noCookieClient := &http.Client{}
 
-	// 1. Login returns JSON "token" AND preserves dikaricloud_session Set-Cookie
+	// 1a. User agent, X-Requested-With, and arbitrary client names cannot request a JSON token.
+	webLoginResp, webLoginBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{
+		"identifier": "admin",
+		"password":   "AdminStrongPass123!",
+	}, map[string]string{
+		"X-Forwarded-For":      "10.50.0.10",
+		"X-Dikaricloud-Client": "unknown-client",
+		"User-Agent":           "Dikaricloud Sync PC/1",
+		"X-Requested-With":     "DikaricloudMobile",
+	})
+	if webLoginResp.StatusCode != http.StatusOK {
+		t.Fatalf("web admin login failed: %d %v", webLoginResp.StatusCode, webLoginBody)
+	}
+	if _, leaked := webLoginBody["data"].(map[string]any)["token"]; leaked {
+		t.Fatalf("expected web login JSON to omit raw bearer token, got %v", webLoginBody["data"])
+	}
+
+	// 1b. Explicit desktop login returns a bearer token and the session cookie.
 	loginResp, loginBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{
 		"identifier": "admin",
 		"password":   "AdminStrongPass123!",
-	}, nil)
+	}, map[string]string{
+		"X-Dikaricloud-Client": "sync-desktop",
+		"X-Forwarded-For":      "10.50.0.11",
+	})
 	if loginResp.StatusCode != http.StatusOK {
 		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
 	}
@@ -1184,7 +1223,7 @@ func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
 	}
 	hasSessionCookie := false
 	for _, c := range loginResp.Cookies() {
-		if c.Name == "dikaricloud_session" && c.Value == adminToken {
+		if c.Name == "dikaricloud_session" && c.HttpOnly && c.Value == adminToken {
 			hasSessionCookie = true
 		}
 	}
@@ -1268,8 +1307,8 @@ func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
 		"displayName": "Mobile User",
 		"password":    "MobilePass123!",
 	}, map[string]string{
-		"X-Requested-With": "DikaricloudMobile",
-		"X-Forwarded-For":  "10.50.0.1",
+		"X-Dikaricloud-Client": "sync-desktop",
+		"X-Forwarded-For":      "10.50.0.1",
 	})
 	if regResp.StatusCode != http.StatusCreated {
 		t.Fatalf("register-invite failed: %d %v", regResp.StatusCode, regBody)
@@ -1281,7 +1320,7 @@ func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
 	}
 	hasRegCookie := false
 	for _, c := range regResp.Cookies() {
-		if c.Name == "dikaricloud_session" && c.Value == regToken {
+		if c.Name == "dikaricloud_session" && c.HttpOnly && c.Value == regToken {
 			hasRegCookie = true
 		}
 	}
@@ -1302,8 +1341,8 @@ func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
 			"identifier": "mobileuser",
 			"password":   "MobilePass123!",
 		}, map[string]string{
-			"X-Requested-With": "DikaricloudMobile",
-			"X-Forwarded-For":  ip,
+			"X-Dikaricloud-Client": "sync-desktop",
+			"X-Forwarded-For":      ip,
 		})
 		if r.StatusCode != http.StatusOK {
 			t.Fatalf("mobileuser login failed: %d %v", r.StatusCode, b)
@@ -1379,7 +1418,7 @@ func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
 		t.Fatalf("expected 401 after logout, got %d", afterLogout.StatusCode)
 	}
 
-	// 5. Public share unlock returns "grant" and X-Share-Grant works across public share endpoints
+	// 5. Public share unlock delivers an HttpOnly cookie; existing grant headers remain accepted.
 	folderID := fldBody["data"].(map[string]any)["id"].(string)
 	fileResp, fileBody := doJSON(t, noCookieClient, http.MethodPost, ts.URL+"/api/v1/nodes/files", map[string]any{
 		"parentId": folderID,
@@ -1440,6 +1479,12 @@ func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
 	if lockedGet.StatusCode != http.StatusOK || lockedBody["data"].(map[string]any)["requiresPassword"] != true {
 		t.Fatalf("expected requiresPassword=true, got %d %v", lockedGet.StatusCode, lockedBody)
 	}
+	lockedShare := lockedBody["data"].(map[string]any)["share"].(map[string]any)
+	for _, key := range []string{"name", "expiresAt", "maxDownloads", "downloadCount"} {
+		if _, exists := lockedShare[key]; exists {
+			t.Fatalf("locked share exposes %s", key)
+		}
+	}
 	noGrantPreview, _ := doJSON(t, noCookieClient, http.MethodGet, ts.URL+"/api/v1/public/shares/"+shareToken+"/preview-text?nodeId="+fileID, nil, nil)
 	if noGrantPreview.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 SHARE_PASSWORD_REQUIRED without grant, got %d", noGrantPreview.StatusCode)
@@ -1458,18 +1503,17 @@ func TestMobileBearerAuthAndShareGrantCompatibility(t *testing.T) {
 	if unlockData["unlocked"] != true {
 		t.Fatalf("expected unlocked=true, got %v", unlockData)
 	}
-	grant, _ := unlockData["grant"].(string)
-	if grant == "" {
-		t.Fatalf("expected non-empty grant in unlock JSON data, got %v", unlockData)
+	if _, exposed := unlockData["grant"]; exposed {
+		t.Fatal("unlock exposed the share grant in JSON")
 	}
-	hasShareCookie := false
+	var grant string
 	for _, c := range unlockResp.Cookies() {
-		if strings.HasPrefix(c.Name, "dikaricloud_sh_") && c.Value == grant {
-			hasShareCookie = true
+		if strings.HasPrefix(c.Name, "dikaricloud_sh_") && c.HttpOnly {
+			grant = c.Value
 		}
 	}
-	if !hasShareCookie {
-		t.Fatalf("expected dikaricloud_sh_* cookie preserved on unlock")
+	if grant == "" {
+		t.Fatal("expected an HttpOnly share cookie")
 	}
 
 	grantHeaders := map[string]string{
@@ -1561,8 +1605,8 @@ func TestCreateTextFileSizeValidation(t *testing.T) {
 		"identifier": "admin",
 		"password":   "AdminStrongPass123!",
 	}, map[string]string{
-		"X-Requested-With": "DikaricloudMobile",
-		"X-Forwarded-For":  "10.60.0.10",
+		"X-Dikaricloud-Client": "sync-desktop",
+		"X-Forwarded-For":      "10.60.0.10",
 	})
 	if loginResp.StatusCode != http.StatusOK {
 		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
@@ -1617,8 +1661,8 @@ func TestTrashPurgeParentPreservesIndependentlyTrashedChildAndQuota(t *testing.T
 		"identifier": "admin",
 		"password":   "AdminStrongPass123!",
 	}, map[string]string{
-		"X-Requested-With": "DikaricloudMobile",
-		"X-Forwarded-For":  "10.60.0.11",
+		"X-Dikaricloud-Client": "sync-desktop",
+		"X-Forwarded-For":      "10.60.0.11",
 	})
 	if loginResp.StatusCode != http.StatusOK {
 		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
@@ -1751,8 +1795,8 @@ func TestTrashRestoreParentPreservesIndependentlyTrashedChildren(t *testing.T) {
 		"identifier": "admin",
 		"password":   "AdminStrongPass123!",
 	}, map[string]string{
-		"X-Requested-With": "DikaricloudMobile",
-		"X-Forwarded-For":  "10.60.0.12",
+		"X-Dikaricloud-Client": "sync-desktop",
+		"X-Forwarded-For":      "10.60.0.12",
 	})
 	if loginResp.StatusCode != http.StatusOK {
 		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)
@@ -1822,8 +1866,8 @@ func TestPublicShareFolderIDNotAFolderReturns422(t *testing.T) {
 		"identifier": "admin",
 		"password":   "AdminStrongPass123!",
 	}, map[string]string{
-		"X-Requested-With": "DikaricloudMobile",
-		"X-Forwarded-For":  "10.60.0.13",
+		"X-Dikaricloud-Client": "sync-desktop",
+		"X-Forwarded-For":      "10.60.0.13",
 	})
 	if loginResp.StatusCode != http.StatusOK {
 		t.Fatalf("admin login failed: %d %v", loginResp.StatusCode, loginBody)

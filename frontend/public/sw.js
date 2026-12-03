@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dikaricloud-shell-v3';
+const CACHE_NAME = 'dikaricloud-shell-v4';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icons/icon.svg'];
 
 self.addEventListener('install', (event) => {

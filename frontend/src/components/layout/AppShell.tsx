@@ -20,6 +20,7 @@ import { Brand } from '../Brand';
 import { formatBytes, formatQuota } from '../../utils/format';
 import { UploadQueueDrawer } from '../uploads/UploadQueueDrawer';
 import { AccountSecurityModal } from './AccountSecurityModal';
+import { ConfirmDialog } from '../ConfirmDialog';
 
 export const WorkspaceSearchSlot = createContext<HTMLDivElement | null>(null);
 
@@ -30,6 +31,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [searchSlot, setSearchSlot] = useState<HTMLDivElement | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
+  const [logoutOpen, setLogoutOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState('');
   const drawerRef = useRef<HTMLDialogElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const { pathname } = useLocation();
@@ -92,10 +96,24 @@ export function AppShell({ children }: { children: ReactNode }) {
     ...(user.role === 'ADMIN' ? [{ to: '/admin', label: 'Admin server', icon: Shield }] : []),
   ];
 
-  const handleLogout = () => {
-    void logout()
-      .then(() => showToast('info', 'Berhasil keluar dari akun'))
-      .catch(() => showToast('error', 'Gagal keluar dari akun. Periksa koneksi lalu coba lagi.'));
+  const requestLogout = () => {
+    setLogoutError('');
+    setLogoutOpen(true);
+  };
+
+  const confirmLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    setLogoutError('');
+    try {
+      await logout();
+      setLogoutOpen(false);
+      showToast('info', 'Berhasil keluar dari akun');
+    } catch {
+      setLogoutError('Gagal keluar dari akun. Periksa koneksi, lalu coba lagi.');
+    } finally {
+      setLoggingOut(false);
+    }
   };
 
   const renderAccountChip = (stretch = false) => (
@@ -137,7 +155,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             </button>
             <button
               type="button"
-              onClick={handleLogout}
+              onClick={requestLogout}
+              aria-haspopup="dialog"
               aria-label="Keluar dari akun"
               title="Keluar"
               className="rail-icon"
@@ -170,7 +189,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           {renderAccountChip()}
           <button
             type="button"
-            onClick={handleLogout}
+            onClick={requestLogout}
+            aria-haspopup="dialog"
             aria-label="Keluar dari akun"
             title="Keluar"
             className="rail-icon shrink-0"
@@ -306,6 +326,17 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <UploadQueueDrawer />
       {securityOpen && <AccountSecurityModal onClose={() => setSecurityOpen(false)} />}
+      {logoutOpen && (
+        <ConfirmDialog
+          title="Keluar dari akun?"
+          description={<>Sesi <strong>@{user.username}</strong> di browser ini akan berakhir. Unggahan yang belum selesai akan dihentikan.</>}
+          confirmLabel="Keluar"
+          busy={loggingOut}
+          error={logoutError}
+          onCancel={() => setLogoutOpen(false)}
+          onConfirm={() => void confirmLogout()}
+        />
+      )}
     </div>
   );
 }

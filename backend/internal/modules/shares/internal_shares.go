@@ -236,16 +236,20 @@ func (s *Service) CreateInternalShare(ctx context.Context, ownerID string, in Cr
 	}, nil
 }
 
-func (s *Service) DeleteInternalShare(ctx context.Context, actorUserID, shareID string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `
+func (s *Service) DeleteInternalShare(ctx context.Context, actorUserID, shareID string) (*InternalShareRecord, error) {
+	var rec InternalShareRecord
+	err := s.db.QueryRowContext(ctx, `
 		DELETE FROM user_shares
 		WHERE id = ? AND (owner_id = ? OR recipient_id = ?)
-	`, shareID, actorUserID, actorUserID)
-	if err != nil {
-		return false, err
+		RETURNING id, owner_id, node_id, (SELECT name FROM nodes WHERE nodes.id = user_shares.node_id)
+	`, shareID, actorUserID, actorUserID).Scan(&rec.ID, &rec.OwnerID, &rec.NodeID, &rec.NodeName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }
 
 func (s *Service) ListSharedWithMe(ctx context.Context, userID string) ([]SharedWithMeItem, error) {
@@ -284,13 +288,13 @@ func (s *Service) ListSharedWithMe(ctx context.Context, userID string) ([]Shared
 		}
 		item.Node.FolderCover = nodes.FinalizeFolderCover(cover, coverType, coverExt)
 		item.IsFamilyWide = fwInt == 1
-		item.Node.IsStarred = isStarredInt == 1
 		item.Node.HasThumbnail = item.Node.ThumbStatus == "READY"
 		item.Node.IsShared = true
 		if item.Node.Type == "FILE" {
 			item.Node.IsSafeStream = storage.IsSafeInlineStreamMime(item.Node.MimeType, item.Node.Extension)
 			item.Node.IsTextPreviewable = storage.IsTextPreviewable(item.Node.MimeType, item.Node.Extension)
 		}
+		item.Node = sanitizeSharedNode(item.Node, item.Node.ID, item.Node.Name, item.Node.RelPath)
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -403,65 +407,54 @@ func (s *Service) BrowseSharedWithMe(ctx context.Context, actorUserID, shareID, 
 		}
 		n.FolderCover = nodes.FinalizeFolderCover(cover, coverType, coverExt)
 		enrichSharedNode(&n, starredInt)
-		items = append(items, n)
+		items = append(items, sanitizeSharedNode(n, rootNode.ID, rootNode.Name, rootNode.RelPath))
 	}
 
+	safeRoot := sanitizeSharedNode(*rootNode, rootNode.ID, rootNode.Name, rootNode.RelPath)
+	safeCurr := sanitizeSharedNode(*currFolder, rootNode.ID, rootNode.Name, rootNode.RelPath)
 	return &SharedWithMeBrowseResult{
 		ShareID:          rec.ID,
 		Permission:       rec.Permission,
 		OwnerUsername:    ownerUname,
 		OwnerDisplayName: ownerDisplay,
-		RootNode:         *rootNode,
-		CurrentFolder:    *currFolder,
+		RootNode:         safeRoot,
+		CurrentFolder:    safeCurr,
 		Breadcrumbs:      crumbs,
 		Items:            items,
 	}, nil
 }
 
-func (s *Service) CreateSharedSubfolder(ctx context.Context, actorUserID, shareID, parentFolderID, name string) (*nodes.Node, error) {
-	rec, _, _, _, targetFolder, err := s.ResolveSharedWithMeTarget(ctx, actorUserID, shareID, parentFolderID)
-	if err != nil {
-		return nil, err
+// currentEditorPath runs under the same writer lock as the change it authorizes.
+func currentEditorPath(ctx context.Context, tx *sql.Tx, actor string, grant *InternalShareRecord, targetID string) (string, error) {
+	var rel string
+	err := tx.QueryRowContext(ctx, `
+		WITH RECURSIVE ancestors(id, parent_id) AS (
+			SELECT id, parent_id FROM nodes WHERE id = ? AND user_id = ? AND is_trashed = 0
+			UNION ALL
+			SELECT n.id, n.parent_id FROM nodes n JOIN ancestors a ON n.id = a.parent_id
+			WHERE n.user_id = ? AND n.is_trashed = 0
+		)
+		SELECT target.rel_path FROM nodes target, user_shares us
+		JOIN users owner ON owner.id = us.owner_id AND owner.is_active = 1
+		JOIN users actor ON actor.id = ? AND actor.is_active = 1
+		WHERE target.id = ? AND us.id = ? AND us.owner_id = ? AND us.permission = 'EDITOR'
+		  AND (us.recipient_id = actor.id OR us.is_family_wide = 1) AND us.node_id IN (SELECT id FROM ancestors)
+	`, targetID, grant.OwnerID, grant.OwnerID, actor, targetID, grant.ID, grant.OwnerID).Scan(&rel)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrInternalShareDenied
 	}
-	if rec.Permission != "EDITOR" {
-		return nil, ErrEditorRequired
-	}
-	if targetFolder.Type != "FOLDER" {
-		return nil, nodes.ErrNotAFolder
-	}
-	return s.nodesSvc.CreateFolder(ctx, rec.OwnerID, &targetFolder.ID, name)
+	return rel, err
 }
 
-func (s *Service) CreateSharedTextFile(ctx context.Context, actorUserID, shareID, parentFolderID, name, content string) (*nodes.Node, error) {
-	rec, _, _, _, targetFolder, err := s.ResolveSharedWithMeTarget(ctx, actorUserID, shareID, parentFolderID)
-	if err != nil {
-		return nil, err
+func editorWriteGuard(ctx context.Context, actor string, grant *InternalShareRecord, targetID string) nodes.WriteGuard {
+	return func(tx *sql.Tx) error {
+		_, err := currentEditorPath(ctx, tx, actor, grant, targetID)
+		return err
 	}
-	if rec.Permission != "EDITOR" {
-		return nil, ErrEditorRequired
-	}
-	if targetFolder.Type != "FOLDER" {
-		return nil, nodes.ErrNotAFolder
-	}
-	return s.nodesSvc.CreateTextFile(ctx, rec.OwnerID, &targetFolder.ID, name, content)
 }
 
-func (s *Service) UpdateSharedTextContent(ctx context.Context, actorUserID, shareID, targetNodeID, content string) (*nodes.Node, error) {
-	rec, _, _, _, targetNode, err := s.ResolveSharedWithMeTarget(ctx, actorUserID, shareID, targetNodeID)
-	if err != nil {
-		return nil, err
-	}
-	if rec.Permission != "EDITOR" {
-		return nil, ErrEditorRequired
-	}
-	if targetNode.Type != "FILE" {
-		return nil, errors.New("hanya file yang dapat diedit")
-	}
-	return s.nodesSvc.UpdateTextContent(ctx, rec.OwnerID, targetNode.ID, content)
-}
-
-func (s *Service) UploadSharedFile(ctx context.Context, actorUserID, shareID, parentFolderID, rawFileName string, body io.Reader, declaredSize int64) (*nodes.Node, string, error) {
-	rec, _, _, _, targetFolder, err := s.ResolveSharedWithMeTarget(ctx, actorUserID, shareID, parentFolderID)
+func (s *Service) CreateSharedSubfolder(ctx context.Context, actorUserID, shareID, parentFolderID, name string) (*nodes.Node, string, error) {
+	rec, _, _, rootNode, targetFolder, err := s.ResolveSharedWithMeTarget(ctx, actorUserID, shareID, parentFolderID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -471,21 +464,78 @@ func (s *Service) UploadSharedFile(ctx context.Context, actorUserID, shareID, pa
 	if targetFolder.Type != "FOLDER" {
 		return nil, "", nodes.ErrNotAFolder
 	}
+	created, err := s.nodesSvc.CreateFolderChecked(ctx, rec.OwnerID, &targetFolder.ID, name, editorWriteGuard(ctx, actorUserID, rec, targetFolder.ID))
+	if err != nil || created == nil {
+		return nil, "", err
+	}
+	safe := sanitizeSharedNode(*created, rootNode.ID, rootNode.Name, rootNode.RelPath)
+	return &safe, rec.OwnerID, nil
+}
 
-	cleanName, err := storage.SanitizeUploadSegment(rawFileName)
+func (s *Service) CreateSharedTextFile(ctx context.Context, actorUserID, shareID, parentFolderID, name, content string) (*nodes.Node, string, error) {
+	rec, _, _, rootNode, targetFolder, err := s.ResolveSharedWithMeTarget(ctx, actorUserID, shareID, parentFolderID)
 	if err != nil {
 		return nil, "", err
 	}
+	if rec.Permission != "EDITOR" {
+		return nil, "", ErrEditorRequired
+	}
+	if targetFolder.Type != "FOLDER" {
+		return nil, "", nodes.ErrNotAFolder
+	}
+	created, err := s.nodesSvc.CreateTextFileChecked(ctx, rec.OwnerID, &targetFolder.ID, name, content, editorWriteGuard(ctx, actorUserID, rec, targetFolder.ID))
+	if err != nil || created == nil {
+		return nil, "", err
+	}
+	safe := sanitizeSharedNode(*created, rootNode.ID, rootNode.Name, rootNode.RelPath)
+	return &safe, rec.OwnerID, nil
+}
+
+func (s *Service) UpdateSharedTextContent(ctx context.Context, actorUserID, shareID, targetNodeID, content string, expectedSHA256 *string) (*nodes.Node, string, error) {
+	rec, _, _, rootNode, targetNode, err := s.ResolveSharedWithMeTarget(ctx, actorUserID, shareID, targetNodeID)
+	if err != nil {
+		return nil, "", err
+	}
+	if rec.Permission != "EDITOR" {
+		return nil, "", ErrEditorRequired
+	}
+	if targetNode.Type != "FILE" {
+		return nil, "", errors.New("hanya file yang dapat diedit")
+	}
+	updated, err := s.nodesSvc.UpdateTextContentChecked(ctx, rec.OwnerID, targetNode.ID, content, expectedSHA256, editorWriteGuard(ctx, actorUserID, rec, targetNode.ID))
+	if err != nil || updated == nil {
+		return nil, "", err
+	}
+	safe := sanitizeSharedNode(*updated, rootNode.ID, rootNode.Name, rootNode.RelPath)
+	return &safe, rec.OwnerID, nil
+}
+
+func (s *Service) UploadSharedFile(ctx context.Context, actorUserID, shareID, parentFolderID, rawFileName string, body io.Reader, declaredSize int64) (*nodes.Node, string, string, error) {
+	rec, _, _, rootNode, targetFolder, err := s.ResolveSharedWithMeTarget(ctx, actorUserID, shareID, parentFolderID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if rec.Permission != "EDITOR" {
+		return nil, "", "", ErrEditorRequired
+	}
+	if targetFolder.Type != "FOLDER" {
+		return nil, "", "", nodes.ErrNotAFolder
+	}
+
+	cleanName, err := storage.SanitizeUploadSegment(rawFileName)
+	if err != nil {
+		return nil, "", "", err
+	}
 	if declaredSize > 0 {
 		if err := s.nodesSvc.CheckQuotaAvailable(ctx, rec.OwnerID, declaredSize); err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 	}
 
 	tmpPath := filepath.Join(s.cfg.UploadsDir(), "shared-"+id.NewUUID()+".part")
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
-		return nil, "", fmt.Errorf("create temp upload: %w", err)
+		return nil, "", "", fmt.Errorf("create temp upload: %w", err)
 	}
 	defer os.Remove(tmpPath)
 	buf := make([]byte, 128*1024)
@@ -495,61 +545,45 @@ func (s *Service) UploadSharedFile(ctx context.Context, actorUserID, shareID, pa
 	}
 	closeErr := out.Close()
 	if copyErr != nil {
-		return nil, "", copyErr
+		return nil, "", "", copyErr
 	}
 	if closeErr != nil {
-		return nil, "", closeErr
+		return nil, "", "", closeErr
 	}
 
 	realMime, ext := storage.DetectMimeAndExt(tmpPath, cleanName)
 	shaHex, err := storage.ComputeFileSHA256(tmpPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	var prepared *storage.PreparedDedup
 	if s.cfg.SmartDedupEnabled {
 		prepared, err = storage.PrepareDedup(ctx, s.db, s.cfg.DataDir, shaHex, written)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		defer prepared.Close()
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	defer tx.Rollback()
 	if err := nodes.ChargeQuota(ctx, tx, rec.OwnerID, written); err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	// The recipient, permission, target folder or its ancestry may change while bytes arrive.
-	var parentRel string
-	err = tx.QueryRowContext(ctx, `
-		WITH RECURSIVE ancestors(id, parent_id) AS (
-			SELECT id, parent_id FROM nodes WHERE id = ? AND user_id = ? AND type = 'FOLDER' AND is_trashed = 0
-			UNION ALL
-			SELECT n.id, n.parent_id FROM nodes n JOIN ancestors a ON n.id = a.parent_id
-			WHERE n.user_id = ? AND n.is_trashed = 0
-		)
-		SELECT target.rel_path FROM nodes target, user_shares us
-		JOIN users owner ON owner.id = us.owner_id AND owner.is_active = 1
-		WHERE target.id = ? AND us.id = ? AND us.owner_id = ? AND us.permission = 'EDITOR'
-		  AND (us.recipient_id = ? OR us.is_family_wide = 1) AND us.node_id IN (SELECT id FROM ancestors)
-	`, targetFolder.ID, rec.OwnerID, rec.OwnerID, targetFolder.ID, shareID, rec.OwnerID, actorUserID).Scan(&parentRel)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, "", ErrInternalShareDenied
-	}
+	parentRel, err := currentEditorPath(ctx, tx, actorUserID, rec, targetFolder.ID)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	finalName, err := nodes.FindUniqueSiblingName(ctx, tx, rec.OwnerID, &targetFolder.ID, cleanName, "")
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	finalRelPath := parentRel + "/" + finalName
 	dstDisk, err := storage.ResolveUserFile(s.cfg.DataDir, rec.OwnerID, finalRelPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	nodeID := id.NewUUID()
@@ -558,31 +592,53 @@ func (s *Service) UploadSharedFile(ctx context.Context, actorUserID, shareID, pa
 		VALUES (?, ?, ?, ?, 'FILE', ?, ?, ?, ?, ?, 'NONE', 0, ?, ?)
 	`, nodeID, rec.OwnerID, targetFolder.ID, finalName, finalRelPath, written, realMime, ext, shaHex, now, now)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	linked := false
 	if s.cfg.SmartDedupEnabled {
 		linked, err = storage.LinkVerifiedUpload(ctx, tx, s.cfg.DataDir, rec.OwnerID, finalRelPath, dstDisk, shaHex, written, prepared)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 	}
 	if !linked {
 		if err := storage.AtomicMove(tmpPath, dstDisk); err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		_ = os.Remove(dstDisk)
-		return nil, "", err
+		return nil, "", "", err
 	}
 
 	created, err := s.nodesSvc.GetActiveNode(ctx, rec.OwnerID, nodeID)
-	return created, rec.OwnerID, err
+	if err != nil || created == nil {
+		return created, "", rec.OwnerID, err
+	}
+	diskRelPath := created.RelPath
+	safe := sanitizeSharedNode(*created, rootNode.ID, rootNode.Name, rootNode.RelPath)
+	return &safe, diskRelPath, rec.OwnerID, nil
 }
 
-func enrichSharedNode(n *nodes.Node, starredInt int) {
-	n.IsStarred = starredInt == 1
+// sanitizeSharedNode strips the owner's private ancestor paths, private parent folder IDs, and personal star state.
+func sanitizeSharedNode(n nodes.Node, rootID, rootName, rootRelPath string) nodes.Node {
+	n.IsStarred = false
+	n.UserID = ""
+	if n.ID == rootID {
+		n.ParentID = nil
+		n.RelPath = rootName
+		return n
+	}
+	if rel, ok := strings.CutPrefix(n.RelPath, rootRelPath+"/"); ok {
+		n.RelPath = rootName + "/" + rel
+	} else {
+		n.RelPath = n.Name
+	}
+	return n
+}
+
+func enrichSharedNode(n *nodes.Node, _ int) {
+	n.IsStarred = false
 	n.HasThumbnail = n.ThumbStatus == "READY"
 	n.IsShared = true
 	if n.Type == "FILE" {

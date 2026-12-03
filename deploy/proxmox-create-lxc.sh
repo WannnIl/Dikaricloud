@@ -23,6 +23,7 @@ PORT="8080"
 ADMIN_USER="admin"
 ADMIN_EMAIL="admin@dikaricloud.local"
 ADMIN_PASS=""
+ADMIN_PASS_FILE=""
 TZ_NAME="Asia/Jakarta"
 UNATTENDED=0
 
@@ -66,12 +67,13 @@ Opsi Container Proxmox:
   --bridge <vmbr>            Bridge jaringan Proxmox (default: vmbr0)
   --ip <dhcp|CIDR>           IP container, mis. dhcp atau 192.168.1.50/24 (default: dhcp)
   --gw <gateway>             Gateway IPv4 (wajib jika --ip menggunakan CIDR statis)
-  --host-data-dir <path>     Path disk besar di Host Proxmox untuk di-bind-mount ke /mnt/dikaricloud-data
+  --host-data-dir <path>     Direktori khusus Dikaricloud di host untuk bind-mount ke /mnt/dikaricloud-data
 
 Opsi Aplikasi Dikaricloud:
   --port <port>              Port HTTP Dikaricloud (default: 8080)
   --admin-user <username>    Username admin awal (default: admin)
   --admin-email <email>      Email admin awal (default: admin@dikaricloud.local)
+  --admin-pass-file <path>   Baca password dari file privat di host
   --admin-pass <password>    Password admin awal (kosong = buat acak otomatis)
   --tz <timezone>            Zona waktu (default: Asia/Jakarta)
   -y, --unattended           Jalankan tanpa prompt interaktif
@@ -109,6 +111,7 @@ parse_args() {
       --port) PORT="$2"; shift 2 ;;
       --admin-user) ADMIN_USER="$2"; shift 2 ;;
       --admin-email) ADMIN_EMAIL="$2"; shift 2 ;;
+      --admin-pass-file) ADMIN_PASS_FILE="$2"; shift 2 ;;
       --admin-pass) ADMIN_PASS="$2"; shift 2 ;;
       --tz) TZ_NAME="$2"; shift 2 ;;
       -y|--unattended) UNATTENDED=1; shift ;;
@@ -238,6 +241,51 @@ ensure_debian_template() {
   TMPL_VOLUME="${TEMPLATE_STORAGE}:vztmpl/${tmpl_name}"
 }
 
+prepare_host_data_dir() {
+  local target normalized entry current owner
+  if [[ "$HOST_DATA_DIR" != /* || "$HOST_DATA_DIR" == *[,=:]* || "$HOST_DATA_DIR" =~ [[:cntrl:]] ]]; then
+    err "Gunakan path absolut direktori khusus Dikaricloud tanpa karakter pemisah mount."
+    return 1
+  fi
+  normalized="$(realpath -ms -- "$HOST_DATA_DIR")" || return 1
+  target="$(realpath -m -- "$HOST_DATA_DIR")" || return 1
+  if [[ "$target" != "$normalized" || "$target" == / || -L "$normalized" ]]; then
+    err "Path data harus direktori khusus Dikaricloud tanpa symlink."
+    return 1
+  fi
+  # Only the final directory may be new, and its parent must already exist.
+  if [[ ! -d "$(dirname -- "$target")" ]]; then
+    err "Direktori induk data belum tersedia. Periksa mount disk host."
+    return 1
+  fi
+  if [[ ! -e "$target" ]]; then
+    mkdir -m 0750 -- "$target" || return 1
+    chown --no-dereference 101000:101000 -- "$target" || return 1
+  else
+    if [[ ! -d "$target" ]]; then
+      err "Path data harus berupa direktori."
+      return 1
+    fi
+    owner="$(stat -c '%u:%g' -- "$target")" || return 1
+    current="$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" || return 1
+    if [[ "$owner" != "101000:101000" || ( -n "$current" && ! -d "$target/users" ) ]]; then
+      err "Gunakan direktori baru atau penyimpanan khusus Dikaricloud dengan UID:GID 101000:101000."
+      return 1
+    fi
+    for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
+      [[ -e "$entry" || -L "$entry" ]] || continue
+      case "${entry##*/}" in
+        users|uploads|thumbs|backups)
+          if [[ -d "$entry" && ! -L "$entry" ]]; then continue; fi
+          ;;
+      esac
+      err "Direktori data memuat entri di luar struktur penyimpanan Dikaricloud."
+      return 1
+    done
+  fi
+  HOST_DATA_DIR="$target"
+}
+
 main() {
   parse_args "$@"
   require_proxmox_host
@@ -269,6 +317,9 @@ main() {
     exit 1
   fi
 
+  if [ -n "$HOST_DATA_DIR" ]; then
+    prepare_host_data_dir || exit 1
+  fi
   ensure_debian_template
 
   local net_spec
@@ -293,9 +344,6 @@ main() {
 
   if [ -n "$HOST_DATA_DIR" ]; then
     info "Menyiapkan bind-mount storage Host Proxmox '${HOST_DATA_DIR}' -> '/mnt/dikaricloud-data' (UID 101000:101000)..."
-    mkdir -p "$HOST_DATA_DIR"
-    chown -R 101000:101000 "$HOST_DATA_DIR"
-    chmod 750 "$HOST_DATA_DIR"
     pct set "$CTID" -mp0 "${HOST_DATA_DIR},mp=/mnt/dikaricloud-data,backup=0"
   fi
 
@@ -322,14 +370,24 @@ main() {
       --exclude='frontend/node_modules' \
       --exclude='frontend/dist' \
       --exclude='backend/var' \
+      --exclude='./config' \
+      --exclude='./var' \
+      --exclude='.app_secret' \
+      --exclude='initial_admin_password.txt' \
+      --exclude='initial_admin_credentials.txt' \
+      --exclude='.initial-admin-password-*' \
       --exclude='.env' \
       -cf - -C "$REPO_DIR" . | pct exec "$CTID" -- tar -xf - -C /opt/dikaricloud
 
   info "Menjalankan installer Dikaricloud di dalam LXC ${CTID} (mode=${MODE})..."
+  local ct_ip
+  ct_ip="$(pct exec "$CTID" -- hostname -I | awk '{print $1}')"
+  if [ -z "$ct_ip" ]; then err "Alamat LAN kontainer belum tersedia."; exit 1; fi
   local install_cmd=(
     bash /opt/dikaricloud/deploy/install.sh
     --unattended
     --mode "$MODE"
+    --bind-ip "$ct_ip"
     --port "$PORT"
     --install-dir /opt/dikaricloud
     --config-dir /opt/dikaricloud/config
@@ -338,14 +396,13 @@ main() {
     --admin-email "$ADMIN_EMAIL"
     --tz "$TZ_NAME"
   )
-  if [ -n "$ADMIN_PASS" ]; then
-    install_cmd+=(--admin-pass "$ADMIN_PASS")
+  if [ -n "$ADMIN_PASS_FILE" ]; then
+    pct exec "$CTID" -- "${install_cmd[@]}" --admin-pass-file /dev/stdin < "$ADMIN_PASS_FILE"
+  elif [ -n "$ADMIN_PASS" ]; then
+    printf '%s\n' "$ADMIN_PASS" | pct exec "$CTID" -- "${install_cmd[@]}" --admin-pass-file /dev/stdin
+  else
+    pct exec "$CTID" -- "${install_cmd[@]}"
   fi
-
-  pct exec "$CTID" -- "${install_cmd[@]}"
-
-  local ct_ip
-  ct_ip="$(pct exec "$CTID" -- hostname -I 2>/dev/null | awk '{print $1}' || true)"
 
   echo ""
   echo "${C_GREEN}${C_BOLD}================================================================${C_RESET}"

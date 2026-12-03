@@ -13,9 +13,16 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 )
 
 func (c *client) download(ctx context.Context, d *disk, rel string, n node, expected string) error {
+	return c.downloadWithIdleTimeout(ctx, d, rel, n, expected, 2*time.Minute)
+}
+
+func (c *client) downloadWithIdleTimeout(ctx context.Context, d *disk, rel string, n node, expected string, timeout time.Duration) error {
+	ctx, stop := withDownloadIdleTimeout(ctx, timeout)
+	defer stop()
 	temp := randomName("download-")
 	f, err := d.r.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -29,7 +36,7 @@ func (c *client) download(ctx context.Context, d *disk, rel string, n node, expe
 	}
 	defer res.Body.Close()
 	h := sha256.New()
-	written, err := io.CopyN(io.MultiWriter(f, h), res.Body, n.SizeBytes)
+	written, err := io.CopyN(io.MultiWriter(f, h), &streamProgressReader{ctx: ctx, reader: res.Body, total: n.SizeBytes}, n.SizeBytes)
 	if err != nil {
 		return err
 	}
@@ -50,11 +57,15 @@ func syncPass(ctx context.Context, c *client, d *disk, s *state) error {
 	if err != nil {
 		return err
 	}
-	local, err := d.scan()
+	gaps := scanGaps{paths: map[string]bool{}}
+	local, err := scanMirrorFiles(d.r.FS(), &gaps)
 	if err != nil {
 		return err
 	}
 	names := map[string]bool{}
+	for rel := range gaps.paths {
+		names[rel] = true
+	}
 	for rel := range remote {
 		names[rel] = true
 	}
@@ -96,14 +107,14 @@ func syncPass(ctx context.Context, c *client, d *disk, s *state) error {
 	dirty := false
 	// Process parents before children. Descendants of a missing or conflicting
 	// directory remain untouched until the user resolves the directory itself.
-	blocked := map[string]bool{}
-	var firstErr error
+	blocked := gaps.paths
+	firstErr := gaps.first
 	for _, rel := range ordered {
 		if ctx.Err() != nil {
 			firstErr = ctx.Err()
 			break
 		}
-		if blocked[path.Dir(rel)] {
+		if blocked[rel] || blocked[path.Dir(rel)] {
 			blocked[rel] = true
 			continue
 		}

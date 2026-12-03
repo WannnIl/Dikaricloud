@@ -95,4 +95,42 @@ func TestSyncConditionalPublishAndManifest(t *testing.T) {
 	if last["nextCursor"] != "" || len(tail) != 1 || tail[0].(map[string]any)["id"] == cursor {
 		t.Fatalf("invalid cursor page %v", last)
 	}
+
+	// A PC can replace a revision even when its family quota is full.
+	if _, err := app.DB.Exec("UPDATE users SET quota_bytes=used_bytes WHERE username='admin'"); err != nil {
+		t.Fatal(err)
+	}
+	guard := map[string]string{"expectedPath": next["expectedPath"], "expectedNodeId": id, "expectedSha256": next["sha256"], "sha256": digest("new")}
+	request := map[string]any{"parentId": folder, "fileName": "draft.txt", "totalSize": len("replacement"), "resume": false}
+	check("POST", "/uploads/init", request, 507)
+	request["replacement"] = guard
+	guard["expectedSha256"] = digest("stale")
+	check("POST", "/uploads/init", request, 409)
+	guard["expectedSha256"] = next["sha256"]
+	session := check("POST", "/uploads/init", request, 201)["uploadId"].(string)
+	check("POST", "/uploads/"+session+"/complete", nil, 409)
+	check("DELETE", "/uploads/"+session, nil, 200)
+	request["totalSize"] = len("replacement") + 1
+	check("POST", "/uploads/init", request, 507)
+	request["totalSize"] = len("new")
+	session = check("POST", "/uploads/init", request, 201)["uploadId"].(string)
+	chunk, err := http.NewRequest("PUT", base+"/uploads/"+session+"/chunks/0", strings.NewReader("new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk.Header.Set("X-Requested-With", "XMLHttpRequest")
+	resp, err := client.Do(chunk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("replacement chunk status %d", resp.StatusCode)
+	}
+	guard["expectedSha256"] = digest("changed")
+	check("POST", "/uploads/"+session+"/sync-complete", guard, 409)
+	guard["expectedSha256"] = next["sha256"]
+	if got := check("POST", "/uploads/"+session+"/sync-complete", guard, 201); got["id"] != id || got["sizeBytes"] != float64(len("new")) || got["sha256"] != digest("new") {
+		t.Fatalf("shrinking at full quota failed: %v", got)
+	}
 }

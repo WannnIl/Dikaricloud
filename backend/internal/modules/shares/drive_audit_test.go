@@ -146,7 +146,7 @@ func TestSharedUploadRechecksEditorAtCommit(t *testing.T) {
 	reader, writer := io.Pipe()
 	result := make(chan error, 1)
 	go func() {
-		_, _, err := s.UploadSharedFile(ctx, "recipient", grant.ID, root.ID, "catatan.txt", reader, 3)
+		_, _, _, err := s.UploadSharedFile(ctx, "recipient", grant.ID, root.ID, "catatan.txt", reader, 3)
 		reader.CloseWithError(err)
 		result <- err
 	}()

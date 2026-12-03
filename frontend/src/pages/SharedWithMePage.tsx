@@ -1,5 +1,5 @@
 import { CollectionHeading, CollectionEmpty } from '../components/layout/CollectionLayout';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   ChevronRight,
@@ -15,6 +15,10 @@ import { ApiRequestError, sharedWithMeApi } from '../api/client';
 import { DriveDialog } from '../components/drive/DriveDialog';
 import { FileVisual, type FileVisualSource } from '../components/drive/FileVisual';
 import { PreviewModal } from '../components/preview/PreviewModal';
+import { useAuth } from '../contexts/AuthContext';
+import { useToast } from '../contexts/ToastContext';
+import type { DriveNode, SharedWithMeBrowseResult, SharedWithMeItem } from '../types/api';
+import { formatBytes, formatShortDate, getSharedOpenLabel } from '../utils/format';
 
 function sharedVisualSource(shareId: string): FileVisualSource {
   return {
@@ -23,10 +27,26 @@ function sharedVisualSource(shareId: string): FileVisualSource {
     fetchPreviewText: (id, options) => sharedWithMeApi.fetchPreviewText(shareId, id, options),
   };
 }
-import { useAuth } from '../contexts/AuthContext';
-import { useToast } from '../contexts/ToastContext';
-import type { DriveNode, SharedWithMeBrowseResult, SharedWithMeItem } from '../types/api';
-import { formatBytes, formatShortDate } from '../utils/format';
+
+function SharedItemOpener({
+  node, className, labelClassName, onClick, children,
+}: {
+  node: DriveNode;
+  className: string;
+  labelClassName?: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  const label = getSharedOpenLabel(node);
+  if (!label) return <div className={className}>{children}</div>;
+  return (
+    <button type="button" className={`${className} hover:text-[var(--accent-text)]`}
+      aria-label={`${label} ${node.name}`} onClick={onClick}>
+      {children}
+      {labelClassName && <span className={labelClassName}>{label}</span>}
+    </button>
+  );
+}
 
 export function SharedWithMePage() {
   const [params] = useSearchParams();
@@ -109,11 +129,11 @@ function SharedFolderView() {
   };
 
   const rootFiles = useMemo(
-    () => rootItems.filter((it) => it.node.type === 'FILE'),
+    () => rootItems.filter((it) => it.node.type === 'FILE' && getSharedOpenLabel(it.node)),
     [rootItems]
   );
   const browseFiles = useMemo(
-    () => (browseData?.items || []).filter((it) => it.type === 'FILE'),
+    () => (browseData?.items || []).filter((it) => it.type === 'FILE' && getSharedOpenLabel(it)),
     [browseData]
   );
   const activeFiles = activeShareId ? browseFiles : rootFiles.map((it) => it.node);
@@ -121,6 +141,13 @@ function SharedFolderView() {
     () => (previewTarget ? activeFiles.findIndex((f) => f.id === previewTarget.node.id) : -1),
     [activeFiles, previewTarget]
   );
+
+  const openNode = (shareId: string, permission: 'VIEWER' | 'EDITOR', node: DriveNode) => {
+    if (node.type === 'FOLDER') setSearchParams({ share: shareId, folder: node.id });
+    else setPreviewTarget({ shareId, permission, node });
+  };
+
+  const actionLabelClass = 'shrink-0 text-xs font-medium text-[var(--accent-text)]';
 
   const handleCreateSubfolder = async (e: FormEvent) => {
     e.preventDefault();
@@ -322,16 +349,14 @@ function SharedFolderView() {
           <ul className="shared-grid">
             {rootItems.map(it => (
               <li key={it.shareId} className="shared-tile">
-                <button type="button" className="shared-open" aria-label={'Buka ' + it.node.name}
-                  onClick={() => {
-                    if (it.node.type === 'FOLDER') setSearchParams({ share: it.shareId, folder: it.node.id });
-                    else setPreviewTarget({ shareId: it.shareId, permission: it.permission, node: it.node });
-                  }}>
+                <SharedItemOpener node={it.node} className="shared-open"
+                  labelClassName={`block px-3 ${actionLabelClass}`}
+                  onClick={() => openNode(it.shareId, it.permission, it.node)}>
                   <span className="drive-thumbnail flex h-24 w-full items-center justify-center overflow-hidden sm:h-28">
                     <FileVisual node={it.node} thumbnails source={sharedVisualSource(it.shareId)} large />
                   </span>
                   <span className="block truncate px-3 pt-3 text-sm font-semibold" title={it.node.name}>{it.node.name}</span>
-                </button>
+                </SharedItemOpener>
                 <div className="shared-meta">
                   <span className="truncate" title={it.ownerUsername}>@{it.ownerUsername}</span>
                   <span>{it.node.type === 'FOLDER' ? 'Folder' : formatBytes(it.node.sizeBytes)}</span>
@@ -361,22 +386,20 @@ function SharedFolderView() {
                 {rootItems.map((it) => (
                   <tr key={it.shareId} className="hover:bg-[var(--paper)]">
                     <td className="px-4 py-2.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (it.node.type === 'FOLDER') setSearchParams({ share: it.shareId, folder: it.node.id });
-                          else setPreviewTarget({ shareId: it.shareId, permission: it.permission, node: it.node });
-                        }}
-                        className="flex items-center gap-2.5 text-left group"
+                      <SharedItemOpener
+                        node={it.node}
+                        onClick={() => openNode(it.shareId, it.permission, it.node)}
+                        className="flex w-full items-center gap-2.5 text-left"
+                        labelClassName={`ml-auto ${actionLabelClass}`}
                       >
                         <FileVisual node={it.node} thumbnails source={sharedVisualSource(it.shareId)} />
                         <span className="min-w-0">
-                          <span className="block truncate text-sm font-semibold group-hover:text-[var(--accent-text)]" title={it.node.name}>{it.node.name}</span>
+                          <span className="block break-all text-sm font-semibold" title={it.node.name}>{it.node.name}</span>
                           <span className="block text-[11px] text-[var(--muted)] sm:hidden">
                             @{it.ownerUsername} · {it.permission === 'EDITOR' ? 'Editor' : 'Lihat dan unduh'}
                           </span>
                         </span>
-                      </button>
+                      </SharedItemOpener>
                     </td>
                     <td className="px-4 py-2.5 text-[var(--muted)] hidden sm:table-cell">
                       @{it.ownerUsername} · {it.permission === 'EDITOR' ? 'Editor' : 'Lihat & unduh'}
@@ -410,36 +433,21 @@ function SharedFolderView() {
               key={n.id}
               className="drive-tile group relative rounded-xl border border-[var(--rule)] hover:border-[var(--border-strong)] transition-all overflow-hidden bg-[var(--surface)]"
             >
-              <button
-                type="button"
-                onClick={() => {
-                  if (n.type === 'FOLDER') {
-                    setSearchParams({ share: browseData.shareId, folder: n.id });
-                  } else {
-                    setPreviewTarget({ shareId: browseData.shareId, permission: browseData.permission, node: n });
-                  }
-                }}
-                aria-label={`Buka ${n.name}`}
+              <SharedItemOpener node={n}
+                onClick={() => openNode(browseData.shareId, browseData.permission, n)}
                 className="drive-thumbnail h-28 w-full flex items-center justify-center overflow-hidden bg-[var(--paper)] border-b border-[var(--rule)]"
               >
                 <FileVisual node={n} thumbnails source={sharedVisualSource(browseData.shareId)} large />
-              </button>
+              </SharedItemOpener>
 
               <div className="p-3 flex flex-col gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (n.type === 'FOLDER') {
-                      setSearchParams({ share: browseData.shareId, folder: n.id });
-                    } else {
-                      setPreviewTarget({ shareId: browseData.shareId, permission: browseData.permission, node: n });
-                    }
-                  }}
-                  className="text-left text-sm font-semibold truncate hover:text-[var(--accent-text)]"
-                  title={n.name}
+                <SharedItemOpener node={n}
+                  onClick={() => openNode(browseData.shareId, browseData.permission, n)}
+                  className="flex w-full items-center justify-between gap-2 text-left text-sm font-semibold"
+                  labelClassName={actionLabelClass}
                 >
-                  {n.name}
-                </button>
+                  <span className="truncate" title={n.name}>{n.name}</span>
+                </SharedItemOpener>
                 <div className="flex items-center justify-between text-[11px] tabular-nums text-[var(--muted)]">
                   <span>{n.type === 'FOLDER' ? 'Folder' : formatBytes(n.sizeBytes)}</span>
                   <span>{formatShortDate(n.updatedAt)}</span>
@@ -475,22 +483,14 @@ function SharedFolderView() {
               {(browseData?.items || []).map((n) => (
                 <tr key={n.id} className="hover:bg-[var(--paper)]">
                   <td className="px-4 py-2.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (n.type === 'FOLDER') {
-                          setSearchParams({ share: browseData!.shareId, folder: n.id });
-                        } else {
-                          setPreviewTarget({ shareId: browseData!.shareId, permission: browseData!.permission, node: n });
-                        }
-                      }}
-                      className="flex items-center gap-2.5 text-left group"
+                    <SharedItemOpener node={n}
+                      onClick={() => openNode(browseData!.shareId, browseData!.permission, n)}
+                      className="flex w-full items-center gap-2.5 text-left"
+                      labelClassName={`ml-auto ${actionLabelClass}`}
                     >
                       <FileVisual node={n} thumbnails source={sharedVisualSource(browseData!.shareId)} />
-                      <span className="min-w-0 break-all text-sm font-semibold group-hover:text-[var(--accent-text)]">
-                        {n.name}
-                      </span>
-                    </button>
+                      <span className="min-w-0 break-all text-sm font-semibold">{n.name}</span>
+                    </SharedItemOpener>
                   </td>
                   <td className="px-4 py-2.5 text-[var(--muted)] tabular-nums hidden sm:table-cell">
                     {n.type === 'FOLDER' ? '—' : formatBytes(n.sizeBytes)}
@@ -586,11 +586,12 @@ function SharedFolderView() {
         }
         onSaveText={
           previewTarget && previewTarget.permission === 'EDITOR'
-            ? async (newContent) => {
+            ? async (newContent, expectedSha256) => {
                 const updated = await sharedWithMeApi.updateContent(
                   previewTarget.shareId,
                   previewTarget.node.id,
-                  newContent
+                  newContent,
+                  expectedSha256
                 );
                 setPreviewTarget({ ...previewTarget, node: updated });
                 showToast('success', 'Perubahan disimpan ke folder bersama');
@@ -598,6 +599,7 @@ function SharedFolderView() {
                 if (activeShareId) {
                   await loadBrowse(activeShareId, activeFolderId);
                 }
+                return updated.sha256;
               }
             : undefined
         }

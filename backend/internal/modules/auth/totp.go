@@ -38,22 +38,32 @@ func BuildOTPAuthURL(username, secret string) string {
 }
 
 func VerifyTOTP(secret, code string, now time.Time) bool {
+	_, ok := VerifyTOTPStep(secret, code, now, 0)
+	return ok
+}
+
+// VerifyTOTPStep validates a 6-digit TOTP code and rejects any time-step <= lastUsedStep (RFC 6238 §5.2).
+func VerifyTOTPStep(secret, code string, now time.Time, lastUsedStep int64) (int64, bool) {
 	cleanCode := strings.ReplaceAll(strings.TrimSpace(code), " ", "")
 	if len(cleanCode) != 6 {
-		return false
+		return 0, false
 	}
 	key, err := totpBase32.DecodeString(strings.ToUpper(strings.TrimSpace(secret)))
 	if err != nil {
-		return false
+		return 0, false
 	}
 	counter := now.UTC().Unix() / 30
 	for _, delta := range []int64{-1, 0, 1} {
-		expected := computeHOTP(key, uint64(counter+delta))
+		step := counter + delta
+		if lastUsedStep > 0 && step <= lastUsedStep {
+			continue
+		}
+		expected := computeHOTP(key, uint64(step))
 		if hmac.Equal([]byte(cleanCode), []byte(expected)) {
-			return true
+			return step, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 // GenerateTOTPCode is useful for deterministic testing and verification.

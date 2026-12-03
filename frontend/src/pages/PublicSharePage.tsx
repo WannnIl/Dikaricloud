@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  BookOpen,
   ChevronRight,
   Download,
   Eye,
@@ -17,7 +18,7 @@ import { CollectionEmpty } from '../components/layout/CollectionLayout';
 import { PreviewModal } from '../components/preview/PreviewModal';
 import { useTheme } from '../contexts/ThemeContext';
 import type { PublicNodeItem, PublicShareContent } from '../types/api';
-import { formatBytes, formatDateTime, formatShortDate } from '../utils/format';
+import { formatBytes, formatDateTime, formatShortDate, getSharedOpenLabel } from '../utils/format';
 
 export function PublicSharePage() {
   const { token = '' } = useParams();
@@ -30,7 +31,8 @@ function PublicShareView({ token }: { token: string }) {
   const folderId = searchParams.get('folder') || null;
   const { resolved, cycleTheme } = useTheme();
 
-  const [content, setContent] = useState<PublicShareContent | null>(null);
+  const [result, setContent] = useState<PublicShareContent | null>(null);
+  const content = result?.requiresPassword === false ? result : null;
   const [loading, setLoading] = useState(true);
   const [fatalError, setFatalError] = useState<string | null>(null);
 
@@ -74,8 +76,10 @@ function PublicShareView({ token }: { token: string }) {
   };
 
   const allowDownload = content?.share.permission === 'ALLOW_DOWNLOAD';
+  const rootAction = content?.rootNode ? getSharedOpenLabel(content.rootNode) : null;
+  const RootActionIcon = rootAction === 'Putar' ? Play : rootAction === 'Baca' ? BookOpen : Eye;
   const fileItems = useMemo(
-    () => (content?.items || []).filter((i) => i.type === 'FILE'),
+    () => (content?.items || []).filter((i) => i.type === 'FILE' && getSharedOpenLabel(i)),
     [content?.items]
   );
   const previewIdx = useMemo(
@@ -123,14 +127,14 @@ function PublicShareView({ token }: { token: string }) {
               {folderId && <button type="button" onClick={() => setSearchParams({})} className="text-[var(--accent-text)] underline">Kembali ke tautan utama</button>}
             </div>
           </div>
-        ) : content?.requiresPassword ? (
+        ) : result?.requiresPassword ? (
           /* Password Gate */
           <div className="my-auto mx-auto w-full max-w-sm rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-6 sm:p-8 shadow-sm space-y-5">
             <div className="text-center space-y-2">
               <div className="w-11 h-11 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
                 <Lock className="w-5 h-5" />
               </div>
-              <h1 className="text-xl font-semibold leading-tight tracking-tight break-all">{content.share.name}</h1>
+              <h1 className="text-xl font-semibold leading-tight tracking-tight break-all">Tautan dilindungi kata sandi</h1>
               <p className="text-xs text-[var(--muted)]">Masukkan kata sandi untuk membuka tautan ini.</p>
             </div>
 
@@ -193,14 +197,14 @@ function PublicShareView({ token }: { token: string }) {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {(content.rootNode.isSafeStream || content.rootNode.isTextPreviewable) && (
+              {rootAction && (
                 <button
                   type="button"
                   onClick={() => setPreviewItem(content.rootNode!)}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
                 >
-                  <Play className="w-4 h-4 text-[var(--accent-text)]" />
-                  <span>Pratinjau</span>
+                  <RootActionIcon aria-hidden="true" className="w-4 h-4 text-[var(--accent-text)]" />
+                  <span>{rootAction}</span>
                 </button>
               )}
 
@@ -215,7 +219,8 @@ function PublicShareView({ token }: { token: string }) {
                 </a>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-medium">
-                  <Eye className="w-4 h-4" /> Hanya lihat · unduhan dinonaktifkan
+                  <Eye aria-hidden="true" className="w-4 h-4" />
+                  {rootAction ? 'Hanya lihat · unduhan dinonaktifkan' : 'Pratinjau dan unduhan tidak tersedia'}
                 </span>
               )}
             </div>
@@ -275,50 +280,62 @@ function PublicShareView({ token }: { token: string }) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                    {(content?.items || []).map((it) => (
-                      <tr key={it.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
-                        <td className="px-4 py-3">
-                          <button
-                            type="button"
-                            onClick={() => (it.type === 'FOLDER' ? navigateFolder(it.id) : setPreviewItem(it))}
-                            className="flex items-center gap-2.5 text-left group"
-                          >
-                            <FileTypeBadge type={it.type} mimeType={it.mimeType} extension={it.extension} />
-                            <span className="text-sm font-semibold group-hover:text-[var(--accent-text)] break-all">
-                              {it.name}
-                            </span>
-                          </button>
-                        </td>
-                        <td className="px-4 py-3 text-zinc-500 hidden sm:table-cell whitespace-nowrap">
-                          {it.type === 'FOLDER' ? '—' : formatBytes(it.sizeBytes)}
-                        </td>
-                        <td className="px-4 py-3 text-zinc-500 hidden md:table-cell whitespace-nowrap">
-                          {formatShortDate(it.updatedAt)}
-                        </td>
-                        <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            {it.type === 'FILE' && (
+                    {(content?.items || []).map((it) => {
+                      const label = getSharedOpenLabel(it);
+                      const open = () => (it.type === 'FOLDER' ? navigateFolder(it.id) : setPreviewItem(it));
+                      const name = <>
+                        <FileTypeBadge type={it.type} mimeType={it.mimeType} extension={it.extension} />
+                        <span className="break-all text-sm font-semibold">{it.name}</span>
+                      </>;
+                      return (
+                        <tr key={it.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
+                          <td className="px-4 py-3">
+                            {label ? (
                               <button
                                 type="button"
-                                onClick={() => setPreviewItem(it)}
-                                className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 hover:border-sky-500 font-medium"
+                                onClick={open}
+                                aria-label={`${label} ${it.name}`}
+                                className="flex items-center gap-2.5 text-left hover:text-[var(--accent-text)]"
                               >
-                                Lihat
+                                {name}
                               </button>
+                            ) : (
+                              <div className="flex items-center gap-2.5">{name}</div>
                             )}
-                            {allowDownload && (
-                              <a
-                                href={publicSharesApi.downloadUrl(token, it.id)}
-                                title="Unduh"
-                                className="p-1.5 rounded-md action-primary"
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                              </a>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td className="px-4 py-3 text-zinc-500 hidden sm:table-cell whitespace-nowrap">
+                            {it.type === 'FOLDER' ? '—' : formatBytes(it.sizeBytes)}
+                          </td>
+                          <td className="px-4 py-3 text-zinc-500 hidden md:table-cell whitespace-nowrap">
+                            {formatShortDate(it.updatedAt)}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              {label && (
+                                <button
+                                  type="button"
+                                  onClick={open}
+                                  aria-label={`${label} ${it.name}`}
+                                  className="inline-flex min-h-9 items-center rounded-md border border-[var(--rule)] px-2.5 font-medium hover:border-[var(--border-strong)]"
+                                >
+                                  {label}
+                                </button>
+                              )}
+                              {allowDownload && (
+                                <a
+                                  href={publicSharesApi.downloadUrl(token, it.id)}
+                                  aria-label={`Unduh ${it.name}`}
+                                  title="Unduh"
+                                  className="inline-grid size-9 place-items-center rounded-md action-primary"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </a>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

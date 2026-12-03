@@ -37,6 +37,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
   const [totpVerifyCode, setTotpVerifyCode] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [disablePwd, setDisablePwd] = useState('');
+  const [disableCode, setDisableCode] = useState('');
   const [copiedRecovery, setCopiedRecovery] = useState(false);
   const [savingTotp, setSavingTotp] = useState(false);
   const busy = savingPwd || savingTotp || revoking;
@@ -108,10 +109,12 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
     setSavingTotp(true);
     setFeedback(null);
     try {
-      await authApi.disable2FA(disablePwd);
+      await authApi.disable2FA(disablePwd, disableCode.trim());
       setDisablePwd('');
+      setDisableCode('');
       setRecoveryCodes(null);
       await refreshUser();
+      await loadSessions();
       notify(false, 'Autentikasi dua langkah dinonaktifkan.');
       showToast('success', 'Verifikasi dua langkah dinonaktifkan');
     } catch (err) {
@@ -350,8 +353,18 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                   required
                   value={disablePwd}
                   onChange={(e) => setDisablePwd(e.target.value)}
-                  placeholder="Masukkan kata sandi untuk menonaktifkan 2FA"
+                  placeholder="Kata sandi saat ini"
                   className="flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-1.5"
+                />
+                <input
+                  type="text"
+                  autoComplete="one-time-code"
+                  aria-label="Kode 2FA atau pemulihan untuk menonaktifkan autentikasi dua langkah"
+                  required
+                  value={disableCode}
+                  onChange={(e) => setDisableCode(e.target.value)}
+                  placeholder="Kode 6 digit / pemulihan"
+                  className="sm:w-44 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-1.5 font-mono"
                 />
                 <button
                   type="submit"

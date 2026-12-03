@@ -39,7 +39,7 @@ func SecurityHeadersAndCSRF(cfg SecurityConfig) func(http.Handler) http.Handler 
 				h.Set("Access-Control-Allow-Origin", origin)
 				h.Set("Access-Control-Allow-Credentials", "true")
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				h.Set("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-Chunk-SHA256, Authorization, X-Share-Grant")
+				h.Set("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-Dikaricloud-Client, X-Chunk-SHA256, Authorization, X-Share-Grant")
 				h.Set("Vary", "Origin")
 			}
 

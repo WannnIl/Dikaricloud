@@ -31,7 +31,6 @@ type publisher struct {
 	folders       map[string]destination
 	undo          []func()
 	jobs          []media.Job
-	replaced      string
 	linkedStaging []string
 }
 
@@ -72,9 +71,6 @@ func (p *publisher) commit() error {
 	p.undo = nil
 	for _, temp := range p.linkedStaging {
 		_ = os.Remove(temp)
-	}
-	if p.replaced != "" && p.s.thumbs != nil {
-		p.s.thumbs.DeleteThumb(p.replaced)
 	}
 	for _, job := range p.jobs {
 		if p.s.thumbs != nil {
@@ -199,7 +195,7 @@ func (p *publisher) publishNew(parent destination, desired string, file stagedFi
 	if err != nil {
 		return "", err
 	}
-	p.jobs = append(p.jobs, media.Job{NodeID: nodeID, UserID: p.userID, RelPath: rel, MimeType: file.mime, Ext: file.ext})
+	p.jobs = append(p.jobs, media.Job{NodeID: nodeID, UserID: p.userID, Revision: file.sha256, MimeType: file.mime, Ext: file.ext})
 	return nodeID, nil
 }
 
@@ -244,8 +240,7 @@ func (p *publisher) replaceExisting(parent destination, name string, file staged
 	if err != nil {
 		return "", "", err
 	}
-	p.replaced = nodeID
-	p.jobs = append(p.jobs, media.Job{NodeID: nodeID, UserID: p.userID, RelPath: rel, MimeType: file.mime, Ext: file.ext})
+	p.jobs = append(p.jobs, media.Job{NodeID: nodeID, UserID: p.userID, Revision: file.sha256, MimeType: file.mime, Ext: file.ext})
 	return nodeID, backup, nil
 }
 

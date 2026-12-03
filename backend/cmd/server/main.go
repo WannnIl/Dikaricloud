@@ -49,9 +49,10 @@ func main() {
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           app.Router(),
+		MaxHeaderBytes:    1 << 20, // 1 MiB header limit
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       5 * time.Minute,
-		WriteTimeout:      0, // Unlimited write duration for large HTTP 206 video streams & ZIP downloads
+		WriteTimeout:      0, // Per-chunk write deadlines enforced via http.ResponseController on long streams
 		IdleTimeout:       120 * time.Second,
 	}
 

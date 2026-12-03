@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"dikaricloud/backend/internal/media"
 	"dikaricloud/backend/internal/middleware"
 	"dikaricloud/backend/internal/modules/audit"
+	"dikaricloud/backend/internal/modules/auth"
 	"dikaricloud/backend/internal/modules/nodes"
 	"dikaricloud/backend/internal/pkg/response"
 	"dikaricloud/backend/internal/storage"
@@ -62,6 +64,9 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 
 	created, err := h.svc.CreateShare(r.Context(), u.ID, req)
 	if err != nil {
+		if auth.WritePasswordBusy(w, err) {
+			return
+		}
 		if errors.Is(err, nodes.ErrNodeNotFound) {
 			response.NotFound(w, err.Error())
 			return
@@ -100,6 +105,9 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := h.svc.UpdateShare(r.Context(), u.ID, shareID, req)
 	if err != nil {
+		if auth.WritePasswordBusy(w, err) {
+			return
+		}
 		if errors.Is(err, ErrShareNotFound) {
 			response.NotFound(w, err.Error())
 			return
@@ -123,6 +131,31 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	})
 
 	response.JSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) RevealPassword(w http.ResponseWriter, r *http.Request) {
+	u := middleware.CurrentUser(r)
+	shareID := chi.URLParam(r, "id")
+	w.Header().Set("Cache-Control", "private, no-store")
+	password, err := h.svc.RevealSharePassword(r.Context(), u.ID, shareID)
+	switch {
+	case errors.Is(err, ErrShareNotFound):
+		response.NotFound(w, err.Error())
+	case errors.Is(err, ErrSharePasswordUnavailable):
+		response.Conflict(w, "SHARE_PASSWORD_UNAVAILABLE", err.Error())
+	case err != nil:
+		response.InternalError(w)
+	default:
+		h.audit.Log(r.Context(), audit.Entry{
+			ActorUserID: &u.ID,
+			Action:      "SHARE_PASSWORD_REVEAL",
+			TargetType:  "SHARE",
+			TargetID:    shareID,
+			IPAddress:   middleware.ClientIP(r),
+			UserAgent:   r.UserAgent(),
+		})
+		response.JSON(w, http.StatusOK, map[string]string{"password": password})
+	}
 }
 
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
@@ -162,18 +195,9 @@ func (h *Handler) PublicGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !h.checkGuestUnlocked(r, rs) {
-		response.JSON(w, http.StatusOK, PublicShareContent{
-			RequiresPassword: true,
-			Share: PublicShareInfo{
-				Token:         rs.Token,
-				Name:          rs.RootNode.Name,
-				Type:          rs.RootNode.Type,
-				Permission:    rs.Permission,
-				HasPassword:   true,
-				ExpiresAt:     rs.ExpiresAt,
-				MaxDownloads:  rs.MaxDownloads,
-				DownloadCount: rs.DownloadCount,
-			},
+		response.JSON(w, http.StatusOK, map[string]any{
+			"requiresPassword": true,
+			"share":            map[string]bool{"hasPassword": true},
 		})
 		return
 	}
@@ -219,8 +243,11 @@ func (h *Handler) PublicUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	grant, exp, err := h.svc.VerifySharePasswordAndSign(rs, req.Password, guestShareTTL)
+	grant, exp, err := h.svc.VerifySharePasswordAndSign(r.Context(), rs, req.Password, guestShareTTL)
 	if err != nil {
+		if auth.WritePasswordBusy(w, err) {
+			return
+		}
 		h.audit.Log(r.Context(), audit.Entry{
 			Action:     "SHARE_AUTH_FAILED",
 			TargetType: "SHARE",
@@ -239,19 +266,56 @@ func (h *Handler) PublicUnlock(w http.ResponseWriter, r *http.Request) {
 		Expires:  exp,
 		MaxAge:   int(guestShareTTL.Seconds()),
 		HttpOnly: true,
-		Secure:   middleware.IsHTTPS(r),
+		Secure:   h.cfg.UseSecureCookie(middleware.IsHTTPS(r)),
 		SameSite: http.SameSiteLaxMode,
 	})
 
 	response.JSON(w, http.StatusOK, map[string]any{
 		"unlocked":  true,
-		"grant":     grant,
 		"expiresAt": exp.Format(time.RFC3339),
 	})
 }
 
+// Long media can seek throughout one paid transfer. Subsequent ranges never renew the grant.
+const transferTTL = 12 * time.Hour
+
+// A reservation covers later single, nonzero ranges of this version of this file.
+func continuationRange(r *http.Request, n *nodes.Node) bool {
+	if n.Type != "FILE" || (r.Header.Get("If-Range") != "" && (n.SHA256 == "" || r.Header.Get("If-Range") != `"`+n.SHA256+`"`)) {
+		return false
+	}
+	value, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes=")
+	if !ok || strings.Contains(value, ",") {
+		return false
+	}
+	first, last, ok := strings.Cut(value, "-")
+	offset, err := strconv.ParseUint(first, 10, 63)
+	if !ok || err != nil || offset == 0 || int64(offset) >= n.SizeBytes {
+		return false
+	}
+	if last == "" {
+		return true
+	}
+	end, err := strconv.ParseUint(last, 10, 63)
+	return err == nil && end >= offset
+}
+
+func (h *Handler) setTransferCookie(w http.ResponseWriter, r *http.Request, rs *ResolvedShare, target *nodes.Node, kind string) {
+	exp := time.Now().Add(transferTTL)
+	http.SetCookie(w, &http.Cookie{
+		Name:     "dikaricloud_st_" + target.ID,
+		Value:    h.svc.signGuestGrant(rs.ID, transferFingerprint(kind, target), exp),
+		Path:     r.URL.EscapedPath(),
+		Expires:  exp,
+		MaxAge:   int(transferTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   h.cfg.UseSecureCookie(middleware.IsHTTPS(r)),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 func (h *Handler) PublicStream(w http.ResponseWriter, r *http.Request) {
-	rs, targetNode, ok := h.resolveUnlockedTarget(w, r)
+	rs, targetNode, hasCont, ok := h.resolveUnlockedTarget(w, r, "stream")
 	if !ok {
 		return
 	}
@@ -259,11 +323,23 @@ func (h *Handler) PublicStream(w http.ResponseWriter, r *http.Request) {
 		response.BadRequest(w, "NOT_A_FILE", "Hanya file yang dapat di-stream.")
 		return
 	}
+	if !storage.IsSafeInlineStreamMime(targetNode.MimeType, targetNode.Extension) {
+		response.Error(w, http.StatusUnsupportedMediaType, "UNSAFE_INLINE_MEDIA",
+			"Tipe file ini diblokir dari render langsung demi mencegah Stored XSS. Gunakan pratinjau teks atau unduh file.", nil)
+		return
+	}
+	if rs.MaxDownloads > 0 && !hasCont {
+		if err := h.svc.reservePreviewTransfer(r.Context(), rs); err != nil {
+			h.writePublicErr(w, err)
+			return
+		}
+		h.setTransferCookie(w, r, rs, targetNode, "stream")
+	}
 	nodes.ServeSafeInlineStream(w, r, h.cfg.DataDir, rs.CreatorID, targetNode.RelPath, targetNode.Name, targetNode.MimeType, targetNode.Extension)
 }
 
 func (h *Handler) PublicPreviewText(w http.ResponseWriter, r *http.Request) {
-	rs, targetNode, ok := h.resolveUnlockedTarget(w, r)
+	rs, targetNode, _, ok := h.resolveUnlockedTarget(w, r, "")
 	if !ok {
 		return
 	}
@@ -271,11 +347,21 @@ func (h *Handler) PublicPreviewText(w http.ResponseWriter, r *http.Request) {
 		response.BadRequest(w, "NOT_A_FILE", "Hanya file yang dapat ditampilkan sebagai teks.")
 		return
 	}
+	if !storage.IsTextPreviewable(targetNode.MimeType, targetNode.Extension) {
+		response.Error(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TEXT_PREVIEW", "Format file ini tidak didukung untuk pratinjau teks.", nil)
+		return
+	}
+	if rs.MaxDownloads > 0 {
+		if err := h.svc.reservePreviewTransfer(r.Context(), rs); err != nil {
+			h.writePublicErr(w, err)
+			return
+		}
+	}
 	nodes.ServeSafePlainTextPreview(w, h.cfg.DataDir, rs.CreatorID, targetNode.RelPath)
 }
 
 func (h *Handler) PublicThumbnail(w http.ResponseWriter, r *http.Request) {
-	_, targetNode, ok := h.resolveUnlockedTarget(w, r)
+	rs, targetNode, _, ok := h.resolveUnlockedTarget(w, r, "")
 	if !ok {
 		return
 	}
@@ -283,7 +369,7 @@ func (h *Handler) PublicThumbnail(w http.ResponseWriter, r *http.Request) {
 		response.NotFound(w, "Thumbnail belum tersedia.")
 		return
 	}
-	thumbPath := h.thumbs.ThumbPath(targetNode.ID)
+	thumbPath := h.thumbs.ThumbPath(targetNode.ID, targetNode.SHA256)
 	f, err := os.Open(thumbPath)
 	if err != nil {
 		response.NotFound(w, "Thumbnail tidak ditemukan.")
@@ -299,12 +385,16 @@ func (h *Handler) PublicThumbnail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; sandbox")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	if rs.MaxDownloads > 0 {
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+	}
 	http.ServeContent(w, r, targetNode.ID+".jpg", stat.ModTime(), f)
 }
 
 func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
-	rs, targetNode, ok := h.resolveUnlockedTarget(w, r)
+	rs, targetNode, hasCont, ok := h.resolveUnlockedTarget(w, r, "download")
 	if !ok {
 		return
 	}
@@ -312,11 +402,6 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 		response.Forbidden(w, "SHARE_VIEW_ONLY", ErrShareViewOnly.Error())
 		return
 	}
-	if rs.MaxDownloads > 0 && rs.DownloadCount >= rs.MaxDownloads {
-		h.writePublicErr(w, ErrShareDownloadLimit)
-		return
-	}
-
 	diskPath, err := storage.ResolveUserFile(h.cfg.DataDir, rs.CreatorID, targetNode.RelPath)
 	if err != nil {
 		response.Forbidden(w, "PATH_DENIED", err.Error())
@@ -335,13 +420,35 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var releaseZip func()
+	var zipEntries []storage.ZipEntry
+	if targetNode.Type == "FOLDER" {
+		var slotErr error
+		releaseZip, slotErr = storage.AcquireZipSlot(r.Context())
+		if slotErr != nil {
+			response.Error(w, http.StatusServiceUnavailable, "ARCHIVE_BUSY", storage.ErrArchiveBusy.Error(), nil)
+			return
+		}
+		defer releaseZip()
+		zipEntries, err = h.svc.nodesSvc.ArchiveEntries(r.Context(), rs.CreatorID, []nodes.Node{*targetNode})
+		if err != nil {
+			h.writePublicErr(w, err)
+			return
+		}
+	}
+
 	rng := r.Header.Get("Range")
 	startsDownload := targetNode.Type == "FOLDER" || rng == "" || strings.HasPrefix(rng, "bytes=0-")
-	if err := h.svc.reserveDownload(r.Context(), rs, startsDownload); err != nil {
-		h.writePublicErr(w, err)
-		return
+	if !hasCont {
+		if err := h.svc.reserveDownload(r.Context(), rs, startsDownload); err != nil {
+			h.writePublicErr(w, err)
+			return
+		}
+		if targetNode.Type == "FILE" && rs.MaxDownloads > 0 {
+			h.setTransferCookie(w, r, rs, targetNode, "download")
+		}
 	}
-	if startsDownload || rs.MaxDownloads > 0 {
+	if !hasCont && (startsDownload || rs.MaxDownloads > 0) {
 		h.audit.Log(r.Context(), audit.Entry{
 			Action:     "SHARE_DOWNLOAD",
 			TargetType: "SHARE",
@@ -354,11 +461,7 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 
 	if targetNode.Type == "FOLDER" {
 		nodes.SetAttachmentHeaders(w, targetNode.Name+".zip", "application/zip")
-		_ = storage.StreamZip(r.Context(), w, []storage.ZipEntry{{
-			DiskPath:    diskPath,
-			ArchiveName: targetNode.Name,
-			IsDir:       true,
-		}})
+		_ = storage.StreamZip(r.Context(), w, zipEntries)
 		return
 	}
 
@@ -366,24 +469,42 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, targetNode.Name, stat.ModTime(), f)
 }
 
-func (h *Handler) resolveUnlockedTarget(w http.ResponseWriter, r *http.Request) (*ResolvedShare, *nodes.Node, bool) {
+func (h *Handler) resolveUnlockedTarget(w http.ResponseWriter, r *http.Request, kind string) (*ResolvedShare, *nodes.Node, bool, bool) {
 	token := chi.URLParam(r, "token")
-	rs, err := h.svc.ResolvePublicShare(r.Context(), token)
+	rng := r.Header.Get("Range")
+	initial := kind == "" || rng == "" || strings.HasPrefix(rng, "bytes=0-")
+	rs, err := h.svc.resolvePublicShare(r.Context(), token, initial)
 	if err != nil {
 		h.writePublicErr(w, err)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if !h.checkGuestUnlocked(r, rs) {
 		response.Forbidden(w, "SHARE_PASSWORD_REQUIRED", ErrShareAuthRequired.Error())
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	nodeID := r.URL.Query().Get("nodeId")
 	target, err := h.svc.ResolveTargetWithinShare(r.Context(), rs, nodeID)
 	if err != nil {
 		h.writePublicErr(w, err)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	return rs, target, true
+	hasCont := false
+	if rs.MaxDownloads > 0 {
+		w.Header().Set("Cache-Control", "private, no-store")
+		if !initial && continuationRange(r, target) {
+			if c, err := r.Cookie("dikaricloud_st_" + target.ID); err == nil {
+				hasCont = h.svc.validGrant(rs.ID, transferFingerprint(kind, target), c.Value)
+			}
+		}
+		if !hasCont && rs.DownloadCount >= rs.MaxDownloads {
+			h.writePublicErr(w, ErrShareDownloadLimit)
+			return nil, nil, false, false
+		}
+	}
+	if kind != "" && target.SHA256 != "" {
+		w.Header().Set("ETag", `"`+target.SHA256+`"`)
+	}
+	return rs, target, hasCont, true
 }
 
 func (h *Handler) checkGuestUnlocked(r *http.Request, rs *ResolvedShare) bool {

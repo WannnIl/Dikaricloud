@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Check, Copy, Eye, Globe, Link2, Lock, Pencil, Trash2, Users, X } from 'lucide-react';
+import { Check, Copy, Eye, EyeOff, Globe, Link2, Lock, Pencil, Trash2, Users, X } from 'lucide-react';
 import { ApiRequestError, sharesApi } from '../../api/client';
 import { useToast } from '../../contexts/ToastContext';
 import { DriveDialog } from '../drive/DriveDialog';
@@ -13,6 +13,7 @@ import type {
 } from '../../types/api';
 import { formatDateTime } from '../../utils/format';
 import { copyToClipboard } from '../../utils/clipboard';
+import { EditShareDialog } from './EditShareDialog';
 import { RevokeShareDialog, type RevokeTarget } from './RevokeShareDialog';
 
 interface ShareModalProps {
@@ -36,6 +37,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [revokeTarget, setRevokeTarget] = useState<RevokeTarget | null>(null);
+  const [editTarget, setEditTarget] = useState<ShareRecord | null>(null);
 
   // Internal family share state
   const [members, setMembers] = useState<FamilyMemberOption[]>([]);
@@ -46,6 +48,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
 
   const [permission, setPermission] = useState<SharePermission>('ALLOW_DOWNLOAD');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [expiryPreset, setExpiryPreset] = useState<'never' | '1d' | '7d' | '30d' | 'custom'>('never');
   const [customExpiry, setCustomExpiry] = useState('');
   const [maxDownloads, setMaxDownloads] = useState('0');
@@ -169,6 +172,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
 
     try {
       setPassword('');
+      setShowPassword(false);
       await loadShares();
       onChanged();
       await copyShareUrl(created, true);
@@ -177,19 +181,15 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
     }
   };
 
-  const handleTogglePermission = async (share: ShareRecord) => {
-    const nextPerm: SharePermission = share.permission === 'ALLOW_DOWNLOAD' ? 'VIEW_ONLY' : 'ALLOW_DOWNLOAD';
-    try {
-      await sharesApi.update(share.id, { permission: nextPerm });
-      showToast('success', nextPerm === 'VIEW_ONLY' ? 'Izin diubah menjadi hanya lihat' : 'Unduhan diizinkan');
-      await loadShares();
-    } catch {
-      notify('error', 'Gagal memperbarui izin tautan');
-    }
+  const onShareSaved = (updated: ShareRecord) => {
+    setExistingShares((list) => list.map((share) => share.id === updated.id ? updated : share));
+    setEditTarget(null);
+    notify('success', 'Perubahan tautan disimpan.');
+    onChanged();
   };
 
   return (
-    <DriveDialog titleId="share-form-title" width="max-w-lg" busy={submitting || submittingInternal || Boolean(revokeTarget)} onCancel={onClose}>
+    <DriveDialog titleId="share-form-title" width="max-w-lg" busy={submitting || submittingInternal || Boolean(revokeTarget || editTarget)} onCancel={onClose}>
       <div className="flex max-h-[calc(100dvh-2rem)] min-h-0 flex-col">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--rule)]">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -279,7 +279,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                           type="button"
                           onClick={() => setRevokeTarget({ kind: 'internal', share: is })}
                           aria-label="Cabut akses anggota"
-                          className="p-1.5 rounded text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                          className="inline-grid size-10 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -385,12 +385,17 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                           {copiedId === sh.id ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                           Salin
                         </button>
+                        <button type="button" onClick={() => setEditTarget(sh)} title="Edit tautan"
+                          aria-label={`Edit tautan untuk ${sh.nodeName}`}
+                          className="inline-grid size-10 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]">
+                          <Pencil aria-hidden className="size-4" />
+                        </button>
                         <button
                           type="button"
                           onClick={() => setRevokeTarget({ kind: 'public', share: sh })}
                           aria-label="Cabut tautan"
                           title="Cabut tautan"
-                          className="p-1.5 rounded text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                          className="inline-grid size-10 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -398,21 +403,14 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
                       <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleTogglePermission(sh)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 bg-[var(--paper)] text-[var(--ink)] hover:border-[var(--accent)]"
-                        >
+                        <span className="inline-flex items-center gap-1 font-medium">
                           {sh.permission === 'ALLOW_DOWNLOAD' ? (
-                            <>
-                              <Globe className="w-3 h-3 text-emerald-500" /> Boleh unduh
-                            </>
+                            <><Globe className="size-3 text-[var(--success)]" /> Boleh unduh</>
                           ) : (
-                            <>
-                              <Eye className="w-3 h-3 text-amber-500" /> Hanya lihat
-                            </>
+                            <><Eye className="size-3 text-[var(--warning)]" /> Hanya lihat</>
                           )}
-                        </button>
+                        </span>
+                        {!sh.isActive && <span>Nonaktif</span>}
                         {sh.hasPassword && (
                           <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
                             <Lock className="w-3 h-3" /> Kata sandi
@@ -468,15 +466,23 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
               <label htmlFor="share-password" className="block text-xs font-medium mb-1">
                 Kata sandi <span className="text-[var(--muted)] font-normal">(opsional, min. 8 karakter)</span>
               </label>
-              <input
-                id="share-password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                minLength={8}
-                placeholder="Kosongkan jika tanpa kata sandi"
-                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  id="share-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  minLength={8}
+                  placeholder="Kosongkan jika tanpa kata sandi"
+                  className="min-h-10 w-full rounded-lg border border-[var(--rule)] bg-[var(--paper)] px-3 py-2 text-sm"
+                />
+                <button type="button" onClick={() => setShowPassword(!showPassword)}
+                  aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                  className="inline-grid size-10 shrink-0 place-items-center rounded-lg border border-[var(--rule)] hover:bg-[var(--bg-subtle)]">
+                  {showPassword ? <EyeOff aria-hidden className="size-4" /> : <Eye aria-hidden className="size-4" />}
+                </button>
+              </div>
             </div>
 
             <div>
@@ -543,6 +549,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
           )}
         </div>
       </div>
+      {editTarget && <EditShareDialog key={editTarget.id} share={editTarget} onClose={() => setEditTarget(null)} onSaved={onShareSaved} />}
       {revokeTarget && <RevokeShareDialog target={revokeTarget} onCancel={() => setRevokeTarget(null)} onRevoked={() => {
         setRevokeTarget(null);
         notify('success', 'Akses berbagi dicabut.');

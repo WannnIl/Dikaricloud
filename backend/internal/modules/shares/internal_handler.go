@@ -81,10 +81,19 @@ func (h *Handler) DeleteInternal(w http.ResponseWriter, r *http.Request) {
 		response.InternalError(w)
 		return
 	}
-	if !deleted {
+	if deleted == nil {
 		response.NotFound(w, "Berbagi internal tidak ditemukan.")
 		return
 	}
+	h.audit.Log(r.Context(), audit.Entry{
+		ActorUserID: &u.ID,
+		Action:      "INTERNAL_SHARE_DELETE",
+		TargetType:  "USER_SHARE",
+		TargetID:    shareID,
+		IPAddress:   middleware.ClientIP(r),
+		UserAgent:   r.UserAgent(),
+		Metadata:    map[string]any{"shareId": shareID, "ownerId": deleted.OwnerID, "nodeId": deleted.NodeID, "nodeName": deleted.NodeName},
+	})
 	response.JSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
@@ -142,6 +151,10 @@ func (h *Handler) PreviewTextSharedWithMe(w http.ResponseWriter, r *http.Request
 		response.BadRequest(w, "NOT_A_FILE", "Hanya file yang dapat ditampilkan pratinjaunya.")
 		return
 	}
+	if !storage.IsTextPreviewable(target.MimeType, target.Extension) {
+		response.Error(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TEXT_PREVIEW", "Format file ini tidak didukung untuk pratinjau teks.", nil)
+		return
+	}
 	if r.URL.Query().Get("excerpt") == "1" {
 		nodes.ServeSafePlainTextExcerpt(w, h.cfg.DataDir, rec.OwnerID, target.RelPath)
 		return
@@ -162,7 +175,7 @@ func (h *Handler) ThumbnailSharedWithMe(w http.ResponseWriter, r *http.Request) 
 		response.NotFound(w, "Thumbnail belum tersedia.")
 		return
 	}
-	f, err := os.Open(h.thumbs.ThumbPath(target.ID))
+	f, err := os.Open(h.thumbs.ThumbPath(target.ID, target.SHA256))
 	if err != nil {
 		response.NotFound(w, "Thumbnail tidak ditemukan.")
 		return
@@ -180,6 +193,18 @@ func (h *Handler) ThumbnailSharedWithMe(w http.ResponseWriter, r *http.Request) 
 	http.ServeContent(w, r, target.ID+".jpg", stat.ModTime(), f)
 }
 
+func (h *Handler) logSharedNodeAction(r *http.Request, action, shareID, ownerID string, node *nodes.Node) {
+	h.audit.Log(r.Context(), audit.Entry{
+		ActorUserID: &middleware.CurrentUser(r).ID,
+		Action:      action,
+		TargetType:  "NODE",
+		TargetID:    node.ID,
+		IPAddress:   middleware.ClientIP(r),
+		UserAgent:   r.UserAgent(),
+		Metadata:    map[string]any{"shareId": shareID, "ownerId": ownerID, "nodeId": node.ID, "nodeName": node.Name, "targetType": node.Type, "sizeBytes": node.SizeBytes},
+	})
+}
+
 func (h *Handler) DownloadSharedWithMe(w http.ResponseWriter, r *http.Request) {
 	u := middleware.CurrentUser(r)
 	shareID := chi.URLParam(r, "shareId")
@@ -195,12 +220,20 @@ func (h *Handler) DownloadSharedWithMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target.Type == "FOLDER" {
+		releaseZip, slotErr := storage.AcquireZipSlot(r.Context())
+		if slotErr != nil {
+			response.Error(w, http.StatusServiceUnavailable, "ARCHIVE_BUSY", storage.ErrArchiveBusy.Error(), nil)
+			return
+		}
+		defer releaseZip()
+		entries, err := h.svc.nodesSvc.ArchiveEntries(r.Context(), rec.OwnerID, []nodes.Node{*target})
+		if err != nil {
+			h.writeInternalShareErr(w, err)
+			return
+		}
+		h.logSharedNodeAction(r, "INTERNAL_SHARE_DOWNLOAD", shareID, rec.OwnerID, target)
 		nodes.SetAttachmentHeaders(w, target.Name+".zip", "application/zip")
-		_ = storage.StreamZip(r.Context(), w, []storage.ZipEntry{{
-			DiskPath:    diskPath,
-			ArchiveName: target.Name,
-			IsDir:       true,
-		}})
+		_ = storage.StreamZip(r.Context(), w, entries)
 		return
 	}
 	f, err := os.Open(diskPath)
@@ -214,6 +247,7 @@ func (h *Handler) DownloadSharedWithMe(w http.ResponseWriter, r *http.Request) {
 		response.NotFound(w, "File fisik tidak ditemukan.")
 		return
 	}
+	h.logSharedNodeAction(r, "INTERNAL_SHARE_DOWNLOAD", shareID, rec.OwnerID, target)
 	nodes.SetAttachmentHeaders(w, target.Name, "application/octet-stream")
 	if target.SHA256 != "" {
 		w.Header().Set("ETag", `"`+target.SHA256+`"`)
@@ -222,8 +256,9 @@ func (h *Handler) DownloadSharedWithMe(w http.ResponseWriter, r *http.Request) {
 }
 
 type sharedContentReq struct {
-	NodeID  string `json:"nodeId"`
-	Content string `json:"content"`
+	NodeID         string  `json:"nodeId"`
+	Content        string  `json:"content"`
+	ExpectedSHA256 *string `json:"expectedSha256"`
 }
 
 func (h *Handler) UpdateContentSharedWithMe(w http.ResponseWriter, r *http.Request) {
@@ -234,11 +269,12 @@ func (h *Handler) UpdateContentSharedWithMe(w http.ResponseWriter, r *http.Reque
 		response.BadRequest(w, "INVALID_JSON", err.Error())
 		return
 	}
-	updated, err := h.svc.UpdateSharedTextContent(r.Context(), u.ID, shareID, req.NodeID, req.Content)
+	updated, ownerID, err := h.svc.UpdateSharedTextContent(r.Context(), u.ID, shareID, req.NodeID, req.Content, req.ExpectedSHA256)
 	if err != nil {
 		h.writeInternalShareErr(w, err)
 		return
 	}
+	h.logSharedNodeAction(r, "INTERNAL_SHARE_FILE_UPDATE", shareID, ownerID, updated)
 	response.JSON(w, http.StatusOK, updated)
 }
 
@@ -255,11 +291,12 @@ func (h *Handler) CreateFolderSharedWithMe(w http.ResponseWriter, r *http.Reques
 		response.BadRequest(w, "INVALID_JSON", err.Error())
 		return
 	}
-	created, err := h.svc.CreateSharedSubfolder(r.Context(), u.ID, shareID, req.ParentID, req.Name)
+	created, ownerID, err := h.svc.CreateSharedSubfolder(r.Context(), u.ID, shareID, req.ParentID, req.Name)
 	if err != nil {
 		h.writeInternalShareErr(w, err)
 		return
 	}
+	h.logSharedNodeAction(r, "INTERNAL_SHARE_FOLDER_CREATE", shareID, ownerID, created)
 	response.JSON(w, http.StatusCreated, created)
 }
 
@@ -277,11 +314,12 @@ func (h *Handler) CreateFileSharedWithMe(w http.ResponseWriter, r *http.Request)
 		response.BadRequest(w, "INVALID_JSON", err.Error())
 		return
 	}
-	created, err := h.svc.CreateSharedTextFile(r.Context(), u.ID, shareID, req.ParentID, req.Name, req.Content)
+	created, ownerID, err := h.svc.CreateSharedTextFile(r.Context(), u.ID, shareID, req.ParentID, req.Name, req.Content)
 	if err != nil {
 		h.writeInternalShareErr(w, err)
 		return
 	}
+	h.logSharedNodeAction(r, "INTERNAL_SHARE_FILE_CREATE", shareID, ownerID, created)
 	response.JSON(w, http.StatusCreated, created)
 }
 
@@ -322,7 +360,7 @@ func (h *Handler) UploadFileSharedWithMe(w http.ResponseWriter, r *http.Request)
 	defer file.Close()
 
 	parentID := strings.TrimSpace(r.FormValue("parentId"))
-	created, ownerID, err := h.svc.UploadSharedFile(r.Context(), u.ID, shareID, parentID, header.Filename, file, header.Size)
+	created, _, ownerID, err := h.svc.UploadSharedFile(r.Context(), u.ID, shareID, parentID, header.Filename, file, header.Size)
 	if err != nil {
 		h.writeInternalShareErr(w, err)
 		return
@@ -332,10 +370,13 @@ func (h *Handler) UploadFileSharedWithMe(w http.ResponseWriter, r *http.Request)
 		h.thumbs.Enqueue(media.Job{
 			NodeID:   created.ID,
 			UserID:   ownerID,
-			RelPath:  created.RelPath,
+			Revision: created.SHA256,
 			MimeType: created.MimeType,
 			Ext:      created.Extension,
 		})
+	}
+	if created != nil {
+		h.logSharedNodeAction(r, "INTERNAL_SHARE_UPLOAD", shareID, ownerID, created)
 	}
 	response.JSON(w, http.StatusCreated, created)
 }

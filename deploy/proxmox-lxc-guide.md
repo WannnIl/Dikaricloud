@@ -24,6 +24,8 @@ bash deploy/proxmox-create-lxc.sh -y \
   --host-data-dir /mnt/pve/storage-hdd/dikaricloud-data
 ```
 
+Gunakan path absolut khusus Dikaricloud tanpa symlink dan pastikan direktori induknya sudah tersedia di disk host. Provisioner memberi kepemilikan `101000:101000` hanya pada direktori baru. Direktori yang sudah ada harus memiliki kepemilikan tersebut dan mengikuti struktur penyimpanan Dikaricloud.
+
 ---
 
 ## Cara 2 — Skrip Installer Otomatis di Dalam LXC / VM (`deploy/install.sh`)
@@ -34,7 +36,7 @@ Jika kamu sudah memiliki LXC / VM Debian (11/12/13) atau Ubuntu (22.04/24.04), j
 # Wizard interaktif (bisa pilih Docker Compose atau Native Systemd ~20 MB RAM):
 sudo bash deploy/install.sh
 
-# Otomatis Docker Compose:
+# Otomatis Docker Compose (tambahkan --bind-ip 192.168.1.50 untuk akses via IP LAN LXC):
 sudo bash deploy/install.sh --unattended --mode docker --data-dir /mnt/dikaricloud-data
 
 # Otomatis Native Systemd (ultra-ringan tanpa Docker):
@@ -74,7 +76,7 @@ mkdir -p /mnt/pve/storage-hdd/dikaricloud-data
 # 2. PENTING untuk Unprivileged LXC:
 # Di Unprivileged LXC Proxmox, UID 0..65535 di dalam LXC dipetakan ke 100000..165535 di Host.
 # Karena container Dikaricloud berjalan dengan PUID=1000 & PGID=1000, maka di Host Proxmox pemiliknya adalah 101000:101000!
-chown -R 101000:101000 /mnt/pve/storage-hdd/dikaricloud-data
+chown 101000:101000 /mnt/pve/storage-hdd/dikaricloud-data
 chmod 750 /mnt/pve/storage-hdd/dikaricloud-data
 
 # 3. Pasang bind-mount ke LXC ID 105 (backup=0 pada mp0 opsional jika data disk besar di-backup terpisah)
@@ -147,8 +149,12 @@ mkdir -p /opt/dikaricloud/config /opt/dikaricloud/dist /mnt/dikaricloud-data
 # Salin isi `frontend/dist/*` ke /opt/dikaricloud/dist/
 # Salin `.env.example` menjadi `/opt/dikaricloud/.env`
 
-chown -R dikaricloud:dikaricloud /opt/dikaricloud /mnt/dikaricloud-data
-chmod +x /opt/dikaricloud/dikaricloud
+chown root:root /opt/dikaricloud /opt/dikaricloud/dikaricloud
+chown -R root:root /opt/dikaricloud/dist
+chmod 0755 /opt/dikaricloud /opt/dikaricloud/dikaricloud /opt/dikaricloud/dist
+chown root:dikaricloud /opt/dikaricloud/.env
+chmod 0640 /opt/dikaricloud/.env
+chown -R dikaricloud:dikaricloud /opt/dikaricloud/config /mnt/dikaricloud-data
 
 # 3. Aktifkan systemd service
 cp deploy/dikaricloud.service /etc/systemd/system/dikaricloud.service

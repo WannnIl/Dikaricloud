@@ -17,7 +17,7 @@ services:
       - DATA_DIR=/data
       - FRONTEND_DIST_DIR=/app/dist
     ports:
-      - "${HOST_PORT:-8080}:8080"
+      - "${BIND_IP:-127.0.0.1}:${HOST_PORT:-8080}:8080"
     volumes:
       # Database SQLite WAL disimpan terpisah (disarankan di SSD/NVMe cepat LXC)
       - "${HOST_CONFIG_PATH:-./var/config}:/config"
