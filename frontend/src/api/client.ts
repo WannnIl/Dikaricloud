@@ -135,10 +135,10 @@ export const authApi = {
   listSessions: () => apiFetch<SessionInfo[]>('/api/v1/auth/sessions'),
   revokeSession: (id: string) => apiFetch<{ revoked: boolean }>(`/api/v1/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setup2FA: () => apiFetch<{ secret: string; otpauthUrl: string }>('/api/v1/auth/2fa/setup', { method: 'POST', body: JSON.stringify({}) }),
-  enable2FA: (code: string) =>
+  enable2FA: (password: string, code: string) =>
     apiFetch<{ enabled: boolean; recoveryCodes: string[] }>('/api/v1/auth/2fa/enable', {
       method: 'POST',
-      body: JSON.stringify({ code }),
+      body: JSON.stringify({ password, code }),
     }),
   disable2FA: (password: string, code: string) =>
     apiFetch<{ disabled: boolean }>('/api/v1/auth/2fa/disable', {
@@ -174,7 +174,7 @@ export const nodesApi = {
     return requestRaw<NodeListResult>(`/api/v1/nodes${qs ? `?${qs}` : ''}`, { signal });
   },
   recent: (limit = 12) => apiFetch<DriveNode[]>(`/api/v1/nodes/recent?limit=${limit}`),
-  duplicates: () => apiFetch<{ groups: DuplicateGroup[]; totalWastedBytes: number }>('/api/v1/nodes/duplicates'),
+  duplicates: (signal: AbortSignal) => apiFetch<{ groups: DuplicateGroup[]; totalWastedBytes: number }>('/api/v1/nodes/duplicates', { signal }),
   createFolder: (parentId: string | null, name: string) =>
     apiFetch<DriveNode>('/api/v1/nodes/folders', {
       method: 'POST',
@@ -216,6 +216,17 @@ export const nodesApi = {
       body: JSON.stringify({ nodeIds }),
     }),
   downloadUrl: (id: string) => `/api/v1/nodes/${encodeURIComponent(id)}/download`,
+  trashDuplicates: async (duplicates: { id: string; keeperId: string; sha256: string }[]) => {
+    const total = { trashedCount: 0, skippedCount: 0 };
+    for (let start = 0; start < duplicates.length; start += 250) {
+      const result = await apiFetch<typeof total>('/api/v1/nodes/trash', {
+        method: 'POST', body: JSON.stringify({ duplicates: duplicates.slice(start, start + 250) }),
+      });
+      total.trashedCount += result.trashedCount;
+      total.skippedCount += result.skippedCount;
+    }
+    return total;
+  },
   archiveUrl: (ids: string[]) => `/api/v1/nodes/archive?ids=${encodeURIComponent(ids.join(','))}`,
   streamUrl: (id: string) => `/api/v1/nodes/${encodeURIComponent(id)}/stream`,
   thumbnailUrl: (id: string, updatedAt?: string) =>
@@ -338,8 +349,6 @@ export const trashApi = {
 
 export const sharesApi = {
   list: () => apiFetch<ShareRecord[]>('/api/v1/shares'),
-  revealPassword: (id: string, signal: AbortSignal) =>
-    apiFetch<{ password: string }>(`/api/v1/shares/${encodeURIComponent(id)}/password`, { cache: 'no-store', signal }),
   create: (payload: {
     nodeId: string;
     password?: string;

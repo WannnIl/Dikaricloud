@@ -83,13 +83,20 @@ var dangerousActiveExts = map[string]bool{
 }
 
 func DetectMimeAndExt(diskPath, fileName string) (mimeType, ext string) {
+	f, err := os.Open(diskPath)
+	if err != nil {
+		return DetectOpenFileMime(nil, fileName)
+	}
+	defer f.Close()
+	return DetectOpenFileMime(f, fileName)
+}
+
+func DetectOpenFileMime(f *os.File, fileName string) (mimeType, ext string) {
 	ext = strings.ToLower(filepath.Ext(fileName))
 	var sniffed string
-
-	if f, err := os.Open(diskPath); err == nil {
+	if f != nil {
 		var header [512]byte
-		n, _ := f.Read(header[:])
-		_ = f.Close()
+		n, _ := f.ReadAt(header[:], 0)
 		if n > 0 {
 			sniffed = stripMimeParams(http.DetectContentType(header[:n]))
 		}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"log"
 	"net/url"
 	"path/filepath"
 	"sort"
@@ -21,7 +22,8 @@ func Open(dbPath string) (*sql.DB, error) {
 	params := url.Values{}
 	params.Add("_pragma", "busy_timeout(10000)")
 	params.Add("_pragma", "journal_mode(WAL)")
-	params.Add("_pragma", "synchronous(NORMAL)")
+	// A committed catalog update must survive a power loss after the file has moved.
+	params.Add("_pragma", "synchronous(FULL)")
 	params.Add("_pragma", "foreign_keys(1)")
 	params.Add("_pragma", "temp_store(MEMORY)")
 	params.Add("_pragma", "cache_size(-20000)")
@@ -39,14 +41,16 @@ func Open(dbPath string) (*sql.DB, error) {
 	db.SetMaxIdleConns(4)
 	db.SetConnMaxLifetime(30 * time.Minute)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
+	pingCtx, cancelPing := context.WithTimeout(context.Background(), 10*time.Second)
+	err = db.PingContext(pingCtx)
+	cancelPing()
+	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
-	if err := Migrate(ctx, db); err != nil {
+	// An index build or table rewrite on a large database can outlast the ping deadline.
+	if err := Migrate(context.Background(), db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -76,6 +80,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	}
 	sort.Strings(names)
 
+	appliedMigration := false
 	for _, name := range names {
 		var exists int
 		if err := db.QueryRowContext(ctx, "SELECT COUNT(1) FROM schema_migrations WHERE version = ?", name).Scan(&exists); err != nil {
@@ -90,6 +95,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}
 
+		log.Printf("[DB] Applying migration %s", name)
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin migration tx %s: %w", name, err)
@@ -104,6 +110,15 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit migration %s: %w", name, err)
+		}
+		appliedMigration = true
+	}
+	if appliedMigration {
+		// Apply the new pages to the main file and discard the pre-migration WAL.
+		var busy, frames, checkpointed int
+		err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed)
+		if err != nil || busy != 0 {
+			log.Printf("[DB] WAL checkpoint after migration incomplete (busy=%d): %v", busy, err)
 		}
 	}
 	return nil

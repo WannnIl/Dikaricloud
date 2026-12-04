@@ -35,6 +35,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
   // 2FA TOTP state
   const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauthUrl: string } | null>(null);
   const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [totpPassword, setTotpPassword] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [disablePwd, setDisablePwd] = useState('');
   const [disableCode, setDisableCode] = useState('');
@@ -90,10 +91,11 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
     setSavingTotp(true);
     setFeedback(null);
     try {
-      const res = await authApi.enable2FA(totpVerifyCode.trim());
+      const res = await authApi.enable2FA(totpPassword, totpVerifyCode.trim());
       setRecoveryCodes(res.recoveryCodes);
       setTotpSetup(null);
       setTotpVerifyCode('');
+      setTotpPassword('');
       await refreshUser();
       notify(false, 'Autentikasi dua langkah aktif. Simpan kode pemulihan Anda.');
       showToast('success', 'Verifikasi dua langkah (2FA) diaktifkan');
@@ -321,6 +323,12 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                       URI: <span className="font-mono">{totpSetup.otpauthUrl}</span>
                     </p>
                   </div>
+                  <label className="grid gap-1 text-xs font-medium">
+                    Kata sandi saat ini
+                    <input type="password" autoComplete="current-password" required value={totpPassword}
+                      onChange={(e) => setTotpPassword(e.target.value)}
+                      className="rounded-lg border border-[var(--rule)] bg-[var(--paper)] px-3 py-1.5" />
+                  </label>
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <input
                       type="text"

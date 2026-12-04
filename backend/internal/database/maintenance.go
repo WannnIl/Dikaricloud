@@ -3,9 +3,11 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -95,6 +97,70 @@ func ListBackups(dataDir string) ([]BackupInfo, error) {
 	return out, nil
 }
 
+var uploadSessionID = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+
+// UploadStagingPath uses the current data mount even after a backup is relocated.
+func UploadStagingPath(uploadsDir, uploadID string) (string, error) {
+	if uploadsDir == "" || !uploadSessionID.MatchString(uploadID) {
+		return "", errors.New("invalid upload staging path")
+	}
+	return filepath.Join(uploadsDir, uploadID+".part"), nil
+}
+
+func RemoveUploadStaging(ctx context.Context, db *sql.DB, uploadsDir, uploadID string) error {
+	path, err := UploadStagingPath(uploadsDir, uploadID)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_, err = db.ExecContext(ctx, "DELETE FROM upload_staging_cleanup WHERE upload_id = ?", uploadID)
+	return err
+}
+
+func PurgeUploadStaging(ctx context.Context, db *sql.DB, uploadsDir, expiredBefore string) (int64, error) {
+	result, err := db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE expires_at <= ?", expiredBefore)
+	if err != nil {
+		return 0, err
+	}
+	expired, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+
+	var cleanupErr error
+	var after string
+	for {
+		rows, err := db.QueryContext(ctx, `SELECT upload_id FROM upload_staging_cleanup
+			WHERE upload_id > ? ORDER BY upload_id LIMIT 256`, after)
+		if err != nil {
+			return expired, errors.Join(cleanupErr, err)
+		}
+		var pending []string
+		for rows.Next() {
+			var uploadID string
+			if err := rows.Scan(&uploadID); err != nil {
+				rows.Close()
+				return expired, errors.Join(cleanupErr, err)
+			}
+			pending = append(pending, uploadID)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil || len(pending) == 0 {
+			return expired, errors.Join(cleanupErr, err)
+		}
+		for _, uploadID := range pending {
+			// Failed or interrupted unlinks keep their queue entry for the next pass.
+			if err := RemoveUploadStaging(ctx, db, uploadsDir, uploadID); err != nil && cleanupErr == nil {
+				cleanupErr = fmt.Errorf("remove staging for upload %s: %w", uploadID, err)
+			}
+			after = uploadID
+		}
+	}
+}
+
 func OptimizeAndReconcile(ctx context.Context, db *sql.DB, uploadsDir string) (map[string]any, error) {
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
@@ -104,34 +170,9 @@ func OptimizeAndReconcile(ctx context.Context, db *sql.DB, uploadsDir string) (m
 	}
 	expiredSessions, _ := sessRes.RowsAffected()
 
-	var expiredUploads int64
-	rows, err := db.QueryContext(ctx, "SELECT id, temp_path FROM upload_sessions WHERE expires_at <= ?", nowStr)
-	if err == nil {
-		type expUp struct{ id, path string }
-		var items []expUp
-		for rows.Next() {
-			var it expUp
-			if rows.Scan(&it.id, &it.path) == nil {
-				items = append(items, it)
-			}
-		}
-		rows.Close()
-
-		for _, it := range items {
-			res, err := db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ? AND expires_at <= ?", it.id, nowStr)
-			if err != nil {
-				return nil, err
-			}
-			if n, _ := res.RowsAffected(); n == 0 {
-				continue
-			}
-			expiredUploads++
-			if it.path != "" {
-				_ = os.Remove(it.path)
-			} else if uploadsDir != "" {
-				_ = os.Remove(filepath.Join(uploadsDir, it.id+".part"))
-			}
-		}
+	expiredUploads, err := PurgeUploadStaging(ctx, db, uploadsDir, nowStr)
+	if err != nil {
+		return nil, err
 	}
 
 	reconcileRes, err := db.ExecContext(ctx, `

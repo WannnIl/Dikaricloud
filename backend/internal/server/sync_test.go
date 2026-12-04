@@ -84,6 +84,9 @@ func TestSyncConditionalPublishAndManifest(t *testing.T) {
 	if scope["rootPath"] != "Work_%市" || len(files) != 1 || files[0].(map[string]any)["id"] != id || files[0].(map[string]any)["sha256"] != digest("replacement") {
 		t.Fatalf("invalid subtree %v", scope)
 	}
+	if cached := check("GET", "/nodes/sync-manifest?folderId="+folder+"&knownRevision="+scope["revision"].(string), nil, 200); cached["unchanged"] != true {
+		t.Fatalf("legacy hash backfill invalidated its own manifest: %v", cached)
+	}
 	check("GET", "/nodes/sync-manifest?folderId=missing", nil, 404)
 	pages := check("GET", "/nodes/sync-manifest?limit=1", nil, 200)
 	cursor := pages["nextCursor"].(string)

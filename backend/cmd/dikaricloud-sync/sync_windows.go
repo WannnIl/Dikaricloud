@@ -51,11 +51,18 @@ func (c *client) downloadWithIdleTimeout(ctx context.Context, d *disk, rel strin
 }
 
 var errConflict = errors.New("konflik: ganti nama salah satu salinan atau samakan isi kedua file")
+var errMirrorInventory = errors.New("gagal memuat manifest Drive")
+
+func mirrorSyncTerminal(err error) bool {
+	var problem *apiError
+	return errors.As(err, &problem) && (problem.status == 401 ||
+		errors.Is(err, errMirrorInventory) && (problem.status == 403 || problem.status == 404))
+}
 
 func syncPass(ctx context.Context, c *client, d *disk, s *state) error {
 	remote, base, err := c.inventory(ctx, s.Remote)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errMirrorInventory, err)
 	}
 	gaps := scanGaps{paths: map[string]bool{}}
 	local, err := scanMirrorFiles(d.r.FS(), &gaps)
@@ -199,14 +206,30 @@ func syncFile(ctx context.Context, c *client, d *disk, rel, full, parent string,
 		return record{}, errConflict
 	}
 	sum := ""
+	var f *os.File
+	var version localFileVersion
 	if local != nil {
-		if old.Hash != "" && local.Size() == old.Size && local.ModTime().UnixNano() == old.Modified {
+		var err error
+		f, err = d.openRegular(rel)
+		if err != nil {
+			return record{}, err
+		}
+		defer f.Close()
+		version = fileVersion(f)
+		local, err = f.Stat()
+		if err != nil {
+			return record{}, err
+		}
+		if old.Hash != "" && version != (localFileVersion{}) && version == old.LocalVersion &&
+			local.Size() == old.Size && local.ModTime().UnixNano() == old.Modified {
 			sum = old.Hash
 		} else {
-			var err error
-			sum, err = d.hash(rel)
+			sum, err = digest(f)
 			if err != nil {
 				return record{}, err
+			}
+			if version != (localFileVersion{}) && fileVersion(f) != version {
+				return record{}, errors.New("file lokal berubah saat diperiksa")
 			}
 		}
 	}
@@ -221,13 +244,14 @@ func syncFile(ctx context.Context, c *client, d *disk, rel, full, parent string,
 			return record{}, err
 		}
 		sum = n.SHA256
+		// The verified download replaced the file. Fingerprint the new handle on the next pass.
+		version = localFileVersion{}
 		log.Printf("Diunduh %q", rel)
 	case n.ID == "" || (n.SHA256 == old.Hash && n.ID == old.ID && sum != n.SHA256):
-		f, err := d.openRegular(rel)
-		if err != nil {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return record{}, err
 		}
-		defer f.Close()
+		var err error
 		n, err = c.upload(ctx, f, local.Size(), sum, full, parent, n)
 		if err != nil {
 			return record{}, err
@@ -236,5 +260,5 @@ func syncFile(ctx context.Context, c *client, d *disk, rel, full, parent string,
 	case sum != n.SHA256:
 		return record{}, errConflict
 	}
-	return record{ID: n.ID, Hash: sum, Size: local.Size(), Modified: local.ModTime().UnixNano()}, nil
+	return record{ID: n.ID, Hash: sum, Size: local.Size(), Modified: local.ModTime().UnixNano(), LocalVersion: version}, nil
 }

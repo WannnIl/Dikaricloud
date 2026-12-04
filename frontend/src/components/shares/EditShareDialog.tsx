@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useId, useState, type FormEvent } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import { ApiRequestError, sharesApi } from '../../api/client';
 import type { SharePermission, ShareRecord } from '../../types/api';
@@ -21,6 +21,7 @@ export function EditShareDialog({ share, onClose, onSaved }: {
   onSaved: (share: ShareRecord) => void;
 }) {
   const titleId = useId();
+  const passwordHintId = useId();
   const [permission, setPermission] = useState(share.permission);
   const [expiry, setExpiry] = useState(localDateTime(share.expiresAt));
   const [limit, setLimit] = useState(String(share.maxDownloads));
@@ -28,36 +29,9 @@ export function EditShareDialog({ share, onClose, onSaved }: {
   const [password, setPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [removePassword, setRemovePassword] = useState(false);
-  const [revealed, setRevealed] = useState<string | null>(null);
-  const [revealError, setRevealError] = useState('');
-  const [revealing, setRevealing] = useState(false);
   const [confirmRemoval, setConfirmRemoval] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const revealRequest = useRef<AbortController | null>(null);
-
-  useEffect(() => () => revealRequest.current?.abort(), []);
-
-  const toggleReveal = async () => {
-    if (revealed !== null) {
-      setRevealed(null);
-      return;
-    }
-    const request = new AbortController();
-    revealRequest.current = request;
-    setRevealing(true);
-    setRevealError('');
-    try {
-      const result = await sharesApi.revealPassword(share.id, request.signal);
-      if (!request.signal.aborted) setRevealed(result.password);
-    } catch (err) {
-      if (!request.signal.aborted) {
-        setRevealError(err instanceof ApiRequestError ? err.message : 'Kata sandi gagal dimuat. Coba lagi.');
-      }
-    } finally {
-      if (!request.signal.aborted) setRevealing(false);
-    }
-  };
 
   const save = async () => {
     const maxDownloads = Number(limit);
@@ -133,36 +107,27 @@ export function EditShareDialog({ share, onClose, onSaved }: {
           </label>
 
           <div className="space-y-2 border-t border-[var(--rule)] pt-4">
-            {share.hasPassword && !removePassword && (
-              <>
-                <button type="button" className={secondary} disabled={revealing} onClick={() => void toggleReveal()}>
-                  {revealing ? 'Memuat…' : revealed !== null ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi saat ini'}
-                </button>
-                {revealed !== null && <p className="whitespace-pre-wrap break-all rounded-md border border-[var(--rule)] bg-[var(--paper)] p-2 font-mono text-sm">{revealed}</p>}
-                {revealError && <p role="alert" className="text-sm text-[var(--danger)]">{revealError}</p>}
-              </>
-            )}
             {!removePassword && (
-              <div className="flex items-end gap-2">
-                <label className="grid min-w-0 flex-1 gap-1.5 text-sm font-medium">
-                  {share.hasPassword ? 'Kata sandi baru' : 'Tambah kata sandi'}
-                  <input className={field} type={showNewPassword ? 'text' : 'password'} autoComplete="new-password" minLength={8}
-                    value={password} onChange={e => setPassword(e.target.value)} placeholder="Minimal 8 karakter" />
-                </label>
-                <button type="button" className={secondary} aria-label={showNewPassword ? 'Sembunyikan kata sandi baru' : 'Tampilkan kata sandi baru'}
-                  onClick={() => setShowNewPassword(!showNewPassword)}>
-                  {showNewPassword ? <EyeOff aria-hidden className="size-4" /> : <Eye aria-hidden className="size-4" />}
-                </button>
+              <div className="space-y-1.5">
+                <div className="flex items-end gap-2">
+                  <label className="grid min-w-0 flex-1 gap-1.5 text-sm font-medium">
+                    {share.hasPassword ? 'Kata sandi baru' : 'Tambah kata sandi'}
+                    <input className={field} type={showNewPassword ? 'text' : 'password'} autoComplete="new-password" minLength={8}
+                      aria-describedby={passwordHintId} value={password} onChange={e => setPassword(e.target.value)} placeholder="Minimal 8 karakter" />
+                  </label>
+                  <button type="button" className={secondary} aria-label={showNewPassword ? 'Sembunyikan kata sandi baru' : 'Tampilkan kata sandi baru'}
+                    onClick={() => setShowNewPassword(!showNewPassword)}>
+                    {showNewPassword ? <EyeOff aria-hidden className="size-4" /> : <Eye aria-hidden className="size-4" />}
+                  </button>
+                </div>
+                <p id={passwordHintId} className="text-xs text-[var(--muted)]">Catat kata sandi baru sebelum menyimpan perubahan.</p>
               </div>
             )}
             {share.hasPassword && (
               <label className="flex min-h-10 items-center gap-2 text-sm">
                 <input type="checkbox" checked={removePassword} onChange={e => {
-                  revealRequest.current?.abort();
-                  setRevealing(false);
-                  setRevealed(null);
-                  setRevealError('');
                   setRemovePassword(e.target.checked);
+                  setShowNewPassword(false);
                 }} />
                 Hapus kata sandi
               </label>

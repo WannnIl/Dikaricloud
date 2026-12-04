@@ -1,0 +1,1 @@
+CREATE TABLE completed_file_moves (id TEXT PRIMARY KEY) WITHOUT ROWID;

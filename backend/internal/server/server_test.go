@@ -769,7 +769,7 @@ func TestSecurity2FALockoutDuplicatesInlineEditAndMaintenance(t *testing.T) {
 	}
 
 	enableResp, enableBody := doJSON(t, eveClient, http.MethodPost, ts.URL+"/api/v1/auth/2fa/enable", map[string]string{
-		"code": code,
+		"code": code, "password": "EveStrongPass123!",
 	}, nil)
 	if enableResp.StatusCode != http.StatusOK {
 		t.Fatalf("2fa enable failed: %d %v", enableResp.StatusCode, enableBody)

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"dikaricloud/backend/internal/pkg/syncmutation"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,7 +15,6 @@ import (
 // link ownership, quota accounting, or subsequent edits.
 func TestUploadDedupAcrossAccounts(t *testing.T) {
 	app, ts := setupTestApp(t)
-	app.Cfg.SmartDedupEnabled = true
 	admin, other := newClient(t), newClient(t)
 	doJSON(t, admin, http.MethodPost, ts.URL+"/api/v1/auth/login", map[string]string{"identifier": "admin", "password": "AdminStrongPass123!"}, nil)
 	r, b := doJSON(t, admin, http.MethodPost, ts.URL+"/api/v1/admin/users", map[string]any{
@@ -58,13 +58,39 @@ func TestUploadDedupAcrossAccounts(t *testing.T) {
 	if err := os.Remove(probe); err != nil {
 		t.Fatal(err)
 	}
+	// Published duplicate bytes stay separate until the administrator opts in.
+	separate := post("dedup-disabled", "separate.txt")
+	if os.SameFile(stat(originalPath), stat(pathFor(separate))) {
+		t.Fatal("deduplication linked across accounts while disabled")
+	}
+	r, b = doJSON(t, other, http.MethodGet, ts.URL+"/api/v1/nodes/duplicates", nil, nil)
+	if r.StatusCode != http.StatusOK || len(b["data"].(map[string]any)["groups"].([]any)) != 0 {
+		t.Fatalf("one private copy must not reveal another account's file: %d %v", r.StatusCode, b)
+	}
+
+	app.Cfg.SmartDedupEnabled = true
 	second := post("dedup-batch", "second.txt")
 	secondPath := pathFor(second)
 	if !os.SameFile(stat(originalPath), stat(secondPath)) {
 		t.Fatal("identical uploads occupy separate files")
 	}
+	r, b = doJSON(t, other, http.MethodGet, ts.URL+"/api/v1/nodes/duplicates", nil, nil)
+	groups := b["data"].(map[string]any)["groups"].([]any)
+	if r.StatusCode != http.StatusOK || len(groups) != 1 {
+		t.Fatalf("expected one private duplicate group: %d %v", r.StatusCode, b)
+	}
+	files := groups[0].(map[string]any)["files"].([]any)
+	if len(files) != 2 {
+		t.Fatalf("duplicate group included files outside the member's Drive: %v", files)
+	}
+	for _, file := range files {
+		id := file.(map[string]any)["id"]
+		if id != separate && id != second {
+			t.Fatalf("unexpected file in private duplicate group: %v", id)
+		}
+	}
 	var used int64
-	if err := app.DB.QueryRow("SELECT used_bytes FROM users WHERE username='member'").Scan(&used); err != nil || used != int64(len(payload)) {
+	if err := app.DB.QueryRow("SELECT used_bytes FROM users WHERE username='member'").Scan(&used); err != nil || used != 2*int64(len(payload)) {
 		t.Fatalf("quota %d: %v", used, err)
 	}
 	r, _ = doJSON(t, other, http.MethodGet, ts.URL+"/api/v1/nodes/"+originalID, nil, nil)
@@ -115,6 +141,28 @@ func TestUploadDedupAcrossAccounts(t *testing.T) {
 	fourth := pathFor(uploadSmallFile(t, other, ts.URL, "fourth.txt", []byte("edited independently")))
 	if !os.SameFile(stat(fourth), stat(secondPath)) {
 		t.Fatal("chunk completion did not deduplicate")
+	}
+	// Permanently deleting a hard link must leave the other account's copy readable.
+	toDelete := uploadSmallFile(t, admin, ts.URL, "purge-me.txt", []byte("edited independently"))
+	if !os.SameFile(stat(pathFor(toDelete)), stat(secondPath)) {
+		t.Fatal("purge fixture does not share an inode across accounts")
+	}
+	r, b = doJSON(t, admin, http.MethodPost, ts.URL+"/api/v1/nodes/trash", map[string]any{"nodeIds": []string{toDelete}}, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("trash linked upload: %d %v", r.StatusCode, b)
+	}
+	r, b = doJSON(t, admin, http.MethodDelete, ts.URL+"/api/v1/trash?ids="+toDelete, nil, nil)
+	if r.StatusCode != http.StatusOK || b["data"].(map[string]any)["deletedCount"] != float64(1) {
+		t.Fatalf("purge linked upload: %d %v", r.StatusCode, b)
+	}
+	resp, err := other.Get(ts.URL + "/api/v1/nodes/" + second + "/download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	content, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || string(content) != "edited independently" {
+		t.Fatalf("other account's file after purge: status=%d, content=%q, err=%v", resp.StatusCode, content, err)
 	}
 	if files, err := os.ReadDir(app.Cfg.UploadsDir()); err != nil || len(files) != 0 {
 		t.Fatalf("staging not cleaned: %v %v", files, err)

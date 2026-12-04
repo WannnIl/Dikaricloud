@@ -28,7 +28,7 @@ RUN CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" 
 # ==============================================================================
 # Stage 3: Minimal Production Runtime (Alpine + Optional FFmpeg + Non-Root PUID/PGID)
 # ==============================================================================
-FROM alpine:3.21
+FROM alpine:3.25
 
 RUN apk add --no-cache \
         ca-certificates \
@@ -63,7 +63,7 @@ ENV APP_ENV=production \
 VOLUME ["/config", "/data"]
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
     CMD ["/app/dikaricloud", "-healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

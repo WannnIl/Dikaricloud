@@ -56,7 +56,7 @@ func PrepareDedup(ctx context.Context, db *sql.DB, dataDir, digest string, size 
 	if source == "" {
 		return p, nil
 	}
-	f, err := openDedupCandidate(source)
+	f, err := openMovableFile(source)
 	if err != nil {
 		return p, nil
 	}

@@ -22,7 +22,11 @@ func TestActiveTwoFactorSettingsAndRecoveryCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, enabled := doJSON(t, client, http.MethodPost, base+"/2fa/enable", map[string]string{"code": code}, nil)
+	resp, _ := doJSON(t, client, http.MethodPost, base+"/2fa/enable", map[string]string{"code": code}, map[string]string{"X-Forwarded-For": "198.51.100.50"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected current password to be required, got %d", resp.StatusCode)
+	}
+	resp, enabled := doJSON(t, client, http.MethodPost, base+"/2fa/enable", map[string]string{"code": code, "password": credentials["password"]}, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("enable 2FA: %v", enabled)
 	}

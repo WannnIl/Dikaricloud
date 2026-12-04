@@ -193,8 +193,7 @@ func runConnected(ctx context.Context, c *client, dir, uid, remote, drive string
 		if ctx.Err() != nil {
 			return nil
 		}
-		var problem *apiError
-		if once || (errors.As(err, &problem) && (problem.status == 401 || problem.status == 403 || problem.status == 404)) {
+		if once || mirrorSyncTerminal(err) {
 			return err
 		}
 		installedSyncResult(ctx, location, err)
@@ -202,7 +201,8 @@ func runConnected(ctx context.Context, c *client, dir, uid, remote, drive string
 			log.Printf("Pemindaian belum selesai: %v", err)
 		}
 		var networkErr net.Error
-		transient := errors.As(err, &networkErr) || (problem != nil && (problem.status == 429 || problem.status >= 500))
+		var problem *apiError
+		transient := errors.As(err, &networkErr) || (errors.As(err, &problem) && (problem.status == 429 || problem.status >= 500))
 		if !transient {
 			delay = interval
 		}

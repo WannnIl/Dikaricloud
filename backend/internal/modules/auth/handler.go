@@ -259,7 +259,8 @@ func (h *Handler) SetupTOTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type totpCodeRequest struct {
-	Code string `json:"code"`
+	Password string `json:"password"`
+	Code     string `json:"code"`
 }
 
 func (h *Handler) EnableTOTP(w http.ResponseWriter, r *http.Request) {
@@ -269,8 +270,15 @@ func (h *Handler) EnableTOTP(w http.ResponseWriter, r *http.Request) {
 		response.BadRequest(w, "INVALID_JSON", err.Error())
 		return
 	}
-	codes, err := h.svc.EnableTOTP(r.Context(), u.ID, req.Code)
+	codes, err := h.svc.EnableTOTP(r.Context(), u.ID, h.ext.CurrSess(r), req.Password, req.Code)
 	if err != nil {
+		if WritePasswordBusy(w, err) {
+			return
+		}
+		if errors.Is(err, ErrInvalidCredentials) {
+			response.BadRequest(w, "WRONG_PASSWORD", "Kata sandi saat ini wajib diisi dan harus valid.")
+			return
+		}
 		var lock *accountLockError
 		if errors.As(err, &lock) {
 			seconds := max(0, int((time.Until(lock.until)+time.Second-1)/time.Second))

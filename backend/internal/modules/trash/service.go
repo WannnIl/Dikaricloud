@@ -113,41 +113,71 @@ func (s *Service) TrashNodes(ctx context.Context, userID string, nodeIDs []strin
 		}
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339)
-	trashedCount := 0
-
+	count := 0
 	for _, n := range topTargets {
-		srcDisk, err := storage.ResolveUserFile(s.cfg.DataDir, userID, n.RelPath)
-		if err != nil {
-			return trashedCount, err
+		if err := s.trashNode(ctx, userID, n, nil); err != nil {
+			return count, err
 		}
-		trashDisk, err := storage.ResolveUserTrash(s.cfg.DataDir, userID, n.ID)
-		if err != nil {
-			return trashedCount, err
-		}
-
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return trashedCount, err
-		}
-
-		if err := nodes.MarkTrashed(ctx, tx, userID, n.ID, n.RelPath, n.Type == "FOLDER", now); err != nil {
-			_ = tx.Rollback()
-			return trashedCount, err
-		}
-		if err := storage.AtomicMove(srcDisk, trashDisk); err != nil {
-			_ = tx.Rollback()
-			return trashedCount, fmt.Errorf("move to trash: %w", err)
-		}
-
-		if err := tx.Commit(); err != nil {
-			_ = storage.AtomicMove(trashDisk, srcDisk)
-			return trashedCount, err
-		}
-		trashedCount++
+		count++
 	}
+	return count, nil
+}
 
-	return trashedCount, nil
+func (s *Service) TrashDuplicates(ctx context.Context, userID string, copies []nodes.DuplicateCopy) (int, error) {
+	count := 0
+	for _, c := range copies {
+		n, err := s.nodesSvc.GetActiveNode(ctx, userID, c.ID)
+		if errors.Is(err, nodes.ErrNodeNotFound) {
+			continue
+		}
+		if err != nil {
+			return count, err
+		}
+		if n.Type != "FILE" || n.SHA256 != c.SHA256 || c.ID == c.KeeperID {
+			continue
+		}
+		if err := s.trashNode(ctx, userID, *n, &c); err != nil {
+			if errors.Is(err, nodes.ErrNodeChanged) {
+				continue
+			}
+			return count, err
+		}
+		count++
+	}
+	return count, nil
+}
+
+func (s *Service) trashNode(ctx context.Context, userID string, n nodes.Node, copy *nodes.DuplicateCopy) error {
+	src, err := storage.ResolveUserFile(s.cfg.DataDir, userID, n.RelPath)
+	if err != nil {
+		return err
+	}
+	dst, err := storage.ResolveUserTrash(s.cfg.DataDir, userID, n.ID)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = nodes.MarkTrashed(ctx, tx, userID, n.ID, n.RelPath, n.Type == "FOLDER", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	if copy != nil {
+		var valid bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes candidate JOIN nodes keeper ON keeper.user_id=candidate.user_id
+    WHERE candidate.id=? AND candidate.user_id=? AND candidate.sha256=? AND keeper.id=? AND keeper.sha256=candidate.sha256
+    AND keeper.size_bytes=candidate.size_bytes AND keeper.is_trashed=0 AND keeper.type='FILE')`,
+			n.ID, userID, copy.SHA256, copy.KeeperID).Scan(&valid)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return nodes.ErrNodeChanged
+		}
+	}
+	return storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, src, dst)
 }
 
 func (s *Service) ListTrash(ctx context.Context, userID string) ([]TrashItem, error) {
@@ -327,7 +357,7 @@ func (s *Service) RestoreNodes(ctx context.Context, userID string, nodeIDs []str
 			return nil, err
 		}
 
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -371,14 +401,9 @@ func (s *Service) RestoreNodes(ctx context.Context, userID string, nodeIDs []str
 			}
 		}
 
-		if err := storage.AtomicMove(trashDisk, dstDisk); err != nil {
+		if err := storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, trashDisk, dstDisk); err != nil {
 			_ = tx.Rollback()
 			return nil, fmt.Errorf("restore physical file: %w", err)
-		}
-
-		if err := tx.Commit(); err != nil {
-			_ = storage.AtomicMove(dstDisk, trashDisk)
-			return nil, err
 		}
 
 		if node, gErr := s.nodesSvc.GetActiveNode(ctx, userID, nid); gErr == nil {

@@ -15,8 +15,9 @@ MODE="docker"
 BIND_IP="127.0.0.1"
 PORT="8080"
 INSTALL_DIR="/opt/dikaricloud"
-CONFIG_DIR="/opt/dikaricloud/config"
+CONFIG_DIR=""
 DATA_DIR="/mnt/dikaricloud-data"
+DATA_ON_ROOTFS=0
 ADMIN_USER="admin"
 ADMIN_EMAIL="admin@dikaricloud.local"
 ADMIN_PASS=""
@@ -71,8 +72,9 @@ Opsi Utama:
   --port <port>              Port HTTP server (default: 8080)
   --bind-ip <alamat>         Alamat bind HTTP (default: 127.0.0.1; gunakan IP LAN untuk akses langsung)
   --install-dir <path>       Direktori aplikasi (default: /opt/dikaricloud)
-  --config-dir <path>        Direktori SQLite WAL & secret (default: /opt/dikaricloud/config)
+  --config-dir <path>        Direktori SQLite WAL & secret (default: <install-dir>/config)
   --data-dir <path>          Direktori penyimpanan data/disk besar (default: /mnt/dikaricloud-data)
+  --data-on-rootfs           Konfirmasi direktori data memakai filesystem sistem, termasuk instalasi lama
   --admin-user <username>    Username admin awal (default: admin)
   --admin-email <email>      Email admin awal (default: admin@dikaricloud.local)
   --admin-pass-file <path>   Baca password satu baris dari file privat atau /dev/stdin
@@ -138,6 +140,10 @@ parse_args() {
         [ "$#" -ge 2 ] || { err "Flag --data-dir membutuhkan path"; exit 1; }
         DATA_DIR="$2"
         shift 2
+        ;;
+      --data-on-rootfs)
+        DATA_ON_ROOTFS=1
+        shift
         ;;
       --admin-user)
         [ "$#" -ge 2 ] || { err "Flag --admin-user membutuhkan nilai"; exit 1; }
@@ -291,7 +297,7 @@ interactive_wizard() {
   read -r -p "Direktori aplikasi [${INSTALL_DIR}]: " input_val
   INSTALL_DIR="${input_val:-$INSTALL_DIR}"
 
-  local default_cfg="${INSTALL_DIR}/config"
+  local default_cfg="${CONFIG_DIR:-$INSTALL_DIR/config}"
   read -r -p "Direktori database SQLite [${default_cfg}]: " input_val
   CONFIG_DIR="${input_val:-$default_cfg}"
 
@@ -348,26 +354,19 @@ prepare_directories() {
   mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 
   if ! mkdir -p "$DATA_DIR" "$DATA_DIR/users" "$DATA_DIR/uploads" "$DATA_DIR/thumbs" "$DATA_DIR/backups"; then
-    local host_uid=$((100000 + PUID))
-    local host_gid=$((100000 + PGID))
     err "Gagal membuat subdirektori di '$DATA_DIR' (Permission Denied)."
     echo ""
-    echo "${C_YELLOW}Petunjuk Proxmox Unprivileged LXC:${C_RESET}"
-    echo "Jika '$DATA_DIR' adalah bind-mount disk dari Host Proxmox, jalankan perintah ini di Shell Host Proxmox:"
-    echo "  chown -R ${host_uid}:${host_gid} <PATH_FOLDER_DI_HOST_PROXMOX>"
-    echo "  chmod 750 <PATH_FOLDER_DI_HOST_PROXMOX>"
+    echo "Jika memakai bind mount Proxmox, periksa pemetaan UID:GID ${PUID}:${PGID} ke host."
+    echo "Lihat panduan Proxmox sebelum mengubah izin direktori sumber bind mount."
     exit 1
   fi
 
   chown -R "${PUID}:${PGID}" "$CONFIG_DIR"
   if ! chown "${PUID}:${PGID}" "$DATA_DIR" "$DATA_DIR/users" "$DATA_DIR/uploads" "$DATA_DIR/thumbs" "$DATA_DIR/backups"; then
-    local host_uid=$((100000 + PUID))
-    local host_gid=$((100000 + PGID))
     err "Gagal mengatur kepemilikan (chown ${PUID}:${PGID}) pada '$DATA_DIR'."
     echo ""
-    echo "${C_YELLOW}Petunjuk Proxmox Unprivileged LXC:${C_RESET}"
-    echo "Jalankan perintah ini di Shell Host Proxmox (node PVE):"
-    echo "  chown -R ${host_uid}:${host_gid} <PATH_FOLDER_DI_HOST_PROXMOX>"
+    echo "Jika memakai bind mount Proxmox, periksa pemetaan UID:GID ${PUID}:${PGID} ke host."
+    echo "Lihat panduan Proxmox sebelum mengubah pemilik direktori sumber bind mount."
     exit 1
   fi
 }
@@ -378,6 +377,21 @@ sync_repo_to_install_dir() {
   dst_real="$(cd "$INSTALL_DIR" && pwd -P)"
 
   if [ "$src_real" != "$dst_real" ]; then
+    local storage
+    local -a protected_paths=()
+    if [[ "$ACTION" == update ]]; then
+      for storage in "$CONFIG_DIR" "$DATA_DIR"; do
+        case "$storage" in
+          "$dst_real")
+            err "Direktori penyimpanan sama dengan direktori kode. Jalankan --update dari direktori instalasi."
+            return 1
+            ;;
+          "$dst_real/"*)
+            protected_paths+=("--exclude=./${storage#"$dst_real/"}")
+            ;;
+        esac
+      done
+    fi
     info "Menyalin source code Dikaricloud ke ${INSTALL_DIR}..."
     tar --exclude='.git' \
         --exclude='node_modules' \
@@ -391,7 +405,7 @@ sync_repo_to_install_dir() {
         --exclude='initial_admin_credentials.txt' \
         --exclude='.initial-admin-password-*' \
         --exclude='.env' \
-        -cf - -C "$REPO_DIR" . | tar -xf - -C "$INSTALL_DIR"
+        --no-wildcards "${protected_paths[@]}" -cf - -C "$REPO_DIR" . | tar -xf - -C "$INSTALL_DIR"
   fi
 
   chmod +x "${INSTALL_DIR}/deploy/"*.sh
@@ -518,9 +532,36 @@ install_docker_if_needed() {
 }
 
 deploy_docker_mode() {
-  install_docker_if_needed
-  info "Membangun image Docker Dikaricloud dan menyalakan container..."
-  (cd "$INSTALL_DIR" && docker compose up -d --build)
+  if [[ "$ACTION" == install ]]; then
+    install_docker_if_needed
+  fi
+
+  local image configured_image versioned='^ghcr\.io/[a-z0-9._/-]+(:v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?|@sha256:[0-9a-f]{64})$'
+  image="$(cd "$INSTALL_DIR" && docker compose config --images dikaricloud)" || return 1
+  if [[ "$image" == ghcr.io/* ]]; then
+    if [[ ! "$image" =~ $versioned ]]; then
+      err "Pilih tag rilis GHCR seperti v0.1.0 atau digest sha256 untuk DIKARICLOUD_IMAGE."
+      return 1
+    fi
+    info "Mengunduh image rilis Dikaricloud $image ..."
+    (cd "$INSTALL_DIR" && docker compose pull dikaricloud) || return 1
+  elif [[ "$ACTION" == update ]]; then
+    info "Membangun image Docker Dikaricloud dari source..."
+    (cd "$INSTALL_DIR" && docker compose build dikaricloud) || return 1
+  else
+    (cd "$INSTALL_DIR" && docker compose up -d --build)
+    return
+  fi
+
+  if [[ "$ACTION" == update ]]; then
+    check_update || return 1
+  fi
+  configured_image="$(cd "$INSTALL_DIR" && docker compose config --images dikaricloud)" || return 1
+  if [[ "$configured_image" != "$image" ]]; then
+    err "Image Compose berubah saat persiapan. Periksa konfigurasi dan jalankan ulang."
+    return 1
+  fi
+  (cd "$INSTALL_DIR" && docker compose up -d --no-build --pull never dikaricloud)
 }
 
 version_ge() {
@@ -616,9 +657,6 @@ deploy_systemd_mode() {
     NODE_OPTIONS="--max-old-space-size=1024" npm ci --no-audit --no-fund
     NODE_OPTIONS="--max-old-space-size=1024" npm run build
   )
-  rm -rf "${INSTALL_DIR}/dist"
-  cp -a "${INSTALL_DIR}/frontend/dist" "${INSTALL_DIR}/dist"
-  rm -rf "${INSTALL_DIR}/frontend/node_modules" "${INSTALL_DIR}/frontend/dist"
 
   info "Mengompilasi server dan klien sinkronisasi Windows..."
   mkdir -p "${INSTALL_DIR}/clients"
@@ -627,6 +665,12 @@ deploy_systemd_mode() {
     CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "${INSTALL_DIR}/clients/dikaricloud-sync.exe.new" ./cmd/dikaricloud-sync
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o "${INSTALL_DIR}/dikaricloud.new" ./cmd/server
   )
+  if [[ "$ACTION" == update ]]; then
+    check_update || return 1
+  fi
+  rm -rf "${INSTALL_DIR}/dist"
+  cp -a "${INSTALL_DIR}/frontend/dist" "${INSTALL_DIR}/dist"
+  rm -rf "${INSTALL_DIR}/frontend/node_modules" "${INSTALL_DIR}/frontend/dist"
   chmod 644 "${INSTALL_DIR}/clients/dikaricloud-sync.exe.new"
   mv -f "${INSTALL_DIR}/clients/dikaricloud-sync.exe.new" "${INSTALL_DIR}/clients/dikaricloud-sync.exe"
   chmod +x "${INSTALL_DIR}/dikaricloud.new"
@@ -681,6 +725,172 @@ EOF
   systemctl restart dikaricloud
 }
 
+check_storage_mount() {
+  case "$1" in
+    /mnt|/mnt/*|/media|/media/*|/run/media|/run/media/*)
+      local target
+      if ! target="$(findmnt -n -o TARGET --target "$1")" || [[ -z "$target" ]]; then
+        err "Mount penyimpanan belum dapat dikonfirmasi untuk '$1' (findmnt -T '$1')."
+        return 1
+      fi
+      if [[ "$target" != / ]]; then
+        return 0
+      fi
+      if [[ "${2:-}" == data ]]; then
+        local rootfs_path
+        rootfs_path="$(read_env_value "$INSTALL_DIR/.env" INSTALLER_ROOTFS_DATA_PATH)"
+        if [[ "$DATA_ON_ROOTFS" == 1 || "$rootfs_path" == "$1" ]]; then
+          return 0
+        fi
+      fi
+      err "Mount penyimpanan belum aktif untuk '$1'. Pasang disknya sebelum --update (findmnt -T '$1')."
+      return 1
+      ;;
+  esac
+}
+
+check_existing_storage() {
+  if [[ ! -d "$CONFIG_DIR" || ! -d "$DATA_DIR" ]]; then
+    err "Direktori database atau data tidak ditemukan: '$CONFIG_DIR', '$DATA_DIR'."
+    return 1
+  fi
+  check_storage_mount "$CONFIG_DIR" config && check_storage_mount "$DATA_DIR" data || return 1
+  CONFIG_DIR="$(realpath -e -- "$CONFIG_DIR")" && DATA_DIR="$(realpath -e -- "$DATA_DIR")" || return 1
+  check_storage_mount "$CONFIG_DIR" config && check_storage_mount "$DATA_DIR" data || return 1
+
+  local db="$CONFIG_DIR/dikaricloud.db"
+  if [[ ! -f "$db" || ! -r "$db" || -L "$db" || "$(head -c 15 -- "$db" | tr -d '\0')" != "SQLite format 3" ]]; then
+    err "Database SQLite yang ada tidak dapat dikonfirmasi di '$db'. Periksa lokasi /config dan cadangan Anda."
+    return 1
+  fi
+}
+
+check_docker_update() {
+  local planned container actual host_id live_id
+  if ! planned="$(cd "$INSTALL_DIR" && docker compose config --format json | python3 -c '
+import json, sys
+
+try:
+    service = json.load(sys.stdin)["services"]["dikaricloud"]
+    binds = {v["target"]: v["source"] for v in service["volumes"]
+             if v["type"] == "bind" and not v.get("read_only")}
+    env = service["environment"]
+    port, = service["ports"]
+    if (env["CONFIG_DIR"], env["DATA_DIR"], str(env["PORT"])) != ("/config", "/data", "8080"):
+        raise ValueError
+    if port["target"] != 8080 or port.get("protocol", "tcp") != "tcp":
+        raise ValueError
+    print(binds["/config"], binds["/data"], port.get("host_ip") or "0.0.0.0",
+          int(port["published"]), sep="\n")
+except (KeyError, ValueError, TypeError):
+    sys.exit(1)
+')"; then
+    err "Gagal membaca konfigurasi efektif Compose. Periksa Docker Compose v2, python3, bind /config dan /data, serta port 8080/tcp."
+    return 1
+  fi
+  local -a next current
+  mapfile -t next <<< "$planned"
+  if [[ "${#next[@]}" != 4 ]]; then
+    err "Konfigurasi penyimpanan dan port Compose tidak valid."
+    return 1
+  fi
+  CONFIG_DIR="${next[0]}"
+  DATA_DIR="${next[1]}"
+  BIND_IP="${next[2]#[}"
+  BIND_IP="${BIND_IP%]}"
+  PORT="${next[3]}"
+  check_existing_storage || return 1
+
+  if ! container="$(cd "$INSTALL_DIR" && docker compose ps -aq dikaricloud)" || [[ -z "$container" ]]; then
+    err "Container Dikaricloud yang sudah ada tidak ditemukan. Periksa direktori, proyek Compose, dan status Docker."
+    return 1
+  fi
+  local mount_fields='{{range .Mounts}}{{if and (eq .Type "bind") .RW}}{{if eq .Destination "/config"}}{{.Source}}{{end}}{{end}}{{end}}{{"\n"}}{{range .Mounts}}{{if and (eq .Type "bind") .RW}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}{{end}}'
+  local port_field='{{range index .HostConfig.PortBindings "8080/tcp"}}{{println .HostIp .HostPort}}{{end}}'
+  actual="$(docker inspect --format "{{.State.Running}}{{\"\\n\"}}$mount_fields{{\"\\n\"}}$port_field" "$container")" || return 1
+  mapfile -t current <<< "$actual"
+  if [[ "${#current[@]}" != 4 || -z "${current[1]}" || -z "${current[2]}" ||
+        "$(realpath -e -- "${current[1]}")" != "$CONFIG_DIR" || "$(realpath -e -- "${current[2]}")" != "$DATA_DIR" ]]; then
+    err "Bind mount /config atau /data berbeda dari container lama. Periksa konfigurasi sebelum menggantinya."
+    return 1
+  fi
+  local current_bind="${current[3]% *}"
+  if [[ "${current_bind:-0.0.0.0}" != "$BIND_IP" || "${current[3]##* }" != "$PORT" ]]; then
+    err "Alamat bind atau port Compose berubah dari container lama. Periksa juga upstream reverse proxy."
+    return 1
+  fi
+  if [[ "${current[0]}" == true ]]; then
+    host_id="$(stat -c '%d:%i' -- "$CONFIG_DIR/dikaricloud.db" "$DATA_DIR")" || return 1
+    if ! live_id="$(docker exec "$container" stat -c '%d:%i' /config/dikaricloud.db /data)" || [[ "$host_id" != "$live_id" ]]; then
+      err "Database atau mount /data di host berbeda dari yang terlihat di container. Periksa disk dan bind mount."
+      return 1
+    fi
+  fi
+}
+
+check_systemd_update() {
+  local env_file="$INSTALL_DIR/.env"
+  CONFIG_DIR="$(read_env_value "$env_file" CONFIG_DIR "$(read_env_value "$env_file" HOST_CONFIG_PATH "$CONFIG_DIR")")"
+  DATA_DIR="$(read_env_value "$env_file" DATA_DIR "$(read_env_value "$env_file" HOST_DATA_PATH "$DATA_DIR")")"
+  BIND_IP="$(read_env_value "$env_file" HOST "$(read_env_value "$env_file" BIND_IP "$BIND_IP")")"
+  PORT="$(read_env_value "$env_file" PORT "$(read_env_value "$env_file" HOST_PORT "$PORT")")"
+  [[ "$CONFIG_DIR" = /* ]] || CONFIG_DIR="$INSTALL_DIR/$CONFIG_DIR"
+  [[ "$DATA_DIR" = /* ]] || DATA_DIR="$INSTALL_DIR/$DATA_DIR"
+  validate_inputs
+  check_existing_storage || return 1
+
+  local pid declaration setting active_config="" active_data=""
+  local workdir="$INSTALL_DIR"
+  local -a settings=()
+  pid="$(systemctl show --property=MainPID --value dikaricloud.service)" || return 1
+  if [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/environ" ]] &&
+     mapfile -d '' -t settings 2>/dev/null < "/proc/$pid/environ"; then
+    workdir="/proc/$pid/cwd"
+  else
+    # The installer writes explicit, single-value paths in the systemd unit.
+    declaration="$(systemctl show --property=Environment --value dikaricloud.service)" || return 1
+    read -r -a settings <<< "$declaration"
+  fi
+  for setting in "${settings[@]}"; do
+    case "$setting" in
+      CONFIG_DIR=*) active_config="${setting#*=}" ;;
+      DATA_DIR=*) active_data="${setting#*=}" ;;
+    esac
+  done
+  if [[ -z "$active_config" || -z "$active_data" ]] ||
+     ! (cd "$workdir" && [[ "$(realpath -e -- "$active_config")" == "$CONFIG_DIR" &&
+                             "$(realpath -e -- "$active_data")" == "$DATA_DIR" ]]); then
+    err "Jalur database atau data berbeda dari service systemd yang terpasang."
+    return 1
+  fi
+}
+
+check_update() {
+  if [[ ! -f "$INSTALL_DIR/.env" || ! -r "$INSTALL_DIR/.env" ]]; then
+    err "Konfigurasi $INSTALL_DIR/.env tidak ditemukan atau tidak terbaca. Pulihkan konfigurasi instalasi sebelum --update."
+    return 1
+  fi
+  if [[ "$MODE" == docker ]]; then
+    check_docker_update
+  else
+    check_systemd_update
+  fi
+}
+
+record_rootfs_data_path() {
+  [[ "$DATA_ON_ROOTFS" == 1 ]] || return 0
+  local target path
+  path="$(realpath -e -- "$DATA_DIR")" || return 1
+  if ! target="$(findmnt -n -o TARGET --target "$path")" || [[ "$target" != / ]]; then
+    err "Opsi --data-on-rootfs memerlukan data pada filesystem sistem. Periksa '$path'."
+    return 1
+  fi
+  local env_file="$INSTALL_DIR/.env"
+  if [[ "$(read_env_value "$env_file" INSTALLER_ROOTFS_DATA_PATH)" != "$path" ]]; then
+    printf '\nINSTALLER_ROOTFS_DATA_PATH=%s\n' "$(quote_env_value "$path")" >> "$env_file"
+  fi
+}
+
 health_url() {
   local host="$BIND_IP"
   case "$host" in
@@ -695,15 +905,17 @@ wait_for_health() {
   local url
   url="$(health_url)"
   info "Menunggu Dikaricloud siap di ${url} ..."
-  local i
-  for i in $(seq 1 30); do
+  local wait_seconds=30
+  [[ "$ACTION" != update ]] || wait_seconds=600
+  local deadline=$((SECONDS + wait_seconds))
+  while (( SECONDS < deadline )); do
     if curl --max-time 2 -fsS "$url" >/dev/null 2>&1; then
       ok "Health check lulus!"
       return 0
     fi
     sleep 1
   done
-  warn "Health check belum merespons setelah 30 detik. Periksa log service."
+  warn "Health check belum merespons setelah $wait_seconds detik. Periksa log service dan status migrasi database."
   return 1
 }
 
@@ -720,12 +932,25 @@ show_status() {
     systemctl --no-pager status dikaricloud || true
   else
     (cd "$INSTALL_DIR" && docker compose ps) || true
+    local container endpoint
+    container="$(cd "$INSTALL_DIR" && docker compose ps -aq dikaricloud)" || container=""
+    if [[ -n "$container" ]]; then
+      docker inspect --type container --format 'Image: {{.Config.Image}} ({{.Image}})
+{{range .Mounts}}{{if or (eq .Destination "/config") (eq .Destination "/data")}}{{println .Source "->" .Destination}}{{end}}{{end}}' "$container" || true
+      endpoint="$(cd "$INSTALL_DIR" && docker compose port dikaricloud 8080)" || endpoint=""
+      if [[ -n "$endpoint" ]]; then
+        echo "Alamat Docker aktif: $endpoint"
+        BIND_IP="${endpoint%:*}"
+        PORT="${endpoint##*:}"
+        (cd "$INSTALL_DIR" && docker compose exec -T dikaricloud df -h /config /data) || true
+      fi
+    fi
   fi
   echo ""
   echo "Health API:"
-  curl -sS "$(health_url)" || echo "Tidak dapat terhubung ke port ${PORT}"
+  curl --max-time 5 -fsS "$(health_url)" || echo "Health API tidak merespons di port ${PORT}"
   echo ""
-  if [ -d "$DATA_DIR" ]; then
+  if [[ "$detected_mode" == systemd && -d "$DATA_DIR" ]]; then
     echo "Kapasitas Pool Disk (${DATA_DIR}):"
     df -h "$DATA_DIR"
   fi
@@ -790,20 +1015,23 @@ print_summary() {
   echo ""
   echo "  Perintah Bermanfaat:"
   if [ "$MODE" = "docker" ]; then
-    echo "    Cek log       : cd ${INSTALL_DIR} && docker compose logs -f dikaricloud"
-    echo "    Restart       : cd ${INSTALL_DIR} && docker compose restart"
+    printf '    Cek log       : cd %q && docker compose logs -f dikaricloud\n' "$INSTALL_DIR"
+    printf '    Restart       : cd %q && docker compose restart\n' "$INSTALL_DIR"
   else
     echo "    Cek log       : journalctl -u dikaricloud -f"
     echo "    Restart       : systemctl restart dikaricloud"
   fi
-  echo "    Cek status    : sudo bash ${INSTALL_DIR}/deploy/install.sh --status"
-  echo "    Update        : sudo bash ${INSTALL_DIR}/deploy/install.sh --update"
+  printf '    Cek status    : sudo bash %q --install-dir %q --status\n' "$INSTALL_DIR/deploy/install.sh" "$INSTALL_DIR"
+  printf '    Update        : sudo bash %q --install-dir %q --update\n' "$INSTALL_DIR/deploy/install.sh" "$INSTALL_DIR"
   echo "${C_GREEN}${C_BOLD}================================================================${C_RESET}"
   echo ""
 }
 
 main() {
   parse_args "$@"
+  if [[ "$ACTION" != install || "$UNATTENDED" -eq 1 ]]; then
+    CONFIG_DIR="${CONFIG_DIR:-$INSTALL_DIR/config}"
+  fi
   validate_inputs
   require_root_and_os
 
@@ -828,15 +1056,24 @@ main() {
   if [ "$ACTION" = "update" ]; then
     MODE="$(detect_existing_mode)"
     info "Memperbarui instalasi Dikaricloud (Mode: ${MODE}) di ${INSTALL_DIR}..."
-  elif [ "$UNATTENDED" -eq 0 ]; then
-    interactive_wizard
+    check_update || return 1
+    sync_repo_to_install_dir || return 1
+    check_update || return 1
+  else
+    if [ "$UNATTENDED" -eq 0 ]; then
+      interactive_wizard
+    fi
+    ensure_dikaricloud_user
+    mkdir -p -- "$INSTALL_DIR"
+    sync_repo_to_install_dir
+    write_env_if_missing
+    prepare_directories
   fi
+  record_rootfs_data_path || return 1
 
-  ensure_dikaricloud_user
-  mkdir -p -- "$INSTALL_DIR"
-  sync_repo_to_install_dir
-  write_env_if_missing
-  prepare_directories
+  if [[ "$ACTION" == update && "$MODE" == systemd ]]; then
+    ensure_dikaricloud_user
+  fi
 
   if [ "$MODE" = "docker" ]; then
     deploy_docker_mode
@@ -849,7 +1086,7 @@ main() {
     sed -i 's/^INITIAL_ADMIN_PASSWORD=.*/INITIAL_ADMIN_PASSWORD=/' "${INSTALL_DIR}/.env"
     # Ganti environment proses/container yang masih memuat password bootstrap.
     if [ "$MODE" = "docker" ]; then
-      (cd "$INSTALL_DIR" && docker compose up -d --no-build)
+      (cd "$INSTALL_DIR" && docker compose up -d --no-build --pull never dikaricloud)
     else
       systemctl restart dikaricloud
     fi
@@ -858,4 +1095,6 @@ main() {
   print_summary
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

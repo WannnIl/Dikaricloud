@@ -9,18 +9,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
 type client struct {
 	base, token string
 	http        *http.Client
+	manifestMu  sync.Mutex
+	manifest    manifestSnapshot
+}
+
+type manifestSnapshot struct {
+	folder, token, rootPath, revision string
+	items                             map[string]node
 }
 type node struct {
 	ID, RelPath, Type, SHA256 string
@@ -101,9 +110,15 @@ func (c *client) json(ctx context.Context, method, route string, in, out any) er
 	return json.Unmarshal(env.Data, out)
 }
 func (c *client) inventory(ctx context.Context, folder string) (map[string]node, string, error) {
+	c.manifestMu.Lock()
+	defer c.manifestMu.Unlock()
+
+	var knownRevision string
+	if c.manifest.folder == folder && c.manifest.token == c.token {
+		knownRevision = c.manifest.revision
+	}
 	files := map[string]node{}
-	cursor := ""
-	rootPath := ""
+	var cursor, rootPath, revision string
 	for {
 		q := url.Values{"limit": {"500"}}
 		if folder != "" {
@@ -111,18 +126,28 @@ func (c *client) inventory(ctx context.Context, folder string) (map[string]node,
 		}
 		if cursor != "" {
 			q.Set("after", cursor)
+		} else if knownRevision != "" {
+			q.Set("knownRevision", knownRevision)
 		}
 		var page struct {
-			Items                []node
-			RootPath, NextCursor string
+			Items                          []node
+			RootPath, NextCursor, Revision string
+			Unchanged                      bool
 		}
 		if err := c.json(ctx, "GET", "/nodes/sync-manifest?"+q.Encode(), nil, &page); err != nil {
 			return nil, "", err
 		}
-		if page.Items == nil || (cursor != "" && page.RootPath != rootPath) {
+		if page.Items == nil || (cursor != "" && (page.RootPath != rootPath || page.Revision != revision)) {
 			return nil, "", errors.New("manifest folder tidak konsisten")
 		}
-		rootPath = page.RootPath
+		if page.Unchanged {
+			if cursor != "" || knownRevision == "" || page.Revision != knownRevision ||
+				page.RootPath != c.manifest.rootPath || page.NextCursor != "" || len(page.Items) != 0 {
+				return nil, "", errors.New("konfirmasi revisi manifest tidak valid")
+			}
+			return maps.Clone(c.manifest.items), c.manifest.rootPath, nil
+		}
+		rootPath, revision = page.RootPath, page.Revision
 		for _, n := range page.Items {
 			rel := n.RelPath
 			if rootPath != "" {
@@ -141,6 +166,14 @@ func (c *client) inventory(ctx context.Context, folder string) (map[string]node,
 			files[rel] = n
 		}
 		if page.NextCursor == "" {
+			c.manifest = manifestSnapshot{}
+			if revision != "" {
+				// Keep a separate copy because both sync modes edit their working map.
+				c.manifest = manifestSnapshot{
+					folder: folder, token: c.token, rootPath: rootPath, revision: revision,
+					items: maps.Clone(files),
+				}
+			}
 			return files, rootPath, nil
 		}
 		if page.NextCursor <= cursor {

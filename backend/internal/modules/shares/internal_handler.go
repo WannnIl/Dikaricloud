@@ -2,6 +2,7 @@ package shares
 
 import (
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -123,7 +124,7 @@ func (h *Handler) StreamSharedWithMe(w http.ResponseWriter, r *http.Request) {
 	u := middleware.CurrentUser(r)
 	shareID := chi.URLParam(r, "shareId")
 	nodeID := r.URL.Query().Get("nodeId")
-	rec, _, _, _, target, err := h.svc.ResolveSharedWithMeTarget(r.Context(), u.ID, shareID, nodeID)
+	_, _, _, root, target, err := h.svc.ResolveSharedWithMeTarget(r.Context(), u.ID, shareID, nodeID)
 	if err != nil {
 		h.writeInternalShareErr(w, err)
 		return
@@ -135,14 +136,20 @@ func (h *Handler) StreamSharedWithMe(w http.ResponseWriter, r *http.Request) {
 	if target.SHA256 != "" {
 		w.Header().Set("ETag", `"`+target.SHA256+`"`)
 	}
-	nodes.ServeSafeInlineStream(w, r, h.cfg.DataDir, rec.OwnerID, target.RelPath, target.Name, target.MimeType, target.Extension)
+	f, err := h.svc.openSharedFile(r.Context(), target, shareReadGuard(r.Context(), root, shareID, u.ID, nil))
+	if err != nil {
+		response.NotFound(w, "File tidak ditemukan atau telah berubah.")
+		return
+	}
+	defer f.Close()
+	nodes.ServeSafeInlineHandle(w, r, f, target.Name, target.MimeType, target.Extension)
 }
 
 func (h *Handler) PreviewTextSharedWithMe(w http.ResponseWriter, r *http.Request) {
 	u := middleware.CurrentUser(r)
 	shareID := chi.URLParam(r, "shareId")
 	nodeID := r.URL.Query().Get("nodeId")
-	rec, _, _, _, target, err := h.svc.ResolveSharedWithMeTarget(r.Context(), u.ID, shareID, nodeID)
+	_, _, _, root, target, err := h.svc.ResolveSharedWithMeTarget(r.Context(), u.ID, shareID, nodeID)
 	if err != nil {
 		h.writeInternalShareErr(w, err)
 		return
@@ -155,11 +162,13 @@ func (h *Handler) PreviewTextSharedWithMe(w http.ResponseWriter, r *http.Request
 		response.Error(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TEXT_PREVIEW", "Format file ini tidak didukung untuk pratinjau teks.", nil)
 		return
 	}
-	if r.URL.Query().Get("excerpt") == "1" {
-		nodes.ServeSafePlainTextExcerpt(w, h.cfg.DataDir, rec.OwnerID, target.RelPath)
+	f, err := h.svc.openSharedFile(r.Context(), target, shareReadGuard(r.Context(), root, shareID, u.ID, nil))
+	if err != nil {
+		response.NotFound(w, "File tidak ditemukan atau telah berubah.")
 		return
 	}
-	nodes.ServeSafePlainTextPreview(w, h.cfg.DataDir, rec.OwnerID, target.RelPath)
+	defer f.Close()
+	nodes.ServeSafePlainTextHandle(w, f, r.URL.Query().Get("excerpt") == "1")
 }
 
 func (h *Handler) ThumbnailSharedWithMe(w http.ResponseWriter, r *http.Request) {
@@ -209,16 +218,12 @@ func (h *Handler) DownloadSharedWithMe(w http.ResponseWriter, r *http.Request) {
 	u := middleware.CurrentUser(r)
 	shareID := chi.URLParam(r, "shareId")
 	nodeID := r.URL.Query().Get("nodeId")
-	rec, _, _, _, target, err := h.svc.ResolveSharedWithMeTarget(r.Context(), u.ID, shareID, nodeID)
+	rec, _, _, root, target, err := h.svc.ResolveSharedWithMeTarget(r.Context(), u.ID, shareID, nodeID)
 	if err != nil {
 		h.writeInternalShareErr(w, err)
 		return
 	}
-	diskPath, err := storage.ResolveUserFile(h.cfg.DataDir, rec.OwnerID, target.RelPath)
-	if err != nil {
-		response.Forbidden(w, "PATH_DENIED", err.Error())
-		return
-	}
+	guard := shareReadGuard(r.Context(), root, shareID, u.ID, nil)
 	if target.Type == "FOLDER" {
 		releaseZip, slotErr := storage.AcquireZipSlot(r.Context())
 		if slotErr != nil {
@@ -226,7 +231,7 @@ func (h *Handler) DownloadSharedWithMe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer releaseZip()
-		entries, err := h.svc.nodesSvc.ArchiveEntries(r.Context(), rec.OwnerID, []nodes.Node{*target})
+		entries, err := h.svc.nodesSvc.ArchiveEntries(r.Context(), rec.OwnerID, []nodes.Node{*target}, guard)
 		if err != nil {
 			h.writeInternalShareErr(w, err)
 			return
@@ -236,7 +241,7 @@ func (h *Handler) DownloadSharedWithMe(w http.ResponseWriter, r *http.Request) {
 		_ = storage.StreamZip(r.Context(), w, entries)
 		return
 	}
-	f, err := os.Open(diskPath)
+	f, err := h.svc.openSharedFile(r.Context(), target, guard)
 	if err != nil {
 		response.NotFound(w, "File fisik tidak ditemukan.")
 		return
@@ -343,24 +348,78 @@ func (h *Handler) UploadFileSharedWithMe(w http.ResponseWriter, r *http.Request)
 	}
 	const formOverhead = 1 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, min(available, math.MaxInt64-formOverhead)+formOverhead)
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			h.writeInternalShareErr(w, nodes.ErrQuotaExceeded)
-			return
-		}
+	reader, err := r.MultipartReader()
+	if err != nil {
 		response.BadRequest(w, "INVALID_MULTIPART", "Gagal membaca form upload file.")
 		return
 	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		response.BadRequest(w, "MISSING_FILE", "Field 'file' wajib disertakan.")
+	parentID := strings.TrimSpace(r.URL.Query().Get("parentId"))
+	var tmpPath, cleanName string
+	var written int64
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	for {
+		part, nextErr := reader.NextPart()
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		if nextErr != nil {
+			h.writeSharedMultipartError(w, nextErr)
+			return
+		}
+		switch part.FormName() {
+		case "parentId":
+			value, readErr := io.ReadAll(io.LimitReader(part, 257))
+			if readErr != nil || len(value) > 256 {
+				h.writeSharedMultipartError(w, readErr)
+				return
+			}
+			parentID = strings.TrimSpace(string(value))
+		case "file":
+			if tmpPath != "" || part.FileName() == "" {
+				h.writeSharedMultipartError(w, nil)
+				return
+			}
+			cleanName, err = storage.SanitizeUploadSegment(part.FileName())
+			if err != nil {
+				h.writeInternalShareErr(w, err)
+				return
+			}
+			tmpPath, written, err = h.svc.stageSharedUpload(part, min(available, math.MaxInt64-formOverhead))
+			if err != nil {
+				if errors.Is(err, nodes.ErrQuotaExceeded) {
+					h.writeInternalShareErr(w, err)
+				} else {
+					h.writeSharedMultipartError(w, err)
+				}
+				return
+			}
+		default:
+			h.writeSharedMultipartError(w, nil)
+			return
+		}
+	}
+	if tmpPath == "" {
+		response.BadRequest(w, "MISSING_FILE", "Field file wajib disertakan.")
 		return
 	}
-	defer file.Close()
-
-	parentID := strings.TrimSpace(r.FormValue("parentId"))
-	created, _, ownerID, err := h.svc.UploadSharedFile(r.Context(), u.ID, shareID, parentID, header.Filename, file, header.Size)
+	rec, _, _, currentRoot, folder, err := h.svc.ResolveSharedWithMeTarget(r.Context(), u.ID, shareID, parentID)
+	if err != nil {
+		h.writeInternalShareErr(w, err)
+		return
+	}
+	if rec.Permission != "EDITOR" {
+		h.writeInternalShareErr(w, ErrEditorRequired)
+		return
+	}
+	if folder.Type != "FOLDER" {
+		h.writeInternalShareErr(w, nodes.ErrNotAFolder)
+		return
+	}
+	created, _, ownerID, err := h.svc.publishSharedUpload(r.Context(), u.ID, rec, currentRoot, folder, cleanName, tmpPath, written)
 	if err != nil {
 		h.writeInternalShareErr(w, err)
 		return
@@ -379,6 +438,15 @@ func (h *Handler) UploadFileSharedWithMe(w http.ResponseWriter, r *http.Request)
 		h.logSharedNodeAction(r, "INTERNAL_SHARE_UPLOAD", shareID, ownerID, created)
 	}
 	response.JSON(w, http.StatusCreated, created)
+}
+
+func (h *Handler) writeSharedMultipartError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		h.writeInternalShareErr(w, nodes.ErrQuotaExceeded)
+		return
+	}
+	response.BadRequest(w, "INVALID_MULTIPART", "Gagal membaca form upload file.")
 }
 
 func (h *Handler) writeInternalShareErr(w http.ResponseWriter, err error) {

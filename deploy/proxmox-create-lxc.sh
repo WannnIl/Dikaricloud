@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # ==============================================================================
 # Dikaricloud — Provisioner Otomatis LXC Container di Host Proxmox VE (root@pve)
-# Membuat LXC Debian 12 unprivileged, bind-mount storage eksternal (UID 101000),
+# Membuat LXC Debian 12 unprivileged dengan mapping UID/GID standar Proxmox,
 # mendorong kode ke container, lalu menjalankan deploy/install.sh di dalamnya.
 # ==============================================================================
 
@@ -19,6 +19,11 @@ BRIDGE="vmbr0"
 IP_ADDR="dhcp"
 GATEWAY=""
 HOST_DATA_DIR=""
+HOST_DATA_MOUNT=""
+HOST_DATA_UUID=""
+HOST_MOUNT_SIGNATURE=""
+GUEST_DATA_DIR=""
+INSTALL_DIR="/opt/dikaricloud"
 PORT="8080"
 ADMIN_USER="admin"
 ADMIN_EMAIL="admin@dikaricloud.local"
@@ -67,9 +72,13 @@ Opsi Container Proxmox:
   --bridge <vmbr>            Bridge jaringan Proxmox (default: vmbr0)
   --ip <dhcp|CIDR>           IP container, mis. dhcp atau 192.168.1.50/24 (default: dhcp)
   --gw <gateway>             Gateway IPv4 (wajib jika --ip menggunakan CIDR statis)
-  --host-data-dir <path>     Direktori khusus Dikaricloud di host untuk bind-mount ke /mnt/dikaricloud-data
+  --host-data-dir <path>     Direktori khusus Dikaricloud di host untuk bind-mount
+  --host-data-mount <path>   Titik mount host yang harus aktif untuk direktori data
+  --host-data-uuid <uuid>    UUID filesystem host yang diharapkan, jika tersedia
+  --guest-data-dir <path>    Direktori data di LXC (default: /mnt/dikaricloud-data untuk bind, /var/lib/dikaricloud untuk disk LXC)
 
 Opsi Aplikasi Dikaricloud:
+  --install-dir <path>       Direktori kode dan konfigurasi di LXC (default: /opt/dikaricloud)
   --port <port>              Port HTTP Dikaricloud (default: 8080)
   --admin-user <username>    Username admin awal (default: admin)
   --admin-email <email>      Email admin awal (default: admin@dikaricloud.local)
@@ -83,20 +92,17 @@ Contoh:
   # Wizard interaktif di Proxmox Host:
   bash deploy/proxmox-create-lxc.sh
 
-  # Satu perintah otomatis (IP statis + bind-mount HDD Proxmox di /mnt/pve/hdd-data):
-  bash deploy/proxmox-create-lxc.sh -y \
-    --ctid 105 \
-    --mode docker \
-    --storage local-lvm \
-    --ip 192.168.1.50/24 --gw 192.168.1.1 \
-    --host-data-dir /mnt/pve/hdd-data/dikaricloud-data
+  # Provision otomatis dengan ID tersedia berikutnya dan jaringan DHCP:
+  bash deploy/proxmox-create-lxc.sh -y --mode docker
 EOF
 }
 
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --ctid) CTID="$2"; shift 2 ;;
+      --ctid)
+        [[ $# -ge 2 && -n "$2" ]] || { err "Opsi --ctid membutuhkan ID."; exit 1; }
+        CTID="$2"; shift 2 ;;
       --hostname) CT_HOSTNAME="$2"; shift 2 ;;
       --mode) MODE="$2"; shift 2 ;;
       --storage) STORAGE="$2"; shift 2 ;;
@@ -108,6 +114,18 @@ parse_args() {
       --ip) IP_ADDR="$2"; shift 2 ;;
       --gw) GATEWAY="$2"; shift 2 ;;
       --host-data-dir) HOST_DATA_DIR="$2"; shift 2 ;;
+      --host-data-mount)
+        [[ $# -ge 2 && -n "$2" ]] || { err "Opsi --host-data-mount membutuhkan titik mount."; exit 1; }
+        HOST_DATA_MOUNT="$2"; shift 2 ;;
+      --host-data-uuid)
+        [[ $# -ge 2 && -n "$2" ]] || { err "Opsi --host-data-uuid membutuhkan UUID filesystem."; exit 1; }
+        HOST_DATA_UUID="$2"; shift 2 ;;
+      --guest-data-dir)
+        [[ $# -ge 2 && -n "$2" ]] || { err "Opsi --guest-data-dir membutuhkan direktori."; exit 1; }
+        GUEST_DATA_DIR="$2"; shift 2 ;;
+      --install-dir)
+        [[ $# -ge 2 && -n "$2" ]] || { err "Opsi --install-dir membutuhkan direktori."; exit 1; }
+        INSTALL_DIR="$2"; shift 2 ;;
       --port) PORT="$2"; shift 2 ;;
       --admin-user) ADMIN_USER="$2"; shift 2 ;;
       --admin-email) ADMIN_EMAIL="$2"; shift 2 ;;
@@ -140,8 +158,8 @@ require_proxmox_host() {
     err "Skrip ini harus dijalankan sebagai root di Node Proxmox VE."
     exit 1
   fi
-  if ! command -v pct >/dev/null 2>&1 || ! command -v pveam >/dev/null 2>&1; then
-    err "Perintah 'pct' / 'pveam' tidak ditemukan."
+  if ! command -v pct >/dev/null 2>&1 || ! command -v pveam >/dev/null 2>&1 || ! command -v pvesh >/dev/null 2>&1; then
+    err "Perintah 'pct', 'pveam', atau 'pvesh' tidak ditemukan."
     echo "Skrip ini khusus dijalankan di Host Proxmox VE (node PVE)."
     echo "Jika Anda sudah berada DI DALAM LXC / VM Debian/Ubuntu, jalankan:"
     echo "  sudo bash deploy/install.sh"
@@ -150,8 +168,10 @@ require_proxmox_host() {
 }
 
 interactive_prompt() {
-  local def_ctid input_val
-  def_ctid="${CTID:-$(pvesh get /cluster/nextid 2>/dev/null || echo 105)}"
+  local def_ctid="$CTID" input_val
+  if [[ -z "$def_ctid" ]]; then
+    def_ctid="$(pvesh get /cluster/nextid 2>/dev/null)" || def_ctid=""
+  fi
 
   echo ""
   echo "${C_BOLD}================================================================${C_RESET}"
@@ -159,7 +179,7 @@ interactive_prompt() {
   echo "${C_BOLD}================================================================${C_RESET}"
   echo ""
 
-  read -r -p "ID LXC Container (CTID) [${def_ctid}]: " input_val
+  read -r -p "ID LXC Container (CTID) [${def_ctid:-isi ID yang tersedia}]: " input_val
   CTID="${input_val:-$def_ctid}"
 
   read -r -p "Hostname Container [${CT_HOSTNAME}]: " input_val
@@ -201,8 +221,15 @@ interactive_prompt() {
     GATEWAY="${input_val:-$GATEWAY}"
   fi
 
-  read -r -p "Path disk Host Proxmox untuk bind-mount ke /mnt/dikaricloud-data (kosong = pakai disk LXC): " input_val
+  read -r -p "Direktori data di host Proxmox (kosong = pakai disk LXC): " input_val
   HOST_DATA_DIR="${input_val:-$HOST_DATA_DIR}"
+
+  set_default_guest_data_dir
+  read -r -p "Direktori data di LXC [${GUEST_DATA_DIR}]: " input_val
+  GUEST_DATA_DIR="${input_val:-$GUEST_DATA_DIR}"
+
+  read -r -p "Direktori instalasi di LXC [${INSTALL_DIR}]: " input_val
+  INSTALL_DIR="${input_val:-$INSTALL_DIR}"
 
   read -r -p "Port HTTP Dikaricloud [${PORT}]: " input_val
   PORT="${input_val:-$PORT}"
@@ -241,8 +268,53 @@ ensure_debian_template() {
   TMPL_VOLUME="${TEMPLATE_STORAGE}:vztmpl/${tmpl_name}"
 }
 
+set_default_guest_data_dir() {
+  if [[ -z "$GUEST_DATA_DIR" ]]; then
+    if [[ -n "$HOST_DATA_DIR" ]]; then
+      GUEST_DATA_DIR="/mnt/dikaricloud-data"
+    else
+      GUEST_DATA_DIR="/var/lib/dikaricloud"
+    fi
+  fi
+}
+
+check_host_data_mount() {
+  local path="$1" target options uuid device signature expected_mount
+  if ! target="$(findmnt -n -o TARGET -T "$path")" || [[ -z "$target" || "$target" == / ]]; then
+    err "Mount data Proxmox belum aktif untuk '$path'. Pasang disk host sebelum provisioning."
+    return 1
+  fi
+  if [[ -n "$HOST_DATA_MOUNT" ]]; then
+    expected_mount="$(realpath -e -- "$HOST_DATA_MOUNT")" || return 1
+    if [[ "$target" != "$expected_mount" ]]; then
+      err "Mount data aktual '$target' berbeda dari '$expected_mount'."
+      return 1
+    fi
+  fi
+  if ! options="$(findmnt -n -o OPTIONS -T "$path")" || [[ ",$options," != *,rw,* ]]; then
+    err "Mount data '$target' harus dalam mode baca-tulis."
+    return 1
+  fi
+  uuid="$(findmnt -n -o UUID -T "$path")" || return 1
+  device="$(findmnt -n -o SOURCE -T "$path")" || return 1
+  if [[ -z "$device" ]]; then
+    err "Sumber mount data '$target' tidak dapat dikonfirmasi."
+    return 1
+  fi
+  if [[ -n "$HOST_DATA_UUID" && "$uuid" != "$HOST_DATA_UUID" ]]; then
+    err "UUID filesystem mount '$target' berbeda dari UUID yang diharapkan."
+    return 1
+  fi
+  signature="$target|$device|$uuid"
+  if [[ -n "$HOST_MOUNT_SIGNATURE" && "$signature" != "$HOST_MOUNT_SIGNATURE" ]]; then
+    err "Mount data '$target' berubah selama provisioning."
+    return 1
+  fi
+  HOST_MOUNT_SIGNATURE="$signature"
+}
+
 prepare_host_data_dir() {
-  local target normalized entry current owner
+  local target normalized entry current owner mount_probe
   if [[ "$HOST_DATA_DIR" != /* || "$HOST_DATA_DIR" == *[,=:]* || "$HOST_DATA_DIR" =~ [[:cntrl:]] ]]; then
     err "Gunakan path absolut direktori khusus Dikaricloud tanpa karakter pemisah mount."
     return 1
@@ -258,8 +330,12 @@ prepare_host_data_dir() {
     err "Direktori induk data belum tersedia. Periksa mount disk host."
     return 1
   fi
+  mount_probe="$target"
+  [[ -e "$mount_probe" ]] || mount_probe="$(dirname -- "$target")"
+  check_host_data_mount "$mount_probe" || return 1
   if [[ ! -e "$target" ]]; then
     mkdir -m 0750 -- "$target" || return 1
+    # Fresh unprivileged Proxmox CTs use the default mapping of guest UID/GID 1000.
     chown --no-dereference 101000:101000 -- "$target" || return 1
   else
     if [[ ! -d "$target" ]]; then
@@ -275,7 +351,7 @@ prepare_host_data_dir() {
     for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
       [[ -e "$entry" || -L "$entry" ]] || continue
       case "${entry##*/}" in
-        users|uploads|thumbs|backups)
+        users|uploads|thumbs|backups|.moves)
           if [[ -d "$entry" && ! -L "$entry" ]]; then continue; fi
           ;;
       esac
@@ -284,6 +360,14 @@ prepare_host_data_dir() {
     done
   fi
   HOST_DATA_DIR="$target"
+}
+
+validate_guest_path() {
+  local directory="$1" option="$2"
+  if [[ ! "$directory" =~ ^(/[A-Za-z0-9_.-]+)+$ || "$directory/" == */./* || "$directory/" == */../* ]]; then
+    err "Gunakan path absolut kanonis tanpa spasi atau pemisah mount untuk $option."
+    return 1
+  fi
 }
 
 main() {
@@ -302,9 +386,34 @@ main() {
     interactive_prompt
   else
     apply_mode_defaults
-    if [ -z "$CTID" ]; then
-      CTID="$(pvesh get /cluster/nextid)"
-    fi
+  fi
+
+  if [[ -z "$CTID" ]]; then
+    CTID="$(pvesh get /cluster/nextid)" || {
+      err "ID berikutnya tidak dapat dibaca dari Proxmox. Tentukan --ctid yang tersedia."
+      exit 1
+    }
+  fi
+  if [[ ! "$CTID" =~ ^[1-9][0-9]{2,8}$ ]]; then
+    err "CTID harus berupa angka 100 hingga 999999999."
+    exit 1
+  fi
+  if ! pvesh get /cluster/nextid --vmid "$CTID" >/dev/null; then
+    err "CTID $CTID tidak dapat dikonfirmasi tersedia di Proxmox."
+    exit 1
+  fi
+
+  if [[ -z "$HOST_DATA_DIR" && ( -n "$HOST_DATA_MOUNT" || -n "$HOST_DATA_UUID" ) ]]; then
+    err "Opsi mount atau UUID host memerlukan --host-data-dir."
+    exit 1
+  fi
+  set_default_guest_data_dir
+  validate_guest_path "$GUEST_DATA_DIR" --guest-data-dir || exit 1
+  validate_guest_path "$INSTALL_DIR" --install-dir || exit 1
+  if [[ "$GUEST_DATA_DIR" == "$INSTALL_DIR" || "$GUEST_DATA_DIR" == "$INSTALL_DIR/"* ||
+        "$INSTALL_DIR" == "$GUEST_DATA_DIR/"* ]]; then
+    err "Gunakan direktori data dan instalasi yang terpisah di LXC."
+    exit 1
   fi
 
   if [ "$IP_ADDR" != "dhcp" ] && [ -z "$GATEWAY" ]; then
@@ -312,15 +421,13 @@ main() {
     exit 1
   fi
 
-  if pct status "$CTID" >/dev/null 2>&1; then
-    err "LXC CTID ${CTID} sudah ada di Proxmox! Gunakan --ctid lain yang belum terpakai."
-    exit 1
-  fi
-
   if [ -n "$HOST_DATA_DIR" ]; then
     prepare_host_data_dir || exit 1
   fi
   ensure_debian_template
+  if [[ -n "$HOST_DATA_DIR" ]]; then
+    check_host_data_mount "$HOST_DATA_DIR" || exit 1
+  fi
 
   local net_spec
   if [ "$IP_ADDR" = "dhcp" ]; then
@@ -339,12 +446,14 @@ main() {
     --net0 "$net_spec" \
     --unprivileged 1 \
     --features nesting=1,keyctl=1 \
-    --onboot 1 \
+    --onboot 0 \
     --start 0
 
   if [ -n "$HOST_DATA_DIR" ]; then
-    info "Menyiapkan bind-mount storage Host Proxmox '${HOST_DATA_DIR}' -> '/mnt/dikaricloud-data' (UID 101000:101000)..."
-    pct set "$CTID" -mp0 "${HOST_DATA_DIR},mp=/mnt/dikaricloud-data,backup=0"
+    check_host_data_mount "$HOST_DATA_DIR" || exit 1
+    info "Menyiapkan bind mount '${HOST_DATA_DIR}' -> '${GUEST_DATA_DIR}' (UID 101000:101000)..."
+    pct set "$CTID" -mp0 "${HOST_DATA_DIR},mp=${GUEST_DATA_DIR},backup=0"
+    check_host_data_mount "$HOST_DATA_DIR" || exit 1
   fi
 
   info "Menyalakan LXC Container ${CTID}..."
@@ -363,8 +472,20 @@ main() {
     warn "Default route belum terdeteksi setelah 25 detik — mencoba melanjutkan instalasi..."
   fi
 
-  info "Menyalin source code Dikaricloud ke /opt/dikaricloud di dalam LXC ${CTID}..."
-  pct exec "$CTID" -- mkdir -p /opt/dikaricloud
+  local guest_path
+  for guest_path in "$INSTALL_DIR" "$GUEST_DATA_DIR"; do
+    if [[ "$(pct exec "$CTID" -- realpath -m -- "$guest_path")" != "$guest_path" ]]; then
+      err "Path '$guest_path' harus kanonis dan tanpa symlink di LXC."
+      exit 1
+    fi
+  done
+
+  if [[ -n "$HOST_DATA_DIR" ]]; then
+    check_host_data_mount "$HOST_DATA_DIR" || exit 1
+  fi
+
+  info "Menyalin source code Dikaricloud ke ${INSTALL_DIR} di dalam LXC ${CTID}..."
+  pct exec "$CTID" -- mkdir -p -- "$INSTALL_DIR"
   tar --exclude='.git' \
       --exclude='node_modules' \
       --exclude='frontend/node_modules' \
@@ -377,25 +498,28 @@ main() {
       --exclude='initial_admin_credentials.txt' \
       --exclude='.initial-admin-password-*' \
       --exclude='.env' \
-      -cf - -C "$REPO_DIR" . | pct exec "$CTID" -- tar -xf - -C /opt/dikaricloud
+      -cf - -C "$REPO_DIR" . | pct exec "$CTID" -- tar -xf - -C "$INSTALL_DIR"
 
   info "Menjalankan installer Dikaricloud di dalam LXC ${CTID} (mode=${MODE})..."
   local ct_ip
   ct_ip="$(pct exec "$CTID" -- hostname -I | awk '{print $1}')"
   if [ -z "$ct_ip" ]; then err "Alamat LAN kontainer belum tersedia."; exit 1; fi
   local install_cmd=(
-    bash /opt/dikaricloud/deploy/install.sh
+    bash "$INSTALL_DIR/deploy/install.sh"
     --unattended
     --mode "$MODE"
     --bind-ip "$ct_ip"
     --port "$PORT"
-    --install-dir /opt/dikaricloud
-    --config-dir /opt/dikaricloud/config
-    --data-dir /mnt/dikaricloud-data
+    --install-dir "$INSTALL_DIR"
+    --config-dir "$INSTALL_DIR/config"
+    --data-dir "$GUEST_DATA_DIR"
     --admin-user "$ADMIN_USER"
     --admin-email "$ADMIN_EMAIL"
     --tz "$TZ_NAME"
   )
+  if [[ -z "$HOST_DATA_DIR" ]]; then
+    install_cmd+=(--data-on-rootfs)
+  fi
   if [ -n "$ADMIN_PASS_FILE" ]; then
     pct exec "$CTID" -- "${install_cmd[@]}" --admin-pass-file /dev/stdin < "$ADMIN_PASS_FILE"
   elif [ -n "$ADMIN_PASS" ]; then
@@ -403,6 +527,7 @@ main() {
   else
     pct exec "$CTID" -- "${install_cmd[@]}"
   fi
+  pct set "$CTID" --onboot 1
 
   echo ""
   echo "${C_GREEN}${C_BOLD}================================================================${C_RESET}"
@@ -414,12 +539,16 @@ main() {
     echo "  IP LXC & Web UI  : http://${ct_ip}:${PORT}"
   fi
   if [ -n "$HOST_DATA_DIR" ]; then
-    echo "  Disk Bind-Mount  : ${HOST_DATA_DIR} -> /mnt/dikaricloud-data"
+    echo "  Disk Bind-Mount  : ${HOST_DATA_DIR} -> ${GUEST_DATA_DIR}"
+  else
+    echo "  Data LXC         : ${GUEST_DATA_DIR}"
   fi
   echo "  Masuk Shell LXC  : pct enter ${CTID}"
-  echo "  Cek Status       : pct exec ${CTID} -- bash /opt/dikaricloud/deploy/install.sh --status"
+  echo "  Cek Status       : pct exec ${CTID} -- bash ${INSTALL_DIR}/deploy/install.sh --install-dir ${INSTALL_DIR} --status"
   echo "${C_GREEN}${C_BOLD}================================================================${C_RESET}"
   echo ""
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

@@ -9,12 +9,13 @@ import (
 	"io"
 	"net/url"
 	"strconv"
+	"time"
 
 	"dikaricloud/backend/internal/pkg/streamblock"
 )
 
 // Verify each aligned block before handing its requested bytes to Windows.
-func (s *streamCatalog) readBlocks(ctx context.Context, r record, off, length int64, emit func(int64, []byte) error) (bool, error) {
+func (s *streamCatalog) readBlocks(ctx context.Context, r record, off, length int64, firstBlockTimeout time.Duration, emit func(int64, []byte) error) (bool, error) {
 	end := off + length
 	last := (end - 1) / streamblock.Size
 	buf := make([]byte, streamblock.Size)
@@ -22,8 +23,16 @@ func (s *streamCatalog) readBlocks(ctx context.Context, r record, off, length in
 	for block := first; block <= last; {
 		count := min(last-block+1, int64(streamblock.MaxRequest), streamblock.PerPage-block%streamblock.PerPage)
 		route := fmt.Sprintf("/nodes/%s/sync-blocks?revision=%s&start=%d&count=%d", url.PathEscape(r.ID), r.Hash, block, count)
-		res, err := s.client.request(ctx, "GET", route, nil, "", 0)
+		work, cancel := context.WithCancelCause(ctx)
+		// An unindexed revision can flush headers long before its first block.
+		firstBlock := time.AfterFunc(firstBlockTimeout, func() { cancel(context.DeadlineExceeded) })
+		res, err := s.client.request(work, "GET", route, nil, "", 0)
 		if err != nil {
+			firstBlock.Stop()
+			if cause := context.Cause(work); cause != nil {
+				err = cause
+			}
+			cancel(nil)
 			var api *apiError
 			if block == first && errors.As(err, &api) && api.status == 404 {
 				return false, nil
@@ -49,6 +58,9 @@ func (s *streamCatalog) readBlocks(ctx context.Context, r record, off, length in
 				if _, err := io.ReadFull(res.Body, data); err != nil {
 					return err
 				}
+				if i == 0 {
+					firstBlock.Stop()
+				}
 				sum := sha256.Sum256(data)
 				if !bytes.Equal(sum[:], expected[:]) {
 					return errors.New("verifikasi SHA-256 blok gagal")
@@ -61,6 +73,11 @@ func (s *streamCatalog) readBlocks(ctx context.Context, r record, off, length in
 			}
 			return nil
 		}()
+		firstBlock.Stop()
+		if cause := context.Cause(work); cause != nil {
+			err = cause
+		}
+		cancel(nil)
 		if err != nil {
 			return true, err
 		}

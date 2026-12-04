@@ -42,6 +42,15 @@ func (h *Handler) TrashNodes(r *http.Request, userID string, nodeIDs []string) (
 	return count, nil
 }
 
+func (h *Handler) TrashDuplicates(r *http.Request, userID string, copies []nodes.DuplicateCopy) (int, error) {
+	count, err := h.svc.TrashDuplicates(r.Context(), userID, copies)
+	if count > 0 {
+		h.audit.Log(r.Context(), audit.Entry{ActorUserID: &userID, Action: "FILE_TRASH", TargetType: "NODE",
+			IPAddress: middleware.ClientIP(r), UserAgent: r.UserAgent(), Metadata: map[string]any{"count": count}})
+	}
+	return count, err
+}
+
 func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	u := middleware.CurrentUser(r)
 	items, err := h.svc.ListTrash(r.Context(), u.ID)

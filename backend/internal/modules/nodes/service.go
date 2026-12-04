@@ -595,7 +595,7 @@ func (s *Service) RenameNode(ctx context.Context, userID, nodeID, rawNewName str
 		return nil, err
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -624,13 +624,8 @@ func (s *Service) RenameNode(ctx context.Context, userID, nodeID, rawNewName str
 		}
 	}
 
-	if err := storage.AtomicMove(oldDiskPath, newDiskPath); err != nil {
+	if err := storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, oldDiskPath, newDiskPath); err != nil {
 		return nil, fmt.Errorf("rename physical file: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		_ = storage.AtomicMove(newDiskPath, oldDiskPath)
-		return nil, err
 	}
 
 	return s.GetActiveNode(ctx, userID, node.ID)
@@ -699,7 +694,7 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 			return nil, err
 		}
 
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -731,14 +726,9 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 			}
 		}
 
-		if err := storage.AtomicMove(oldDisk, newDisk); err != nil {
+		if err := storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, oldDisk, newDisk); err != nil {
 			_ = tx.Rollback()
 			return nil, fmt.Errorf("move physical path: %w", err)
-		}
-
-		if err := tx.Commit(); err != nil {
-			_ = storage.AtomicMove(newDisk, oldDisk)
-			return nil, err
 		}
 
 		updated, err := s.GetActiveNode(ctx, userID, n.ID)
@@ -848,7 +838,7 @@ func (s *Service) AvailableUploadBytes(ctx context.Context, userID string) (int6
 	err := s.db.QueryRowContext(ctx, `
 		SELECT quota_bytes, used_bytes, (SELECT COALESCE(SUM(total_size-replacement_credit), 0)
 			FROM upload_sessions WHERE user_id = u.id AND expires_at > ?1),
-			(SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE expires_at > ?1)
+			(SELECT COALESCE(SUM(total_size-COALESCE(staged_bytes,0)), 0) FROM upload_sessions WHERE expires_at > ?1)
 		FROM users u WHERE u.id = ?2
 	`, time.Now().UTC().Format(time.RFC3339), userID).Scan(&quota, &used, &reserved, &staged)
 	if err != nil {
@@ -994,7 +984,7 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 			return nil, err
 		}
 		(*committed)++
-		if src.ThumbStatus == "READY" && s.thumbs != nil {
+		if s.thumbs != nil && (src.ThumbStatus == "READY" || src.ThumbStatus == "PENDING") {
 			s.thumbs.Enqueue(media.Job{NodeID: newID, UserID: userID, Revision: src.SHA256, MimeType: src.MimeType, Ext: src.Extension})
 		}
 		return s.GetActiveNode(ctx, userID, newID)

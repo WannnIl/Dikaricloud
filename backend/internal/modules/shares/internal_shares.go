@@ -532,25 +532,43 @@ func (s *Service) UploadSharedFile(ctx context.Context, actorUserID, shareID, pa
 		}
 	}
 
+	tmpPath, written, err := s.stageSharedUpload(body, declaredSize)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer os.Remove(tmpPath)
+	return s.publishSharedUpload(ctx, actorUserID, rec, rootNode, targetFolder, cleanName, tmpPath, written)
+}
+
+func (s *Service) stageSharedUpload(body io.Reader, limit int64) (string, int64, error) {
 	tmpPath := filepath.Join(s.cfg.UploadsDir(), "shared-"+id.NewUUID()+".part")
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("create temp upload: %w", err)
+		return "", 0, fmt.Errorf("create temp upload: %w", err)
 	}
-	defer os.Remove(tmpPath)
+
 	buf := make([]byte, 128*1024)
-	written, copyErr := io.CopyBuffer(out, body, buf)
+	written, copyErr := io.CopyBuffer(out, io.LimitReader(body, limit+1), buf)
+	if copyErr == nil && written > limit {
+		copyErr = nodes.ErrQuotaExceeded
+	}
 	if copyErr == nil {
 		copyErr = out.Sync()
 	}
 	closeErr := out.Close()
 	if copyErr != nil {
-		return nil, "", "", copyErr
+		_ = os.Remove(tmpPath)
+		return "", 0, copyErr
 	}
 	if closeErr != nil {
-		return nil, "", "", closeErr
+		_ = os.Remove(tmpPath)
+		return "", 0, closeErr
 	}
 
+	return tmpPath, written, nil
+}
+
+func (s *Service) publishSharedUpload(ctx context.Context, actorUserID string, rec *InternalShareRecord, rootNode, targetFolder *nodes.Node, cleanName, tmpPath string, written int64) (*nodes.Node, string, string, error) {
 	realMime, ext := storage.DetectMimeAndExt(tmpPath, cleanName)
 	shaHex, err := storage.ComputeFileSHA256(tmpPath)
 	if err != nil {

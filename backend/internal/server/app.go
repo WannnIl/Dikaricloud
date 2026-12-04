@@ -24,6 +24,7 @@ import (
 	"dikaricloud/backend/internal/modules/trash"
 	"dikaricloud/backend/internal/modules/uploads"
 	"dikaricloud/backend/internal/pkg/response"
+	"dikaricloud/backend/internal/storage"
 )
 
 type App struct {
@@ -45,6 +46,11 @@ func NewApp(cfg *config.Config) (*App, error) {
 
 	db, err := database.Open(cfg.DBPath())
 	if err != nil {
+		return nil, err
+	}
+
+	if err := storage.RecoverFileMoves(context.Background(), db, cfg.DataDir); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 
@@ -178,7 +184,6 @@ func NewApp(cfg *config.Config) (*App, error) {
 				sr.Get("/", sharesHandler.List)
 				sr.Post("/", sharesHandler.Create)
 				sr.Patch("/{id}", sharesHandler.Update)
-				sr.Get("/{id}/password", sharesHandler.RevealPassword)
 				sr.Delete("/{id}", sharesHandler.Delete)
 				sr.Get("/members", sharesHandler.ListMembers)
 				sr.Get("/internal", sharesHandler.ListInternal)

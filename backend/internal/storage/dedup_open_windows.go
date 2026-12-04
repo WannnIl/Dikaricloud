@@ -5,8 +5,8 @@ import (
 	"os"
 )
 
-// Allow Drive edits and moves while retaining an identity handle for the later link.
-func openDedupCandidate(path string) (*os.File, error) {
+// Keep the revision open while allowing another request to move or replace its path.
+func openMovableFile(path string) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err

@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: dikaricloud:latest
+    image: ${DIKARICLOUD_IMAGE:-dikaricloud:latest}
     container_name: dikaricloud
     restart: unless-stopped
     env_file:

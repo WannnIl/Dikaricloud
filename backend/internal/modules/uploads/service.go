@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"dikaricloud/backend/internal/config"
+	"dikaricloud/backend/internal/database"
 	"dikaricloud/backend/internal/media"
 	"dikaricloud/backend/internal/modules/nodes"
 	"dikaricloud/backend/internal/pkg/id"
@@ -63,6 +64,7 @@ type Service struct {
 	cfg      *config.Config
 	nodesSvc *nodes.Service
 	thumbs   *media.ThumbnailService
+	staging  sync.RWMutex    // Serialize physical reservation admission with acknowledged writes.
 	locks    [256]sync.Mutex // Stable even across late chunk retries and session expiry.
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -192,6 +194,8 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 		credit = min(priorSize, in.TotalSize)
 		guard = cond.fingerprint()
 	}
+	s.staging.Lock()
+	defer s.staging.Unlock()
 	disk, err := storage.GetDiskUsage(s.cfg.UploadsDir())
 	if err != nil {
 		return nil, err
@@ -201,7 +205,7 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 	uploadID := id.NewUUID()
 	tempPath := filepath.Join(s.cfg.UploadsDir(), uploadID+".part")
 
-	f, err := os.OpenFile(tempPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o640)
+	f, err := os.OpenFile(tempPath, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o640)
 	if err != nil {
 		return nil, fmt.Errorf("create staging file: %w", err)
 	}
@@ -221,11 +225,11 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 		INSERT INTO upload_sessions (
 			id, user_id, target_parent_id, file_name, relative_path, mime_type,
 			total_size, chunk_size, total_chunks, uploaded_bitmap, temp_path, expires_at, created_at, updated_at,
-			replacement_credit, replacement_guard
-		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			replacement_credit, replacement_guard, staged_bytes
+		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0
 		FROM users WHERE id = ? AND (quota_bytes <= 0 OR ? = 0 OR
 			? <= quota_bytes - used_bytes - (SELECT COALESCE(SUM(total_size-replacement_credit), 0) FROM upload_sessions WHERE user_id = ? AND expires_at > ?))
-		AND (? = 0 OR ? <= ? - (SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE expires_at > ?))
+		AND (? = 0 OR ? <= ? - (SELECT COALESCE(SUM(total_size-COALESCE(staged_bytes,0)), 0) FROM upload_sessions WHERE expires_at > ?))
 	`,
 		uploadID, in.UserID, targetParentID, cleanFileName, cleanRelPath, mimeType,
 		in.TotalSize, chunkSize, totalChunks, bitmapHex, tempPath,
@@ -286,17 +290,21 @@ func (s *Service) GetStatus(ctx context.Context, userID, uploadID string) (*Sess
 }
 
 func (s *Service) ExpectedChunkLength(ctx context.Context, userID, uploadID string, chunkIndex int) (int64, error) {
-	rec, err := s.loadSession(ctx, userID, uploadID)
+	var totalSize, chunkSize int64
+	var totalChunks int
+	err := s.db.QueryRowContext(ctx, `SELECT total_size, chunk_size, total_chunks FROM upload_sessions
+		WHERE id=? AND user_id=? AND expires_at>?`, uploadID, userID, time.Now().UTC().Format(time.RFC3339)).
+		Scan(&totalSize, &chunkSize, &totalChunks)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrUploadNotFound
+	}
 	if err != nil {
 		return 0, err
 	}
-	if chunkIndex < 0 || chunkIndex >= rec.totalChunks {
+	if chunkIndex < 0 || chunkIndex >= totalChunks {
 		return 0, ErrInvalidChunkIndex
 	}
-	if chunkIndex == rec.totalChunks-1 {
-		return rec.totalSize - int64(chunkIndex)*rec.chunkSize, nil
-	}
-	return rec.chunkSize, nil
+	return min(chunkSize, totalSize-int64(chunkIndex)*chunkSize), nil
 }
 
 func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunkIndex int, data []byte, expectedSHA256 string) (*SessionStatus, error) {
@@ -327,7 +335,10 @@ func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunk
 		}
 	}
 
-	// Direct offset WriteAt onto staging .part file (zero post-upload concatenation required!)
+	s.staging.RLock()
+	defer s.staging.RUnlock()
+
+	// Direct offset WriteAt onto the staging file.
 	f, err := os.OpenFile(rec.tempPath, os.O_WRONLY, 0o640)
 	if err != nil {
 		return nil, ErrUploadNotFound
@@ -343,20 +354,23 @@ func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunk
 	}
 
 	setChunkBit(rec.bitmap, chunkIndex)
+	uploaded := listUploadedChunks(rec.bitmap, rec.totalChunks)
+	staged := stagedChunkBytes(len(uploaded), hasChunkBit(rec.bitmap, rec.totalChunks-1), rec.totalSize, rec.chunkSize, rec.totalChunks)
 	bitmapHex := hex.EncodeToString(rec.bitmap)
 	now := time.Now().UTC()
 	newExpires := now.Add(s.cfg.UploadSessionTTL).Format(time.RFC3339)
 
-	_, err = s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 		UPDATE upload_sessions
-		SET uploaded_bitmap = ?, expires_at = ?, updated_at = ?
+		SET uploaded_bitmap = ?, staged_bytes = ?, expires_at = ?, updated_at = ?
 		WHERE id = ? AND user_id = ?
-	`, bitmapHex, newExpires, now.Format(time.RFC3339), uploadID, userID)
+	`, bitmapHex, staged, newExpires, now.Format(time.RFC3339), uploadID, userID)
 	if err != nil {
 		return nil, err
 	}
-
-	uploaded := listUploadedChunks(rec.bitmap, rec.totalChunks)
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return nil, errors.Join(ErrUploadNotFound, err)
+	}
 	return &SessionStatus{
 		UploadID:       rec.id,
 		FileName:       rec.fileName,
@@ -497,20 +511,16 @@ func (s *Service) CancelUpload(ctx context.Context, userID, uploadID string) (bo
 	mu.Lock()
 	defer mu.Unlock()
 
-	var tempPath string
-	err := s.db.QueryRowContext(ctx, "SELECT temp_path FROM upload_sessions WHERE id = ? AND user_id = ?", uploadID, userID).Scan(&tempPath)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	result, err := s.db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ? AND user_id = ?", uploadID, userID)
 	if err != nil {
 		return false, err
 	}
-
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ? AND user_id = ?", uploadID, userID); err != nil {
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
 		return false, err
 	}
-	if tempPath != "" {
-		_ = os.Remove(tempPath)
+	if err := database.RemoveUploadStaging(ctx, s.db, s.cfg.UploadsDir(), uploadID); err != nil {
+		log.Printf("[UPLOAD-GC] Deferred cancellation cleanup: %v", err)
 	}
 	return true, nil
 }
@@ -535,16 +545,20 @@ func (s *Service) loadSession(ctx context.Context, userID, uploadID string) (*se
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, user_id, target_parent_id, file_name, total_size, chunk_size, total_chunks, uploaded_bitmap, temp_path, expires_at, replacement_guard
+		SELECT id, user_id, target_parent_id, file_name, total_size, chunk_size, total_chunks, uploaded_bitmap, expires_at, replacement_guard
 		FROM upload_sessions
 		WHERE id = ? AND user_id = ? AND expires_at > ?
 	`, uploadID, userID, nowStr).Scan(
 		&r.id, &r.userID, &r.targetParentID, &r.fileName,
-		&r.totalSize, &r.chunkSize, &r.totalChunks, &bitmapHex, &r.tempPath, &r.expiresAt, &r.replacementGuard,
+		&r.totalSize, &r.chunkSize, &r.totalChunks, &bitmapHex, &r.expiresAt, &r.replacementGuard,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUploadNotFound
 	}
+	if err != nil {
+		return nil, err
+	}
+	r.tempPath, err = database.UploadStagingPath(s.cfg.UploadsDir(), r.id)
 	if err != nil {
 		return nil, err
 	}
@@ -621,32 +635,65 @@ func (s *Service) cleanExpiredUploads() {
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	_, _ = s.db.ExecContext(ctx, "DELETE FROM upload_receipts WHERE expires_at <= ?", nowStr)
-	rows, err := s.db.QueryContext(ctx, "SELECT id, temp_path FROM upload_sessions WHERE expires_at <= ?", nowStr)
-	if err != nil {
-		return
+	if _, err := database.PurgeUploadStaging(ctx, s.db, s.cfg.UploadsDir(), nowStr); err != nil {
+		log.Printf("[UPLOAD-GC] %v", err)
 	}
-	type expiredItem struct{ id, path string }
-	var expired []expiredItem
-	for rows.Next() {
-		var it expiredItem
-		if rows.Scan(&it.id, &it.path) == nil {
-			expired = append(expired, it)
-		}
+	if err := s.backfillStagedBytes(ctx); err != nil {
+		log.Printf("[UPLOAD-GC] Count bytes for existing sessions: %v", err)
 	}
-	rows.Close()
+}
 
-	for _, it := range expired {
-		mu := s.lockFor(it.id)
-		mu.Lock()
-		res, err := s.db.ExecContext(ctx, "DELETE FROM upload_sessions WHERE id = ? AND expires_at <= ?", it.id, nowStr)
-		if err == nil {
-			if n, _ := res.RowsAffected(); n == 1 && it.path != "" {
-				_ = os.Remove(it.path)
-				log.Printf("[UPLOAD-GC] Cleaned abandoned upload session id=%s", it.id)
-			}
+func (s *Service) backfillStagedBytes(ctx context.Context) error {
+	var after string
+	for {
+		rows, err := s.db.QueryContext(ctx, `SELECT id,total_size,chunk_size,total_chunks,uploaded_bitmap
+			FROM upload_sessions WHERE staged_bytes IS NULL AND id>? ORDER BY id LIMIT 32`, after)
+		if err != nil {
+			return err
 		}
-		mu.Unlock()
+		type sessionBytes struct {
+			id   string
+			size int64
+		}
+		var missing []sessionBytes
+		for rows.Next() {
+			var entry sessionBytes
+			var total, chunk int64
+			var count int
+			var encoded string
+			if err := rows.Scan(&entry.id, &total, &chunk, &count, &encoded); err != nil {
+				rows.Close()
+				return err
+			}
+			if bitmap, err := hex.DecodeString(encoded); err == nil {
+				uploaded := listUploadedChunks(bitmap, count)
+				entry.size = stagedChunkBytes(len(uploaded), hasChunkBit(bitmap, count-1), total, chunk, count)
+			}
+			missing = append(missing, entry)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil || len(missing) == 0 {
+			return err
+		}
+		for _, entry := range missing {
+			s.staging.RLock()
+			_, err := s.db.ExecContext(ctx, "UPDATE upload_sessions SET staged_bytes=? WHERE id=? AND staged_bytes IS NULL", entry.size, entry.id)
+			s.staging.RUnlock()
+			if err != nil {
+				return err
+			}
+			after = entry.id
+		}
 	}
+}
+
+func stagedChunkBytes(uploaded int, includesTail bool, total, chunk int64, count int) int64 {
+	staged := int64(uploaded) * chunk
+	if includesTail {
+		staged = int64(uploaded-1)*chunk + total - int64(count-1)*chunk
+	}
+	return staged
 }
 
 func newBitmap(totalChunks int) []byte {

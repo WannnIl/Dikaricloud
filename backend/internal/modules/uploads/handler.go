@@ -1,12 +1,15 @@
 package uploads
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sync/semaphore"
 
 	"dikaricloud/backend/internal/config"
 	"dikaricloud/backend/internal/middleware"
@@ -17,13 +20,16 @@ import (
 )
 
 type Handler struct {
-	svc   *Service
-	cfg   *config.Config
-	audit *audit.Service
+	svc         *Service
+	cfg         *config.Config
+	audit       *audit.Service
+	chunkLimit  int64
+	chunkBudget *semaphore.Weighted
 }
 
 func NewHandler(svc *Service, cfg *config.Config, auditSvc *audit.Service) *Handler {
-	return &Handler{svc: svc, cfg: cfg, audit: auditSvc}
+	chunkLimit := max(int64(128<<20), cfg.MaxChunkSizeBytes)
+	return &Handler{svc: svc, cfg: cfg, audit: auditSvc, chunkLimit: chunkLimit, chunkBudget: semaphore.NewWeighted(chunkLimit)}
 }
 
 func (h *Handler) Init(w http.ResponseWriter, r *http.Request) {
@@ -76,11 +82,21 @@ func (h *Handler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Bound request body strictly to expectedLen + 1 byte to reject oversized streams cleanly
-	r.Body = http.MaxBytesReader(w, r.Body, expectedLen+1024)
-	defer r.Body.Close()
+	if expectedLen <= 0 || expectedLen > h.chunkLimit || (r.ContentLength >= 0 && r.ContentLength != expectedLen) {
+		h.writeErr(w, ErrInvalidChunkSize)
+		return
+	}
+	wait, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	err = h.chunkBudget.Acquire(wait, expectedLen)
+	cancel()
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		response.Error(w, http.StatusServiceUnavailable, "UPLOAD_BUSY", "Server sedang menerima beberapa unggahan. Coba lagi sebentar.", nil)
+		return
+	}
+	defer h.chunkBudget.Release(expectedLen)
 
-	data, err := io.ReadAll(r.Body)
+	data, err := readChunkBody(w, r, expectedLen)
 	if err != nil {
 		response.BadRequest(w, "CHUNK_READ_ERROR", "Gagal membaca stream data chunk.")
 		return
@@ -94,6 +110,20 @@ func (h *Handler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	response.JSON(w, http.StatusOK, status)
+}
+
+func readChunkBody(w http.ResponseWriter, r *http.Request, expectedLen int64) ([]byte, error) {
+	body := http.MaxBytesReader(w, r.Body, expectedLen)
+	defer body.Close()
+	data := make([]byte, expectedLen)
+	if _, err := io.ReadFull(body, data); err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(body, extra[:]); n != 0 || err != io.EOF {
+		return nil, ErrInvalidChunkSize
+	}
+	return data, nil
 }
 
 type completeRequest struct {

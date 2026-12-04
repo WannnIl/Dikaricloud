@@ -27,6 +27,7 @@ const maxPreviewTextBytes = 2 * 1024 * 1024 // 2 MiB safe preview cap
 
 type TrashMover interface {
 	TrashNodes(r *http.Request, userID string, nodeIDs []string) (int, error)
+	TrashDuplicates(r *http.Request, userID string, copies []DuplicateCopy) (int, error)
 }
 
 type Handler struct {
@@ -211,8 +212,15 @@ func (h *Handler) Copy(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, http.StatusCreated, copied)
 }
 
+type DuplicateCopy struct {
+	ID       string `json:"id"`
+	KeeperID string `json:"keeperId"`
+	SHA256   string `json:"sha256"`
+}
+
 type trashBatchRequest struct {
-	NodeIDs []string `json:"nodeIds"`
+	NodeIDs    []string        `json:"nodeIds"`
+	Duplicates []DuplicateCopy `json:"duplicates"`
 }
 
 func (h *Handler) MoveToTrash(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +228,33 @@ func (h *Handler) MoveToTrash(w http.ResponseWriter, r *http.Request) {
 	var req trashBatchRequest
 	if err := response.DecodeJSON(w, r, &req, 128*1024); err != nil {
 		response.BadRequest(w, "INVALID_JSON", err.Error())
+		return
+	}
+	if req.Duplicates != nil {
+		if len(req.NodeIDs) != 0 || len(req.Duplicates) > 250 {
+			response.BadRequest(w, "INVALID_DUPLICATES", "Kirim maksimal 250 salinan per permintaan.")
+			return
+		}
+		ids := make(map[string]bool, len(req.Duplicates))
+		for _, c := range req.Duplicates {
+			if c.ID == "" || c.KeeperID == "" || len(c.SHA256) != 64 || ids[c.ID] {
+				response.BadRequest(w, "INVALID_DUPLICATES", "Data salinan duplikat tidak valid.")
+				return
+			}
+			ids[c.ID] = true
+		}
+		for _, c := range req.Duplicates {
+			if ids[c.KeeperID] {
+				response.BadRequest(w, "INVALID_DUPLICATES", "Salinan yang dipertahankan tidak boleh dipindahkan.")
+				return
+			}
+		}
+		count, err := h.trashMover.TrashDuplicates(r, u.ID, req.Duplicates)
+		if err != nil {
+			h.writeServiceErr(w, err)
+			return
+		}
+		response.JSON(w, http.StatusOK, map[string]any{"trashedCount": count, "skippedCount": len(req.Duplicates) - count})
 		return
 	}
 	count, err := h.trashMover.TrashNodes(r, u.ID, req.NodeIDs)
@@ -439,6 +474,16 @@ func ServeSafeInlineStream(w http.ResponseWriter, r *http.Request, dataDir, owne
 
 // ServeSafeInlineStreamFile serves a resolved physical file safely inline after re-checking magic bytes.
 func ServeSafeInlineStreamFile(w http.ResponseWriter, r *http.Request, diskPath, fileName, mimeType, ext string) {
+	f, _, err := openRegularFile(diskPath)
+	if err != nil {
+		response.NotFound(w, "File fisik tidak ditemukan.")
+		return
+	}
+	defer f.Close()
+	ServeSafeInlineHandle(w, r, f, fileName, mimeType, ext)
+}
+
+func ServeSafeInlineHandle(w http.ResponseWriter, r *http.Request, f *os.File, fileName, mimeType, ext string) {
 	if !storage.IsSafeInlineStreamMime(mimeType, ext) {
 		response.Error(w, http.StatusUnsupportedMediaType, "UNSAFE_INLINE_MEDIA",
 			"Tipe file ini diblokir dari render langsung demi mencegah Stored XSS. Gunakan pratinjau teks atau unduh file.", nil)
@@ -446,19 +491,18 @@ func ServeSafeInlineStreamFile(w http.ResponseWriter, r *http.Request, diskPath,
 	}
 
 	// Re-verify magic bytes against active HTML/SVG polyglots before serving inline
-	realMime, _ := storage.DetectMimeAndExt(diskPath, fileName)
+	realMime, _ := storage.DetectOpenFileMime(f, fileName)
 	if !storage.IsSafeInlineStreamMime(realMime, ext) {
 		response.Error(w, http.StatusUnsupportedMediaType, "UNSAFE_INLINE_MEDIA",
 			"Konten file terdeteksi berpotensi aktif dan tidak diizinkan dirender langsung.", nil)
 		return
 	}
 
-	f, stat, err := openRegularFile(diskPath)
+	stat, err := f.Stat()
 	if err != nil {
 		response.NotFound(w, "File fisik tidak ditemukan.")
 		return
 	}
-	defer f.Close()
 
 	hdr := w.Header()
 	hdr.Set("Content-Type", realMime)
@@ -494,17 +538,21 @@ func servePlainTextPreview(w http.ResponseWriter, dataDir, ownerUserID, relPath 
 
 // ServeSafePlainTextFile safely serves a resolved file (or 512-byte excerpt) as strict text/plain with CSP sandbox.
 func ServeSafePlainTextFile(w http.ResponseWriter, diskPath string, excerpt bool) {
-	readLimit := int64(maxPreviewTextBytes)
-	if excerpt {
-		readLimit = 512
-	}
-
 	f, _, err := openRegularFile(diskPath)
 	if err != nil {
 		response.NotFound(w, "File fisik tidak ditemukan.")
 		return
 	}
 	defer f.Close()
+
+	ServeSafePlainTextHandle(w, f, excerpt)
+}
+
+func ServeSafePlainTextHandle(w http.ResponseWriter, f *os.File, excerpt bool) {
+	readLimit := int64(maxPreviewTextBytes)
+	if excerpt {
+		readLimit = 512
+	}
 
 	buf, err := io.ReadAll(io.LimitReader(f, readLimit+1))
 	if err != nil {

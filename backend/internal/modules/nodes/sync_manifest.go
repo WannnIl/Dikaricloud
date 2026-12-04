@@ -27,6 +27,8 @@ type manifestEntry struct {
 type manifestPage struct {
 	RootPath   string          `json:"rootPath"`
 	Items      []manifestEntry `json:"items"`
+	Revision   string          `json:"revision"`
+	Unchanged  bool            `json:"unchanged,omitempty"`
 	NextCursor string          `json:"nextCursor"`
 }
 
@@ -41,22 +43,23 @@ func (h *Handler) SyncManifest(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	page, err := h.svc.syncManifest(r.Context(), middleware.CurrentUser(r).ID, query.Get("folderId"), query.Get("after"), limit)
+	page, err := h.svc.syncManifest(r.Context(), middleware.CurrentUser(r).ID, query.Get("folderId"), query.Get("after"), query.Get("knownRevision"), limit)
 	if err != nil {
 		h.writeServiceErr(w, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	response.JSON(w, http.StatusOK, page)
 }
 
-func (s *Service) syncManifest(ctx context.Context, userID, folderID, after string, limit int) (*manifestPage, error) {
+func (s *Service) syncManifest(ctx context.Context, userID, folderID, after, knownRevision string, limit int) (*manifestPage, error) {
 	// The scope and its entries must describe the same snapshot even if the folder is moved.
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	page := manifestPage{Items: make([]manifestEntry, 0, limit)}
+	page := manifestPage{}
 	query := `SELECT id,rel_path,type,sha256,size_bytes FROM nodes WHERE user_id=? AND is_trashed=0 AND id>?`
 	args := []any{userID, after}
 	if folderID != "" {
@@ -75,6 +78,20 @@ func (s *Service) syncManifest(ctx context.Context, userID, folderID, after stri
 		query += " AND instr(rel_path, ?) = 1"
 		args = append(args, page.RootPath+"/")
 	}
+	var stamp []byte
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT revision FROM sync_manifest_revisions WHERE user_id = ?), X'')`, userID).Scan(&stamp); err != nil {
+		return nil, err
+	}
+	// Include the scope because a cached root manifest cannot answer for a subtree.
+	hash := sha256.Sum256([]byte(userID + "\x00" + folderID + "\x00" + string(stamp)))
+	page.Revision = hex.EncodeToString(hash[:])
+	if after == "" && knownRevision == page.Revision {
+		page.Items = []manifestEntry{}
+		page.Unchanged = true
+		return &page, nil
+	}
+
+	page.Items = make([]manifestEntry, 0, limit)
 	rows, err := tx.QueryContext(ctx, query+" ORDER BY id LIMIT ?", append(args, limit+1)...)
 	if err != nil {
 		return nil, err

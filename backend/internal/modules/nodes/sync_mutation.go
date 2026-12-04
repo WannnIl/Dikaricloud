@@ -52,7 +52,7 @@ func validMutationPath(rel string) bool {
 }
 
 func (s *Service) syncMutation(ctx context.Context, user string, req syncmutation.Request) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return err
 	}
@@ -104,13 +104,7 @@ func (s *Service) syncMutation(ctx context.Context, user string, req syncmutatio
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err = storage.AtomicMove(src, dst); err != nil {
-		return err
-	}
-	if err = tx.Commit(); err != nil {
-		return errors.Join(err, storage.AtomicMove(dst, src))
-	}
-	return nil
+	return storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, src, dst)
 }
 
 func mutationEntries(ctx context.Context, tx *sql.Tx, user, id, root string) ([]syncmutation.Entry, error) {

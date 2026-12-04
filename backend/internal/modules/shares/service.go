@@ -205,13 +205,12 @@ func (s *Service) CreateShare(ctx context.Context, userID string, in CreateShare
 
 	shareID := id.NewUUID()
 	var pwdHash *string
-	var ciphertext []byte
 	if strings.TrimSpace(in.Password) != "" {
-		hash, encrypted, err := s.protectSharePassword(ctx, shareID, in.Password)
+		hash, err := auth.HashPassword(ctx, in.Password)
 		if err != nil {
 			return nil, err
 		}
-		pwdHash, ciphertext = &hash, encrypted
+		pwdHash = &hash
 	}
 
 	var expiresStr *string
@@ -239,9 +238,9 @@ func (s *Service) CreateShare(ctx context.Context, userID string, in CreateShare
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO shares (id, token, node_id, creator_id, password_hash, password_ciphertext, permission, expires_at, max_downloads, download_count, access_count, is_active, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
-	`, shareID, token, node.ID, userID, pwdHash, ciphertext, perm, expiresStr, maxDL, now, now)
+		INSERT INTO shares (id, token, node_id, creator_id, password_hash, permission, expires_at, max_downloads, download_count, access_count, is_active, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?)
+	`, shareID, token, node.ID, userID, pwdHash, perm, expiresStr, maxDL, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -285,14 +284,13 @@ func (s *Service) UpdateShare(ctx context.Context, userID, shareID string, in Up
 	}
 
 	var pwdHash *string
-	var ciphertext []byte
 	replacePassword := in.ClearPassword
 	if !in.ClearPassword && in.Password != nil && strings.TrimSpace(*in.Password) != "" {
-		hash, encrypted, err := s.protectSharePassword(ctx, shareID, *in.Password)
+		hash, err := auth.HashPassword(ctx, *in.Password)
 		if err != nil {
 			return nil, err
 		}
-		pwdHash, ciphertext, replacePassword = &hash, encrypted, true
+		pwdHash, replacePassword = &hash, true
 	}
 
 	var expiresAt *string
@@ -317,7 +315,6 @@ func (s *Service) UpdateShare(ctx context.Context, userID, shareID string, in Up
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE shares
 		SET password_hash = CASE WHEN ? THEN ? ELSE password_hash END,
-		    password_ciphertext = CASE WHEN ? THEN ? ELSE password_ciphertext END,
 		    permission = COALESCE(?, permission),
 		    expires_at = CASE WHEN ? THEN ? ELSE expires_at END,
 		    max_downloads = COALESCE(MAX(0, ?), max_downloads),
@@ -325,7 +322,7 @@ func (s *Service) UpdateShare(ctx context.Context, userID, shareID string, in Up
 		    updated_at = ?
 		WHERE id = ? AND creator_id = ?
 		  AND EXISTS (SELECT 1 FROM nodes WHERE id = shares.node_id AND is_trashed = 0)
-	`, replacePassword, pwdHash, replacePassword, ciphertext, perm, in.ClearExpiry || expiresAt != nil, expiresAt,
+	`, replacePassword, pwdHash, perm, in.ClearExpiry || expiresAt != nil, expiresAt,
 		in.MaxDownloads, in.IsActive, time.Now().UTC().Format(time.RFC3339), shareID, userID)
 	if err != nil {
 		return nil, err

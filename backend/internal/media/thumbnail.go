@@ -33,6 +33,8 @@ type ThumbnailService struct {
 	db         *sql.DB
 	cfg        *config.Config
 	jobs       chan Job
+	wake       chan struct{}
+	completed  chan thumbnailRevision
 	wg         sync.WaitGroup
 	stopOnce   sync.Once
 	stopCh     chan struct{}
@@ -42,10 +44,12 @@ type ThumbnailService struct {
 
 func NewThumbnailService(db *sql.DB, cfg *config.Config) *ThumbnailService {
 	ts := &ThumbnailService{
-		db:     db,
-		cfg:    cfg,
-		jobs:   make(chan Job, 256),
-		stopCh: make(chan struct{}),
+		db:        db,
+		cfg:       cfg,
+		jobs:      make(chan Job, 64),
+		wake:      make(chan struct{}, 1),
+		completed: make(chan thumbnailRevision, cfg.ThumbnailWorkers),
+		stopCh:    make(chan struct{}),
 	}
 	if cfg.FFmpegEnabled {
 		if p, err := exec.LookPath(cfg.FFmpegBin); err == nil {
@@ -58,7 +62,8 @@ func NewThumbnailService(db *sql.DB, cfg *config.Config) *ThumbnailService {
 		go ts.worker()
 	}
 	ts.wg.Add(1)
-	go ts.recoverPending()
+	go ts.schedulePending()
+	ts.notifyPending()
 	return ts
 }
 
@@ -84,47 +89,82 @@ func (ts *ThumbnailService) Enqueue(j Job) bool {
 	if storage.IsThumbnailSupported(j.MimeType, j.Ext, ts.hasFFmpeg) == "" || !ts.setStatus(j, "PENDING") {
 		return false
 	}
+	ts.notifyPending()
+	return true
+}
+
+func (ts *ThumbnailService) notifyPending() {
 	select {
-	case ts.jobs <- j:
-		return true
+	case ts.wake <- struct{}{}:
 	default:
-		ts.setStatus(j, "NONE")
-		return false
 	}
 }
 
-// Replay jobs interrupted at shutdown, including thumbnails from the previous
-// cache layout. A bounded page releases the DB connection before waiting for workers.
-func (ts *ThumbnailService) recoverPending() {
+type thumbnailRevision struct{ node, sha string }
+
+func (j Job) key() thumbnailRevision {
+	return thumbnailRevision{j.NodeID, j.Revision}
+}
+
+// SQLite retains the backlog. One scheduler owns the in-flight set so queued and
+// running jobs cannot be selected twice.
+func (ts *ThumbnailService) schedulePending() {
 	defer ts.wg.Done()
-	var cursor int64
+	retry := time.NewTicker(30 * time.Second)
+	defer retry.Stop()
+	scheduled := make(map[thumbnailRevision]bool)
 	for {
-		rows, err := ts.db.Query(`SELECT rowid,id,user_id,sha256,mime_type,extension FROM nodes
-			WHERE rowid>? AND type='FILE' AND thumb_status='PENDING' ORDER BY rowid LIMIT 64`, cursor)
+		select {
+		case <-ts.stopCh:
+			return
+		case job := <-ts.completed:
+			delete(scheduled, job)
+		case <-ts.wake:
+		case <-retry.C:
+		}
+		space := cap(ts.jobs) - len(ts.jobs)
+		if space < cap(ts.jobs)/2 {
+			continue
+		}
+		jobs, err := ts.pendingPage(space + len(scheduled))
 		if err != nil {
-			return
-		}
-		var jobs []Job
-		for rows.Next() {
-			var j Job
-			if err = rows.Scan(&cursor, &j.NodeID, &j.UserID, &j.Revision, &j.MimeType, &j.Ext); err != nil {
-				break
-			}
-			jobs = append(jobs, j)
-		}
-		streamErr := rows.Err()
-		rows.Close()
-		if err != nil || streamErr != nil || len(jobs) == 0 {
-			return
+			continue
 		}
 		for _, j := range jobs {
+			key := j.key()
+			if scheduled[key] {
+				continue
+			}
+			if space == 0 {
+				break
+			}
 			select {
 			case <-ts.stopCh:
 				return
 			case ts.jobs <- j:
+				scheduled[key] = true
+				space--
 			}
 		}
 	}
+}
+
+func (ts *ThumbnailService) pendingPage(limit int) ([]Job, error) {
+	rows, err := ts.db.Query(`SELECT id,user_id,sha256,mime_type,extension FROM nodes
+		WHERE type='FILE' AND thumb_status='PENDING' ORDER BY rowid LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	jobs := make([]Job, 0, limit)
+	for rows.Next() {
+		var j Job
+		if err := rows.Scan(&j.NodeID, &j.UserID, &j.Revision, &j.MimeType, &j.Ext); err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, rows.Err()
 }
 
 func (ts *ThumbnailService) worker() {
@@ -133,8 +173,18 @@ func (ts *ThumbnailService) worker() {
 		select {
 		case <-ts.stopCh:
 			return
+		default:
+		}
+		select {
+		case <-ts.stopCh:
+			return
 		case job := <-ts.jobs:
 			ts.process(job)
+			select {
+			case ts.completed <- job.key():
+			case <-ts.stopCh:
+				return
+			}
 		}
 	}
 }
@@ -240,7 +290,8 @@ func (ts *ThumbnailService) publish(j Job, tmp string) error {
 }
 
 func (ts *ThumbnailService) setStatus(j Job, status string) bool {
-	r, err := ts.db.Exec("UPDATE nodes SET thumb_status=? WHERE id=? AND user_id=? AND sha256=?", status, j.NodeID, j.UserID, j.Revision)
+	r, err := ts.db.Exec(`UPDATE nodes SET thumb_status=? WHERE id=? AND user_id=? AND sha256=?
+		AND (? <> 'PENDING' OR thumb_status IN ('NONE', 'FAILED'))`, status, j.NodeID, j.UserID, j.Revision, status)
 	if err != nil {
 		return false
 	}

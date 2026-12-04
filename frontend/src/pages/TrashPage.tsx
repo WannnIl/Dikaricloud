@@ -100,7 +100,7 @@ export function TrashPage() {
       } else {
         // Even when emptying, act only on the items covered by this confirmation.
         const result = await trashApi.deletePermanent(pending.items.map((item) => item.id));
-        showToast('success', `${result.deletedCount} item dihapus permanen. ${formatBytes(result.freedBytes)} dibebaskan.`);
+        showToast('success', `${result.deletedCount} item dihapus permanen. Pemakaian akun berkurang ${formatBytes(result.freedBytes)}.`);
       }
     } catch (err) {
       showToast('error', err instanceof ApiRequestError ? err.message : 'Permintaan gagal. Periksa kembali item yang masih ada di Sampah.');

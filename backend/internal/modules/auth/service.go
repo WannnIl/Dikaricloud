@@ -426,17 +426,29 @@ func (s *Service) SetupTOTP(ctx context.Context, userID, username string) (strin
 	return secret, BuildOTPAuthURL(username, secret), nil
 }
 
-func (s *Service) EnableTOTP(ctx context.Context, userID, code string) ([]string, error) {
+func (s *Service) EnableTOTP(ctx context.Context, userID, sessionID, password, code string) ([]string, error) {
+	if password == "" {
+		return nil, ErrInvalidCredentials
+	}
 	now := time.Now().UTC()
 	var secret, lockedUntil sql.NullString
 	var lastStep int64
-	if err := s.db.QueryRowContext(ctx, "SELECT totp_secret, totp_last_step, locked_until FROM users WHERE id = ?", userID).Scan(&secret, &lastStep, &lockedUntil); err != nil {
+	var passwordHash string
+	if err := s.db.QueryRowContext(ctx, "SELECT totp_secret, totp_last_step, locked_until, password_hash FROM users WHERE id = ?", userID).Scan(&secret, &lastStep, &lockedUntil, &passwordHash); err != nil {
 		return nil, err
 	}
 	if lockedUntil.Valid && lockedUntil.String != "" {
 		if lockTime, tErr := time.Parse(time.RFC3339, lockedUntil.String); tErr == nil && lockTime.After(now) {
 			return nil, &accountLockError{until: lockTime}
 		}
+	}
+	ok, err := VerifyPassword(ctx, password, passwordHash)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		s.recordFailedAttempt(ctx, userID, now)
+		return nil, ErrInvalidCredentials
 	}
 	if !secret.Valid || secret.String == "" {
 		return nil, errors.New("inisiasi 2FA belum dijalankan")
@@ -454,8 +466,9 @@ func (s *Service) EnableTOTP(ctx context.Context, userID, code string) ([]string
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE users SET totp_enabled = 1, totp_recovery_hashes = ?, totp_last_step = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ?
 		WHERE id = ? AND is_active = 1 AND totp_enabled = 0 AND totp_secret = ? AND totp_last_step < ?
-		AND (locked_until IS NULL OR locked_until <= ?)
-	`, hashesJSON, matchedStep, nowStr, userID, secret.String, matchedStep, nowStr)
+		AND (locked_until IS NULL OR locked_until <= ?) AND password_hash = ?
+		AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = users.id AND expires_at > ?)
+	`, hashesJSON, matchedStep, nowStr, userID, secret.String, matchedStep, nowStr, passwordHash, sessionID, nowStr)
 	if err != nil {
 		return nil, err
 	}

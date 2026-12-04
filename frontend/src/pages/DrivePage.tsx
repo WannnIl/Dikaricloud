@@ -92,15 +92,14 @@ export function DrivePage() {
   const [newFileContent, setNewFileContent] = useState('');
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const duplicatesOpenRef = useRef(false);
-  const [duplicatesScanned, setDuplicatesScanned] = useState(false);
   const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[]>([]);
   const [keeperIds, setKeeperIds] = useState<Record<string, string>>({});
   const [duplicateWastedBytes, setDuplicateWastedBytes] = useState(0);
   const [loadingDuplicates, setLoadingDuplicates] = useState(false);
   const [duplicateError, setDuplicateError] = useState('');
-  const duplicateScan = useRef(0);
+  const duplicateScan = useRef<AbortController | null>(null);
   const [actionMenu, setActionMenu] = useState<{ node: DriveNode; anchorRect: DOMRect } | null>(null);
-  const [trashRequest, setTrashRequest] = useState<{ ids: string[]; label: string; duplicates?: boolean; paths?: string[] } | null>(null);
+  const [trashRequest, setTrashRequest] = useState<{ ids: string[]; label: string; duplicates?: { id: string; keeperId: string; sha256: string }[]; paths?: string[] } | null>(null);
   const [trashing, setTrashing] = useState(false);
   const trashInFlight = useRef(false);
   const [renamingNode, setRenamingNode] = useState<DriveNode | null>(null);
@@ -120,59 +119,43 @@ export function DrivePage() {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const [readingFolders, setReadingFolders] = useState(0);
 
-  useEffect(() => {
-    duplicatesOpenRef.current = duplicatesOpen;
-  }, [duplicatesOpen]);
-
-  const scanDuplicates = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
-    const request = ++duplicateScan.current;
-    if (!silent) {
-      setLoadingDuplicates(true);
-      setDuplicateError('');
-    }
+  const scanDuplicates = useCallback(async () => {
+    if (!duplicatesOpenRef.current) return;
+    duplicateScan.current?.abort();
+    const controller = new AbortController();
+    duplicateScan.current = controller;
+    setLoadingDuplicates(true);
+    setDuplicateError('');
     try {
-      const res = await nodesApi.duplicates();
-      if (request !== duplicateScan.current) return;
+      const res = await nodesApi.duplicates(controller.signal);
+      if (controller.signal.aborted) return;
       setDuplicateGroups(res.groups);
       setDuplicateWastedBytes(res.totalWastedBytes);
-      setDuplicatesScanned(true);
-      if (!silent || !duplicatesOpenRef.current) {
-        setKeeperIds(previous => {
-          const next: Record<string, string> = {};
-          for (const group of res.groups) {
-            const chosen = group.files.find(file => file.id === previous[group.sha256]) ?? group.files[0];
-            if (chosen) next[group.sha256] = chosen.id;
-          }
-          return next;
-        });
-      } else {
-        setKeeperIds(previous => {
-          let changed = false;
-          const next = { ...previous };
-          for (const group of res.groups) {
-            if (!group.files.some(file => file.id === next[group.sha256]) && group.files[0]) {
-              next[group.sha256] = group.files[0].id;
-              changed = true;
-            }
-          }
-          return changed ? next : previous;
-        });
-      }
+      setKeeperIds(previous => {
+        const next: Record<string, string> = {};
+        for (const group of res.groups) {
+          const chosen = group.files.find(file => file.id === previous[group.sha256]) ?? group.files[0];
+          if (chosen) next[group.sha256] = chosen.id;
+        }
+        return next;
+      });
     } catch (err) {
-      if (request === duplicateScan.current && !silent) {
+      if (!controller.signal.aborted) {
         setDuplicateError(err instanceof ApiRequestError ? err.message : 'Gagal memeriksa duplikat.');
       }
     } finally {
-      if (request === duplicateScan.current) setLoadingDuplicates(false);
+      if (duplicateScan.current === controller) {
+        duplicateScan.current = null;
+        setLoadingDuplicates(false);
+      }
     }
   }, []);
 
-  useEffect(() => {
-    void scanDuplicates({ silent: true });
-    return () => {
-      duplicateScan.current += 1;
-    };
-  }, [scanDuplicates]);
+  useEffect(() => () => {
+    duplicatesOpenRef.current = false;
+    duplicateScan.current?.abort();
+    duplicateScan.current = null;
+  }, []);
 
   // Debounce search input
   useEffect(() => {
@@ -190,7 +173,7 @@ export function DrivePage() {
   useEffect(() => {
     return onUploadCompleteSubscribe(() => {
       void fetchNodes();
-      void scanDuplicates({ silent: true });
+      void scanDuplicates();
     });
   }, [fetchNodes, onUploadCompleteSubscribe, scanDuplicates]);
 
@@ -348,9 +331,17 @@ export function DrivePage() {
   };
 
   const openDuplicatesModal = () => {
+    duplicatesOpenRef.current = true;
     setKeeperIds({});
     setDuplicatesOpen(true);
     void scanDuplicates();
+  };
+
+  const closeDuplicatesModal = () => {
+    duplicatesOpenRef.current = false;
+    duplicateScan.current?.abort();
+    duplicateScan.current = null;
+    setDuplicatesOpen(false);
   };
 
   const requestTrash = (ids: string[]) => {
@@ -363,13 +354,13 @@ export function DrivePage() {
     const extras = duplicateGroups.flatMap(group => {
       const kept = keeperIds[group.sha256];
       if (!group.files.some(file => file.id === kept)) return [];
-      return group.files.filter(file => file.id !== kept);
+      return group.files.filter(file => file.id !== kept).map(file => ({ ...file, keeperId: kept, sha256: group.sha256 }));
     });
     if (extras.length) setTrashRequest({
       ids: extras.map(file => file.id),
       paths: extras.map(file => file.relPath),
       label: `${extras.length} salinan ekstra`,
-      duplicates: true,
+      duplicates: extras.map(({ id, keeperId, sha256 }) => ({ id, keeperId, sha256 })),
     });
   };
 
@@ -471,10 +462,14 @@ export function DrivePage() {
     trashInFlight.current = true;
     setTrashing(true);
     try {
-      const { trashedCount } = await nodesApi.trash(trashRequest.ids);
       if (trashRequest.duplicates) {
-        showToast('info', `${trashedCount} salinan ekstra dipindahkan ke Sampah`);
-      } else if (trashRequest.ids.length === 1) {
+        const { trashedCount: trashed, skippedCount: skipped } = await nodesApi.trashDuplicates(trashRequest.duplicates);
+        if (skipped) showToast('info', `${trashed} salinan dipindahkan. ${skipped} dilewati karena hasil pemeriksaan berubah.`);
+        else showToast('info', `${trashed} salinan ekstra dipindahkan ke Sampah`);
+        return;
+      }
+      const { trashedCount } = await nodesApi.trash(trashRequest.ids);
+      if (trashRequest.ids.length === 1) {
         showToast('info', `${trashRequest.label} dipindahkan ke Sampah`);
       } else {
         showToast('info', `${trashedCount} item dipindahkan ke Sampah`);
@@ -485,8 +480,7 @@ export function DrivePage() {
     } finally {
       // The server may have moved some items even when a batch returns an error.
       fetchNodes();
-      if (trashRequest.duplicates) void scanDuplicates();
-      else void scanDuplicates({ silent: true });
+      void scanDuplicates();
       setTrashRequest(null);
       setTrashing(false);
       trashInFlight.current = false;
@@ -515,7 +509,7 @@ export function DrivePage() {
       fetchNodes();
       if (pickerState.mode === 'copy') {
         void refreshUser();
-        void scanDuplicates({ silent: true });
+        void scanDuplicates();
       }
     }
   };
@@ -707,16 +701,11 @@ export function DrivePage() {
           </label>
           <button
             type="button"
-            onClick={() => void openDuplicatesModal()}
+            onClick={openDuplicatesModal}
             className="min-h-8 px-2.5 rounded-lg border border-[var(--rule)] bg-[var(--paper)] hover:border-[var(--border-strong)] text-xs font-medium text-[var(--ink)] flex items-center gap-2 transition-colors"
           >
             <Layers size={14} className="text-[var(--accent)] shrink-0" />
             <span>Periksa duplikat</span>
-            {duplicatesScanned && (
-              <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-wash)] text-[var(--accent-text)] tabular-nums">
-                {duplicateWastedBytes > 0 ? formatBytes(duplicateWastedBytes) : 'Bersih'}
-              </span>
-            )}
           </button>
         </div>
       </div>
@@ -1182,7 +1171,7 @@ export function DrivePage() {
 
       {/* Duplicate File Detector Modal */}
       {duplicatesOpen && (
-        <DriveDialog titleId="duplicates-title" width="max-w-2xl" onCancel={() => setDuplicatesOpen(false)}>
+        <DriveDialog titleId="duplicates-title" width="max-w-2xl" onCancel={closeDuplicatesModal}>
           <section className="duplicate-panel">
             <header className="px-5 py-4 border-b border-[var(--rule)] flex items-start justify-between gap-4 shrink-0">
               <div className="min-w-0">
@@ -1191,7 +1180,7 @@ export function DrivePage() {
                 </h2>
                 {!loadingDuplicates && !duplicateError && duplicateGroups.length > 0 && (
                   <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-                    Potensi ruang disk yang bisa dihemat:{' '}
+                    Ukuran salinan ekstra{' '}
                     <strong className="font-mono font-semibold text-[var(--ink)]">
                       {formatBytes(duplicateWastedBytes)}
                     </strong>
@@ -1204,7 +1193,7 @@ export function DrivePage() {
               <button
                 type="button"
                 className="rail-icon shrink-0"
-                onClick={() => setDuplicatesOpen(false)}
+                onClick={closeDuplicatesModal}
                 aria-label="Tutup pemeriksaan duplikat"
               >
                 <X size={18} />
@@ -1253,7 +1242,7 @@ export function DrivePage() {
                         </span>
                         <span className="text-[var(--muted)] tabular-nums">
                           <strong className="font-semibold text-[var(--ink)]">{group.count} salinan</strong>
-                          {' · Hemat '}
+                          {' · Ekstra '}
                           <strong className="font-mono font-semibold text-[var(--ink)]">
                             {formatBytes(group.wastedBytes)}
                           </strong>
@@ -1323,7 +1312,7 @@ export function DrivePage() {
               </button>
               <button
                 type="button"
-                onClick={() => setDuplicatesOpen(false)}
+                onClick={closeDuplicatesModal}
                 className="h-9 px-4 rounded-lg border border-[var(--rule)] bg-[var(--surface)] hover:bg-[var(--bg-subtle)] text-[13px] font-medium text-[var(--ink)] transition-colors"
               >
                 Tutup

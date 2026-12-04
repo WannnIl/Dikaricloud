@@ -80,7 +80,7 @@ func (s *streamCatalog) fetch(ctx context.Context, id []byte, off, length int64,
 		return ctx.Err()
 	}
 	if r.Size >= streamblock.Threshold {
-		if supported, err := s.readBlocks(ctx, r, off, length, emit); supported || err != nil {
+		if supported, err := s.readBlocks(ctx, r, off, length, 10*time.Minute, emit); supported || err != nil {
 			return err
 		}
 	}

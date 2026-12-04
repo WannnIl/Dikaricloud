@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -61,7 +62,34 @@ type record struct {
 	ID, Hash       string
 	Size, Modified int64
 	Folder         bool
+	LocalVersion   localFileVersion `json:",omitzero"`
 }
+
+type localFileVersion struct {
+	Volume uint64
+	ID     [16]byte
+	Change int64
+}
+
+func fileVersion(f *os.File) localFileVersion {
+	var id struct {
+		Volume uint64
+		ID     [16]byte
+	}
+	var basic struct {
+		Creation, Access, Write, Change int64
+		Attributes                      uint32
+		_                               uint32
+	}
+	h := windows.Handle(f.Fd())
+	if windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id))) != nil ||
+		windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))) != nil ||
+		basic.Change <= 0 || id.ID == [16]byte{} {
+		return localFileVersion{}
+	}
+	return localFileVersion{Volume: id.Volume, ID: id.ID, Change: basic.Change}
+}
+
 type state struct {
 	Version              int
 	Server, User, Remote string

@@ -469,6 +469,7 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
               <div className="flex items-center gap-2">
                 <input
                   id="share-password"
+                  aria-describedby="share-password-hint"
                   type={showPassword ? 'text' : 'password'}
                   autoComplete="new-password"
                   value={password}
@@ -483,6 +484,9 @@ function ShareForm({ node, onClose, onChanged }: Omit<ShareModalProps, 'node'> &
                   {showPassword ? <EyeOff aria-hidden className="size-4" /> : <Eye aria-hidden className="size-4" />}
                 </button>
               </div>
+              <p id="share-password-hint" className="mt-1.5 text-xs text-[var(--muted)]">
+                Jika memakai kata sandi, catat sebelum membuat tautan.
+              </p>
             </div>
 
             <div>

@@ -133,31 +133,6 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, http.StatusOK, updated)
 }
 
-func (h *Handler) RevealPassword(w http.ResponseWriter, r *http.Request) {
-	u := middleware.CurrentUser(r)
-	shareID := chi.URLParam(r, "id")
-	w.Header().Set("Cache-Control", "private, no-store")
-	password, err := h.svc.RevealSharePassword(r.Context(), u.ID, shareID)
-	switch {
-	case errors.Is(err, ErrShareNotFound):
-		response.NotFound(w, err.Error())
-	case errors.Is(err, ErrSharePasswordUnavailable):
-		response.Conflict(w, "SHARE_PASSWORD_UNAVAILABLE", err.Error())
-	case err != nil:
-		response.InternalError(w)
-	default:
-		h.audit.Log(r.Context(), audit.Entry{
-			ActorUserID: &u.ID,
-			Action:      "SHARE_PASSWORD_REVEAL",
-			TargetType:  "SHARE",
-			TargetID:    shareID,
-			IPAddress:   middleware.ClientIP(r),
-			UserAgent:   r.UserAgent(),
-		})
-		response.JSON(w, http.StatusOK, map[string]string{"password": password})
-	}
-}
-
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	u := middleware.CurrentUser(r)
 	shareID := chi.URLParam(r, "id")
@@ -328,6 +303,12 @@ func (h *Handler) PublicStream(w http.ResponseWriter, r *http.Request) {
 			"Tipe file ini diblokir dari render langsung demi mencegah Stored XSS. Gunakan pratinjau teks atau unduh file.", nil)
 		return
 	}
+	f, err := h.svc.openSharedFile(r.Context(), targetNode, shareReadGuard(r.Context(), &rs.RootNode, rs.ID, "", rs))
+	if err != nil {
+		response.NotFound(w, "File tidak ditemukan atau telah berubah.")
+		return
+	}
+	defer f.Close()
 	if rs.MaxDownloads > 0 && !hasCont {
 		if err := h.svc.reservePreviewTransfer(r.Context(), rs); err != nil {
 			h.writePublicErr(w, err)
@@ -335,7 +316,7 @@ func (h *Handler) PublicStream(w http.ResponseWriter, r *http.Request) {
 		}
 		h.setTransferCookie(w, r, rs, targetNode, "stream")
 	}
-	nodes.ServeSafeInlineStream(w, r, h.cfg.DataDir, rs.CreatorID, targetNode.RelPath, targetNode.Name, targetNode.MimeType, targetNode.Extension)
+	nodes.ServeSafeInlineHandle(w, r, f, targetNode.Name, targetNode.MimeType, targetNode.Extension)
 }
 
 func (h *Handler) PublicPreviewText(w http.ResponseWriter, r *http.Request) {
@@ -351,13 +332,19 @@ func (h *Handler) PublicPreviewText(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_TEXT_PREVIEW", "Format file ini tidak didukung untuk pratinjau teks.", nil)
 		return
 	}
+	f, err := h.svc.openSharedFile(r.Context(), targetNode, shareReadGuard(r.Context(), &rs.RootNode, rs.ID, "", rs))
+	if err != nil {
+		response.NotFound(w, "File tidak ditemukan atau telah berubah.")
+		return
+	}
+	defer f.Close()
 	if rs.MaxDownloads > 0 {
 		if err := h.svc.reservePreviewTransfer(r.Context(), rs); err != nil {
 			h.writePublicErr(w, err)
 			return
 		}
 	}
-	nodes.ServeSafePlainTextPreview(w, h.cfg.DataDir, rs.CreatorID, targetNode.RelPath)
+	nodes.ServeSafePlainTextHandle(w, f, false)
 }
 
 func (h *Handler) PublicThumbnail(w http.ResponseWriter, r *http.Request) {
@@ -402,22 +389,22 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 		response.Forbidden(w, "SHARE_VIEW_ONLY", ErrShareViewOnly.Error())
 		return
 	}
-	diskPath, err := storage.ResolveUserFile(h.cfg.DataDir, rs.CreatorID, targetNode.RelPath)
-	if err != nil {
-		response.Forbidden(w, "PATH_DENIED", err.Error())
-		return
-	}
-
-	f, err := os.Open(diskPath)
-	if err != nil {
-		response.NotFound(w, "File tidak ditemukan.")
-		return
-	}
-	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil || (targetNode.Type == "FOLDER" && !stat.IsDir()) || (targetNode.Type == "FILE" && !stat.Mode().IsRegular()) {
-		response.NotFound(w, "File tidak ditemukan.")
-		return
+	guard := shareReadGuard(r.Context(), &rs.RootNode, rs.ID, "", rs)
+	var f *os.File
+	var stat os.FileInfo
+	var err error
+	if targetNode.Type == "FILE" {
+		f, err = h.svc.openSharedFile(r.Context(), targetNode, guard)
+		if err != nil {
+			response.NotFound(w, "File tidak ditemukan atau telah berubah.")
+			return
+		}
+		defer f.Close()
+		stat, err = f.Stat()
+		if err != nil {
+			response.NotFound(w, "File tidak ditemukan.")
+			return
+		}
 	}
 
 	var releaseZip func()
@@ -430,7 +417,7 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer releaseZip()
-		zipEntries, err = h.svc.nodesSvc.ArchiveEntries(r.Context(), rs.CreatorID, []nodes.Node{*targetNode})
+		zipEntries, err = h.svc.nodesSvc.ArchiveEntries(r.Context(), rs.CreatorID, []nodes.Node{*targetNode}, guard)
 		if err != nil {
 			h.writePublicErr(w, err)
 			return

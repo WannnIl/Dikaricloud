@@ -7,20 +7,20 @@ import (
 	"os"
 )
 
-func OpenIndexedFile(ctx context.Context, db *sql.DB, dataDir, owner, nodeID, revision, expectedPath string) (*os.File, error) {
+func OpenIndexedFile(ctx context.Context, db *sql.DB, dataDir, owner, nodeID, revision, expectedPath string, guards ...func(*sql.Tx, string) error) (*os.File, error) {
 	var f *os.File
 	err := WithIndexedFile(ctx, db, dataDir, owner, nodeID, revision, expectedPath, false, func(p string) error {
 		var openErr error
-		f, openErr = os.Open(p)
+		f, openErr = openMovableFile(p)
 		return openErr
-	})
+	}, guards...)
 	return f, err
 }
 
 // WithIndexedFile pins the catalog entry while the caller opens its bytes.
 // Application writers replace files by rename, so the opened handle stays on
 // the same revision after this short lock is released.
-func WithIndexedFile(ctx context.Context, db *sql.DB, dataDir, owner, nodeID, revision, expectedPath string, includeTrash bool, visit func(string) error) error {
+func WithIndexedFile(ctx context.Context, db *sql.DB, dataDir, owner, nodeID, revision, expectedPath string, includeTrash bool, visit func(string) error, guards ...func(*sql.Tx, string) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -39,6 +39,11 @@ func WithIndexedFile(ctx context.Context, db *sql.DB, dataDir, owner, nodeID, re
 	}
 	if expectedPath != "" && expectedPath != rel {
 		return sql.ErrNoRows
+	}
+	for _, guard := range guards {
+		if err = guard(tx, rel); err != nil {
+			return err
+		}
 	}
 	var p string
 	if trashed {
