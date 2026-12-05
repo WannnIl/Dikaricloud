@@ -1,3 +1,4 @@
+import { translate } from '../language.ts';
 import { ApiRequestError, uploadsApi } from '../api/client.ts';
 import type { UploadEntry, UploadUnit } from './uploadPlan';
 
@@ -49,7 +50,7 @@ export async function transferUpload(unit: UploadUnit, opts: TransferOptions) {
         opts.committed(entry);
         return false;
       }
-      if (!errorMessage) errorMessage = entry.relativePath + ' — ' + (result?.error || 'Hasil unggahan belum diterima.');
+      if (!errorMessage) errorMessage = entry.relativePath + ' — ' + (result?.error ? translate(result.error, 'Could not upload this file.') : translate('Hasil unggahan belum diterima.', 'The upload result is unavailable.'));
       return true;
     });
     if (unit.entries.length) throw new Error(errorMessage);

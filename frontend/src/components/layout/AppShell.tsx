@@ -1,39 +1,54 @@
-import { createContext, Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { NavLink, useLocation } from 'react-router-dom';
+import { useLanguage } from '../../i18n';
+import { createContext, Fragment, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
+import { Link, NavLink, useLocation } from 'react-router-dom';
 import {
+  ChevronDown,
   HardDrive,
   Link2,
   LogOut,
+  Settings,
   Menu,
   Moon,
   Shield,
-  ShieldCheck,
   Sun,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
+import type { SharedCopyItem } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useToast } from '../../contexts/ToastContext';
+import { ConfirmDialog } from '../ConfirmDialog';
+import { AccountAvatar } from './AccountAvatar';
 import { Brand } from '../Brand';
 import { formatBytes, formatQuota } from '../../utils/format';
 import { UploadQueueDrawer } from '../uploads/UploadQueueDrawer';
-import { AccountSecurityModal } from './AccountSecurityModal';
-import { ConfirmDialog } from '../ConfirmDialog';
 
 export const WorkspaceSearchSlot = createContext<HTMLDivElement | null>(null);
 
+type DriveClipboardEntry =
+  | { mode: 'move' | 'copy'; ids: string[]; sharedItems?: never }
+  | { mode: 'copy'; ids: string[]; sharedItems: SharedCopyItem[] };
+
+export const WorkspaceDriveClipboard = createContext<[
+  DriveClipboardEntry | null,
+  Dispatch<SetStateAction<DriveClipboardEntry | null>>,
+] | null>(null);
+
 export function AppShell({ children }: { children: ReactNode }) {
+  const { t } = useLanguage();
   const { user, storagePool, logout } = useAuth();
   const { resolved, cycleTheme } = useTheme();
   const { showToast } = useToast();
+  const driveClipboard = useState<DriveClipboardEntry | null>(null);
   const [searchSlot, setSearchSlot] = useState<HTMLDivElement | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [securityOpen, setSecurityOpen] = useState(false);
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
+  const accountMenu = useRef<HTMLDetailsElement>(null);
+  const accountTrigger = useRef<HTMLElement>(null);
   const drawerRef = useRef<HTMLDialogElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const { pathname } = useLocation();
@@ -60,12 +75,17 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setMobileOpen(false);
+    if (accountMenu.current) accountMenu.current.open = false;
   }, [pathname]);
 
-  const openSecurity = () => {
-    setMobileOpen(false);
-    setSecurityOpen(true);
-  };
+  useEffect(() => {
+    const closeOnOutsidePress = (event: PointerEvent) => {
+      const menu = accountMenu.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    document.addEventListener('pointerdown', closeOnOutsidePress);
+    return () => document.removeEventListener('pointerdown', closeOnOutsidePress);
+  }, []);
 
   if (!user) return null;
 
@@ -83,124 +103,39 @@ export function AppShell({ children }: { children: ReactNode }) {
   const meterColor = usagePct >= 90 ? 'var(--danger)' : usagePct >= 75 ? 'var(--warning)' : 'var(--accent)';
 
   const nameSource = (user.displayName || user.username || '').trim();
-  const nameParts = nameSource.split(/\s+/).filter(Boolean);
-  const initials = nameParts.length >= 2
-    ? `${nameParts[0][0]}${nameParts[1][0]}`.toUpperCase()
-    : (nameParts[0] || '?').slice(0, 2).toUpperCase();
 
   const navItems = [
-    { to: '/drive', label: 'Drive Saya', icon: HardDrive },
-    { to: '/shared', label: 'Dibagikan ke saya', icon: Users },
-    { to: '/shares', label: 'Tautan publik', icon: Link2 },
-    { to: '/trash', label: 'Sampah', icon: Trash2 },
-    ...(user.role === 'ADMIN' ? [{ to: '/admin', label: 'Admin server', icon: Shield }] : []),
+    { to: '/drive', label: t("Drive Saya", "My Drive"), icon: HardDrive },
+    { to: '/shared', label: t("Dibagikan ke saya", "Shared with me"), icon: Users },
+    { to: '/shares', label: t("Tautan publik", "Public links"), icon: Link2 },
+    { to: '/trash', label: t("Sampah", "Trash"), icon: Trash2 },
+    ...(user.role === 'ADMIN' ? [{ to: '/admin', label: t("Admin server", "Server admin"), icon: Shield }] : []),
   ];
 
+  const closeAccount = () => {
+    accountTrigger.current?.focus({ preventScroll: true });
+    if (accountMenu.current) accountMenu.current.open = false;
+  };
+
   const requestLogout = () => {
+    closeAccount();
     setLogoutError('');
     setLogoutOpen(true);
   };
 
-  const confirmLogout = async () => {
+  async function confirmLogout() {
     if (loggingOut) return;
     setLoggingOut(true);
     setLogoutError('');
     try {
       await logout();
-      setLogoutOpen(false);
-      showToast('info', 'Berhasil keluar dari akun');
+      showToast('info', t('Berhasil keluar dari akun', 'Signed out'));
     } catch {
-      setLogoutError('Gagal keluar dari akun. Periksa koneksi, lalu coba lagi.');
+      setLogoutError(t('Gagal keluar dari akun. Periksa koneksi, lalu coba lagi.', 'Could not sign out. Check your connection and try again.'));
     } finally {
       setLoggingOut(false);
     }
-  };
-
-  const renderAccountChip = (stretch = false) => (
-    <button
-      type="button"
-      onClick={openSecurity}
-      title="Keamanan & sesi"
-      className={`flex items-center gap-2 min-w-0 rounded-lg px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] ${stretch ? 'flex-1' : 'max-w-[13rem]'}`}
-    >
-      <span
-        aria-hidden="true"
-        className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center text-[11px] font-bold bg-[var(--accent-wash)] text-[var(--accent-text)]"
-      >
-        {initials}
-      </span>
-      <span className="min-w-0 leading-tight">
-        <span className="block truncate text-[12px] font-semibold text-[var(--ink)]">{user.displayName}</span>
-        <span className="block truncate text-[10px] font-mono text-[var(--muted)]">
-          @{user.username}{user.role === 'ADMIN' && ' · Admin'}
-        </span>
-      </span>
-    </button>
-  );
-
-  const renderAccount = (mobile = false) => (
-    <div className="rail-user">
-      {mobile ? (
-        <>
-          {renderAccountChip(true)}
-          <div className="flex items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={cycleTheme}
-              aria-label="Ubah tema terang atau gelap"
-              title={resolved === 'dark' ? 'Mode terang' : 'Mode gelap'}
-              className="rail-icon"
-            >
-              {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={requestLogout}
-              aria-haspopup="dialog"
-              aria-label="Keluar dari akun"
-              title="Keluar"
-              className="rail-icon"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <button
-            type="button"
-            onClick={cycleTheme}
-            aria-label="Ubah tema terang atau gelap"
-            title={resolved === 'dark' ? 'Mode terang' : 'Mode gelap'}
-            className="rail-icon shrink-0"
-          >
-            {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
-          <button
-            type="button"
-            onClick={openSecurity}
-            aria-label="Keamanan akun dan sesi"
-            title="Keamanan & sesi"
-            className="rail-icon shrink-0"
-          >
-            <ShieldCheck className="w-4 h-4" />
-          </button>
-          <span aria-hidden="true" className="h-4 w-px bg-[var(--rule)] mx-1 shrink-0" />
-          {renderAccountChip()}
-          <button
-            type="button"
-            onClick={requestLogout}
-            aria-haspopup="dialog"
-            aria-label="Keluar dari akun"
-            title="Keluar"
-            className="rail-icon shrink-0"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
-        </>
-      )}
-    </div>
-  );
+  }
 
   const renderSidebarContent = (mobile = false) => (
     <div className="workspace-rail">
@@ -209,7 +144,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <button
           type="button"
           onClick={() => setMobileOpen(false)}
-          aria-label="Tutup menu"
+          aria-label={t("Tutup menu", "Close menu")}
           className="rail-icon lg:hidden!"
         >
           <X className="w-4 h-4" />
@@ -217,8 +152,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>}
 
       {/* Navigation */}
-      <nav className="rail-links" aria-label="Menu utama">
-        <span className="rail-section">Penyimpanan</span>
+      <nav className="rail-links" aria-label={t("Menu utama", "Main menu")}>
+        <span className="rail-section">{t("Penyimpanan", "Storage")}</span>
         {navItems.map((item) => {
           const Icon = item.icon;
           return (
@@ -237,30 +172,29 @@ export function AppShell({ children }: { children: ReactNode }) {
         })}
       </nav>
 
-      <section className="rail-storage" aria-label="Penyimpanan">
+      <section className="rail-storage" aria-label={t("Penyimpanan", "Storage")}>
         <div className="flex flex-wrap items-baseline justify-between gap-1">
-          <h2 className="text-sm font-semibold">Penyimpanan</h2>
-          <span className="text-xs text-[var(--muted)]">{user.quotaBytes > 0 ? formatQuota(user.quotaBytes) : 'Bersama'}</span>
+          <h2 className="text-sm font-semibold">{t("Penyimpanan", "Storage")}</h2>
+          <span className="text-xs text-[var(--muted)]">{user.quotaBytes > 0 ? formatQuota(user.quotaBytes) : t("Bersama", "Shared")}</span>
         </div>
         {poolTotal > 0 && <div aria-hidden="true" className="my-3 flex h-1.5 overflow-hidden rounded-full bg-[var(--rule)]">
           <span style={{ width: `${selfPct}%`, backgroundColor: meterColor }} />
           <span className="bg-[var(--muted)]" style={{ width: `${othersPct}%` }} />
         </div>}
         <dl className="mt-2">
-          <dt>Terpakai oleh Anda</dt><dd>{formatBytes(selfUsed)}</dd>
-          {!isPersonalQuota && storagePool && storagePool.otherMembersBytes > 0 && <><dt>Anggota lain</dt><dd>{formatBytes(storagePool.otherMembersBytes)}</dd></>}
-          {storagePool && <><dt>Tersedia</dt><dd style={storagePool.effectiveFreeBytes > 0 ? { color: 'var(--success)' } : undefined}>{formatBytes(storagePool.effectiveFreeBytes)}</dd></>}
-          {user.quotaBytes === 0 && storagePool && storagePool.diskTotalBytes > 0 && <><dt>Kapasitas disk</dt><dd>{formatBytes(storagePool.diskTotalBytes)}</dd></>}
+          <dt>{t("Terpakai oleh Anda", "Used by you")}</dt><dd>{formatBytes(selfUsed)}</dd>
+          {!isPersonalQuota && storagePool && storagePool.otherMembersBytes > 0 && <><dt>{t("Anggota lain", "Other members")}</dt><dd>{formatBytes(storagePool.otherMembersBytes)}</dd></>}
+          {storagePool && <><dt>{t("Tersedia", "Available")}</dt><dd style={storagePool.effectiveFreeBytes > 0 ? { color: 'var(--success)' } : undefined}>{formatBytes(storagePool.effectiveFreeBytes)}</dd></>}
+          {user.quotaBytes === 0 && storagePool && storagePool.diskTotalBytes > 0 && <><dt>{t("Kapasitas disk", "Disk capacity")}</dt><dd>{formatBytes(storagePool.diskTotalBytes)}</dd></>}
         </dl>
       </section>
-      {mobile && renderAccount(true)}
     </div>
   );
 
   return (
     <div className="workspace-shell">
       <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-sky-700 focus:px-4 focus:py-2 focus:text-white">
-        Langsung ke konten utama
+        {t("Langsung ke konten utama", "Skip to main content")}
       </a>
       <header className="workspace-mast">
         <div className="flex items-center gap-2.5">
@@ -268,7 +202,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             type="button"
             ref={menuButtonRef}
             onClick={() => setMobileOpen(true)}
-            aria-label="Buka navigasi"
+            aria-label={t("Buka navigasi", "Open navigation")}
             aria-haspopup="dialog"
             aria-expanded={mobileOpen}
             aria-controls={mobileOpen ? 'mobile-navigation' : undefined}
@@ -279,26 +213,46 @@ export function AppShell({ children }: { children: ReactNode }) {
           <Brand />
         </div>
         <div ref={setSearchSlot} className="workspace-search-slot" />
-        <div className="workspace-account hidden min-w-0 lg:block">{renderAccount(false)}</div>
-        <div className="col-start-2 row-start-1 flex items-center gap-1 lg:hidden">
+        <div className="workspace-account">
           <button
             type="button"
             onClick={cycleTheme}
-            aria-label="Ubah tema"
-            title={resolved === 'dark' ? 'Mode terang' : 'Mode gelap'}
-            className="grid size-11 place-items-center rounded-lg text-[var(--muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink)]"
+            aria-label={t("Ubah tema", "Change theme")}
+            title={resolved === 'dark' ? t("Mode terang", "Light mode") : t("Mode gelap", "Dark mode")}
+            className="account-theme"
           >
-            {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            {resolved === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
           </button>
-          <button
-            type="button"
-            onClick={openSecurity}
-            aria-label="Pengaturan keamanan"
-            title="Keamanan & sesi"
-            className="grid size-11 place-items-center rounded-lg text-[var(--muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink)]"
-          >
-            <ShieldCheck className="w-4 h-4" />
-          </button>
+          <details ref={accountMenu} className="account-dropdown"
+            onBlur={event => {
+              if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+                event.currentTarget.open = false;
+              }
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Escape' && event.currentTarget.open) {
+                event.stopPropagation();
+                closeAccount();
+              }
+            }}>
+            <summary ref={accountTrigger} className="account-trigger" aria-label={t("Menu profil", "Profile menu")}>
+              <AccountAvatar name={nameSource} />
+              <span className="account-trigger-name hidden min-w-0 truncate lg:block">{nameSource}</span>
+              <ChevronDown aria-hidden="true" className="account-chevron size-3.5 shrink-0 text-[var(--muted)]" />
+            </summary>
+            <div className="account-popover">
+              <div className="account-popover-identity grid gap-0.5 px-3 pt-2 pb-3">
+                <span className="truncate text-sm font-semibold">{nameSource}</span>
+                <span className="account-handle truncate">@{user.username}</span>
+              </div>
+              <Link to="/settings" className="account-action" onClick={closeAccount}>
+                <Settings aria-hidden="true" className="size-4 shrink-0" />{t("Pengaturan", "Settings")}
+              </Link>
+              <button type="button" aria-haspopup="dialog" className="account-action account-logout" onClick={requestLogout}>
+                <LogOut aria-hidden="true" className="size-4 shrink-0" />{t("Keluar", "Sign out")}
+              </button>
+            </div>
+          </details>
         </div>
       </header>
 
@@ -310,7 +264,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <dialog
           ref={drawerRef}
           id="mobile-navigation"
-          aria-label="Navigasi Dikaricloud"
+          aria-label={t("Navigasi Dikaricloud", "Dikaricloud navigation")}
           className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none bg-transparent text-inherit backdrop:bg-zinc-950/60"
           onCancel={(event) => { event.preventDefault(); setMobileOpen(false); }}
           onClick={(event) => { if (event.target === event.currentTarget) setMobileOpen(false); }}
@@ -320,23 +274,18 @@ export function AppShell({ children }: { children: ReactNode }) {
       )}
 
       {/* Main Content */}
-      <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 flex flex-col scroll-mt-14 lg:scroll-mt-0">
-        <WorkspaceSearchSlot.Provider value={searchSlot}>{children}</WorkspaceSearchSlot.Provider>
+      <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 flex flex-col scroll-mt-14 focus:outline-none lg:scroll-mt-0">
+        <WorkspaceDriveClipboard.Provider value={driveClipboard}>
+          <WorkspaceSearchSlot.Provider value={searchSlot}>{children}</WorkspaceSearchSlot.Provider>
+        </WorkspaceDriveClipboard.Provider>
       </main>
 
       <UploadQueueDrawer />
-      {securityOpen && <AccountSecurityModal onClose={() => setSecurityOpen(false)} />}
-      {logoutOpen && (
-        <ConfirmDialog
-          title="Keluar dari akun?"
-          description={<>Sesi <strong>@{user.username}</strong> di browser ini akan berakhir. Unggahan yang belum selesai akan dihentikan.</>}
-          confirmLabel="Keluar"
-          busy={loggingOut}
-          error={logoutError}
-          onCancel={() => setLogoutOpen(false)}
-          onConfirm={() => void confirmLogout()}
-        />
-      )}
+      {logoutOpen && <ConfirmDialog title={t('Keluar dari akun?', 'Sign out?')}
+        description={t(`Sesi @${user.username} di browser ini akan berakhir. Unggahan yang belum selesai akan dihentikan.`,
+          `Your @${user.username} session in this browser will end. Incomplete uploads will stop.`)}
+        confirmLabel={t('Keluar', 'Sign out')} busy={loggingOut} error={logoutError}
+        onCancel={() => setLogoutOpen(false)} onConfirm={() => void confirmLogout()} />}
     </div>
   );
 }

@@ -11,17 +11,32 @@ import (
 	"dikaricloud/backend/internal/storage"
 )
 
-// ArchiveEntries walks database parent IDs; files unknown to Drive never enter the ZIP.
-// Fetching each file pins its indexed revision before the first byte is streamed.
+type ArchiveSource struct {
+	Root    Node
+	OwnerID string
+	Guards  []func(*sql.Tx, string) error
+}
+
 func (s *Service) ArchiveEntries(ctx context.Context, owner string, roots []Node, guards ...func(*sql.Tx, string) error) ([]storage.ZipEntry, error) {
+	sources := make([]ArchiveSource, 0, len(roots))
+	for _, root := range roots {
+		sources = append(sources, ArchiveSource{Root: root, OwnerID: owner, Guards: guards})
+	}
+	return s.ArchiveSelection(ctx, sources)
+}
+
+// ArchiveSelection walks the indexed tree with each root's owner and read guards.
+// A file's indexed revision and guards are checked again when its bytes are opened.
+func (s *Service) ArchiveSelection(ctx context.Context, sources []ArchiveSource) ([]storage.ZipEntry, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	var entries []storage.ZipEntry
-	names := make(map[string]bool, len(roots))
-	for _, root := range roots {
+	names := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		root, owner, guards := source.Root, source.OwnerID, source.Guards
 		name := root.Name
 		ext := path.Ext(name)
 		for i := 1; names[strings.ToLower(name)]; i++ {

@@ -7,6 +7,11 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/mail"
+	"unicode/utf8"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,6 +32,7 @@ var (
 	ErrInvalidTOTP        = errors.New("kode 2FA atau kode pemulihan tidak valid")
 	ErrTOTPAlreadyEnabled = errors.New("2FA sudah aktif untuk akun ini")
 	ErrInviteInvalid      = errors.New("kode undangan tidak valid, sudah kedaluwarsa, atau kuota undangan sudah habis")
+	ErrInvalidProfile     = errors.New("periksa nama pengguna, alamat email, dan nama tampilan")
 	ErrDuplicateUser      = errors.New("username atau email sudah terdaftar")
 
 	inviteUsernameRegex = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,40}$`)
@@ -565,12 +571,12 @@ func (s *Service) Logout(ctx context.Context, sessionID string) error {
 	return err
 }
 
-func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID, currentPassword, newPassword string, revokeOtherSessions bool) error {
+func (s *Service) verifyCurrentPassword(ctx context.Context, userID, currentPassword string) (string, error) {
 	now := time.Now().UTC()
 	var pwdHash string
 	var lockedUntil sql.NullString
 	if err := s.db.QueryRowContext(ctx, "SELECT password_hash, locked_until FROM users WHERE id = ?", userID).Scan(&pwdHash, &lockedUntil); err != nil {
-		return err
+		return "", err
 	}
 	isLocked := false
 	var lockTime time.Time
@@ -582,17 +588,68 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID, 
 	}
 	ok, err := VerifyPassword(ctx, currentPassword, pwdHash)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !ok {
 		if !isLocked {
 			s.recordFailedAttempt(ctx, userID, now)
 		}
-		return ErrInvalidCredentials
+		return "", ErrInvalidCredentials
 	}
 	if isLocked {
-		return &accountLockError{until: lockTime}
+		return "", &accountLockError{until: lockTime}
 	}
+	return pwdHash, nil
+}
+
+type Profile struct {
+	Username    string `json:"username"`
+	Email       string `json:"email"`
+	DisplayName string `json:"displayName"`
+}
+
+func (s *Service) UpdateProfile(ctx context.Context, userID, currentPassword string, profile Profile) (Profile, error) {
+	profile.Username = strings.TrimSpace(profile.Username)
+	profile.Email = strings.ToLower(strings.TrimSpace(profile.Email))
+	profile.DisplayName = strings.TrimSpace(profile.DisplayName)
+	addr, err := mail.ParseAddress(profile.Email)
+	if !inviteUsernameRegex.MatchString(profile.Username) || err != nil || addr.Address != profile.Email ||
+		len(profile.Email) > 120 || utf8.RuneCountInString(profile.DisplayName) > 120 {
+		return Profile{}, ErrInvalidProfile
+	}
+	if profile.DisplayName == "" {
+		profile.DisplayName = profile.Username
+	}
+	hash, err := s.verifyCurrentPassword(ctx, userID, currentPassword)
+	if err != nil {
+		return Profile{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET username = ?, email = ?, display_name = ?, updated_at = ?,
+		failed_login_attempts = 0, locked_until = NULL
+		WHERE id = ? AND is_active = 1 AND password_hash = ? AND (locked_until IS NULL OR locked_until <= ?)`,
+		profile.Username, profile.Email, profile.DisplayName, now, userID, hash, now)
+	var dbErr *sqlite.Error
+	if errors.As(err, &dbErr) && dbErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
+		return Profile{}, ErrDuplicateUser
+	}
+	if err != nil {
+		return Profile{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return Profile{}, err
+	} else if n != 1 {
+		return Profile{}, ErrInvalidCredentials
+	}
+	return profile, nil
+}
+
+func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID, currentPassword, newPassword string, revokeOtherSessions bool) error {
+	pwdHash, err := s.verifyCurrentPassword(ctx, userID, currentPassword)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
 	newHash, err := HashPassword(ctx, newPassword)
 	if err != nil {
 		return err

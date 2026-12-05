@@ -1,3 +1,4 @@
+import { formatLocale, getLanguage, translate, type Translate } from '../language.ts';
 import type { DriveNode, NodeType } from '../types/api';
 
 export function formatBytes(bytes: number, decimals = 1): string {
@@ -10,7 +11,7 @@ export function formatBytes(bytes: number, decimals = 1): string {
 }
 
 export function formatQuota(quotaBytes: number): string {
-  if (quotaBytes <= 0) return 'Tanpa batas';
+  if (quotaBytes <= 0) return translate('Tanpa batas', 'Unlimited');
   return formatBytes(quotaBytes);
 }
 
@@ -23,7 +24,7 @@ export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return new Intl.DateTimeFormat('id-ID', {
+  return new Intl.DateTimeFormat(formatLocale(), {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
@@ -38,10 +39,15 @@ export function formatShortDate(iso: string | null | undefined): string {
   if (Number.isNaN(d.getTime())) return iso;
   const now = new Date();
   const diffSec = Math.floor((now.getTime() - d.getTime()) / 1000);
-  if (diffSec >= 0 && diffSec < 60) return 'Baru saja';
+  if (diffSec >= 0 && diffSec < 60) return translate('Baru saja', 'Just now');
+  if (diffSec >= 60 && diffSec < 86400 && getLanguage() === 'en') {
+    const relative = new Intl.RelativeTimeFormat('en-US', { style: 'short' });
+    const unit = diffSec < 3600 ? 'minute' : 'hour';
+    return relative.format(-Math.floor(diffSec / (unit === 'minute' ? 60 : 3600)), unit);
+  }
   if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)} mnt lalu`;
   if (diffSec >= 3600 && diffSec < 86400) return `${Math.floor(diffSec / 3600)} jam lalu`;
-  return new Intl.DateTimeFormat('id-ID', {
+  return new Intl.DateTimeFormat(formatLocale(), {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
@@ -86,4 +92,9 @@ export function getSharedOpenLabel(node: Pick<DriveNode, 'type' | 'mimeType' | '
   if (node.isSafeStream && (kind === 'image' || kind === 'pdf')) return 'Lihat';
   if (node.isTextPreviewable) return 'Baca';
   return null;
+}
+
+export function sharedOpenLabel(label: NonNullable<ReturnType<typeof getSharedOpenLabel>>, t: Translate): string {
+  const labels = { Buka: 'Open', Putar: 'Play', Lihat: 'View', Baca: 'Read' };
+  return t(label, labels[label]);
 }

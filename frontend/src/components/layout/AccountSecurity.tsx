@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, Copy, KeyRound, Laptop, ShieldCheck, Smartphone, Trash2, X } from 'lucide-react';
+import { useLanguage } from '../../i18n';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Check, Copy, KeyRound, Laptop, Smartphone, Trash2 } from 'lucide-react';
 import { ApiRequestError, authApi } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
@@ -9,14 +10,10 @@ import type { SessionInfo } from '../../types/api';
 import { formatDateTime } from '../../utils/format';
 import { copyToClipboard } from '../../utils/clipboard';
 
-interface AccountSecurityModalProps {
-  onClose: () => void;
-}
-
-export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
+export function AccountSecurity() {
+  const { t } = useLanguage();
   const { user, refreshUser } = useAuth();
   const { showToast } = useToast();
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const sessionRequest = useRef(0);
   const [feedback, setFeedback] = useState<{ message: string; error: boolean } | null>(null);
   const notify = (error: boolean, message: string) => setFeedback({ error, message });
@@ -52,23 +49,12 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
       if (request === sessionRequest.current) setSessions(list);
     } catch (err) {
       if (request === sessionRequest.current) {
-        setSessionError(err instanceof ApiRequestError ? err.message : 'Gagal memuat daftar perangkat.');
+        setSessionError(err instanceof ApiRequestError ? err.message : t("Gagal memuat daftar perangkat.", "Could not load the device list."));
       }
     } finally {
       if (request === sessionRequest.current) setLoadingSessions(false);
     }
   };
-
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current!;
-    dialog.showModal();
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = previousOverflow;
-      dialog.close();
-    };
-  }, []);
 
   useEffect(() => { void loadSessions(); }, []);
 
@@ -80,7 +66,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
       setTotpSetup(res);
       setTotpVerifyCode('');
     } catch (err) {
-      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal memulai pengaturan 2FA');
+      notify(true, err instanceof ApiRequestError ? err.message : t("Gagal memulai pengaturan 2FA", "Could not start 2FA setup"));
     } finally {
       setSavingTotp(false);
     }
@@ -97,10 +83,10 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
       setTotpVerifyCode('');
       setTotpPassword('');
       await refreshUser();
-      notify(false, 'Autentikasi dua langkah aktif. Simpan kode pemulihan Anda.');
-      showToast('success', 'Verifikasi dua langkah (2FA) diaktifkan');
+      notify(false, t("Autentikasi dua langkah aktif. Simpan kode pemulihan Anda.", "Two-factor authentication is enabled. Save your recovery codes."));
+      showToast('success', t("Verifikasi dua langkah (2FA) diaktifkan", "Two-factor authentication (2FA) enabled"));
     } catch (err) {
-      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal mengaktifkan autentikasi dua langkah.');
+      notify(true, err instanceof ApiRequestError ? err.message : t("Gagal mengaktifkan autentikasi dua langkah.", "Could not enable two-factor authentication."));
     } finally {
       setSavingTotp(false);
     }
@@ -117,10 +103,10 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
       setRecoveryCodes(null);
       await refreshUser();
       await loadSessions();
-      notify(false, 'Autentikasi dua langkah dinonaktifkan.');
-      showToast('success', 'Verifikasi dua langkah dinonaktifkan');
+      notify(false, t("Autentikasi dua langkah dinonaktifkan.", "Two-factor authentication is disabled."));
+      showToast('success', t("Verifikasi dua langkah dinonaktifkan", "Two-factor authentication disabled"));
     } catch (err) {
-      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal menonaktifkan 2FA');
+      notify(true, err instanceof ApiRequestError ? err.message : t("Gagal menonaktifkan 2FA", "Could not disable 2FA"));
     } finally {
       setSavingTotp(false);
     }
@@ -132,13 +118,13 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
     setFeedback(null);
     try {
       await authApi.changePassword(currentPassword, newPassword, revokeOthers);
-      notify(false, 'Kata sandi berhasil diperbarui.');
-      showToast('success', 'Kata sandi berhasil diperbarui');
+      notify(false, t("Kata sandi berhasil diperbarui.", "Password updated."));
+      showToast('success', t("Kata sandi berhasil diperbarui", "Password updated"));
       setCurrentPassword('');
       setNewPassword('');
       await loadSessions();
     } catch (err) {
-      notify(true, err instanceof ApiRequestError ? err.message : 'Gagal memperbarui kata sandi');
+      notify(true, err instanceof ApiRequestError ? err.message : t("Gagal memperbarui kata sandi", "Could not update the password"));
     } finally {
       setSavingPwd(false);
     }
@@ -150,55 +136,36 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
     setRevokeError('');
     try {
       await authApi.revokeSession(revokeTarget.id);
-      notify(false, 'Sesi perangkat dicabut.');
-      showToast('success', 'Perangkat berhasil dikeluarkan');
+      notify(false, t("Sesi perangkat dicabut.", "Device session revoked."));
+      showToast('success', t("Perangkat berhasil dikeluarkan", "Device signed out"));
       setRevokeTarget(null);
       await loadSessions();
     } catch (err) {
-      setRevokeError(err instanceof ApiRequestError ? err.message : 'Gagal mencabut sesi perangkat.');
+      setRevokeError(err instanceof ApiRequestError ? err.message : t("Gagal mencabut sesi perangkat.", "Could not revoke the device session."));
     } finally {
       setRevoking(false);
     }
   };
 
   return (
-    <dialog
-      ref={dialogRef}
-      aria-labelledby="account-security-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!busy && !revokeTarget) onClose();
-      }}
-      className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-xl rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-0 text-[var(--ink)] shadow-xl backdrop:bg-zinc-950/60"
-    >
-      <div className="flex max-h-[calc(100dvh-2.25rem)] flex-col">
-        <div className="flex shrink-0 items-center justify-between gap-2 px-5 py-3.5 border-b border-[var(--rule)]">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-5 h-5 text-[var(--accent)]" />
-            <h2 id="account-security-title" className="text-base font-semibold">Keamanan akun</h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={busy}
-            aria-label="Tutup dialog"
-            className="rail-icon disabled:opacity-50"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        {feedback && <p role={feedback.error ? 'alert' : 'status'} className={`px-4 py-2 text-sm ${feedback.error ? 'bg-rose-50 text-rose-800 dark:bg-rose-950 dark:text-rose-200' : 'bg-[var(--accent-wash)] text-[var(--accent-text)]'}`}>{feedback.message}</p>}
-        <fieldset disabled={busy} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-7">
+    <section aria-labelledby="settings-security-title" className="management-panel">
+      <h2 id="settings-security-title" className="management-heading">{t("Keamanan & sesi", "Security and sessions")}</h2>
+      {feedback && <p role={feedback.error ? 'alert' : 'status'}
+        className={`mb-4 rounded-lg px-3 py-2 text-sm ${feedback.error ? 'bg-[var(--danger-bg)] text-[var(--danger)]' : 'bg-[var(--success-bg)] text-[var(--success)]'}`}>
+        {feedback.message}
+      </p>}
+      <fieldset disabled={busy} className="min-w-0">
+        <legend className="sr-only">{t("Kontrol keamanan", "Security controls")}</legend>
+        <div className="space-y-6">
           {/* Change Password */}
           <form onSubmit={(e) => void handlePasswordSubmit(e)} className="space-y-3">
             <h3 className="flex items-center gap-1.5 text-base font-semibold">
-              <KeyRound className="size-4 text-[var(--muted)]" /> Ganti kata sandi
+              <KeyRound className="size-4 text-[var(--muted)]" />{t(" Ganti kata sandi", " Change password")}
             </h3>
             <div className="grid sm:grid-cols-2 gap-3">
               <div>
                 <label htmlFor="curr-pwd" className="block text-xs font-medium mb-1">
-                  Kata sandi saat ini
+                  {t("Kata sandi saat ini", "Current password")}
                 </label>
                 <input
                   id="curr-pwd"
@@ -212,7 +179,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
               </div>
               <div>
                 <label htmlFor="new-pwd" className="block text-xs font-medium mb-1">
-                  Kata sandi baru (min. 8 karakter)
+                  {t("Kata sandi baru (min. 8 karakter)", "New password (at least 8 characters)")}
                 </label>
                 <input
                   id="new-pwd"
@@ -233,15 +200,15 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                 onChange={(e) => setRevokeOthers(e.target.checked)}
                 className="rounded border-zinc-300"
               />
-              Keluarkan perangkat lain setelah kata sandi diganti
+              {t("Keluarkan perangkat lain setelah kata sandi diganti", "Sign out other devices after changing the password")}
             </label>
             <div>
               <button
                 type="submit"
                 disabled={savingPwd}
-                className="px-4 py-2 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
+                className="min-h-11 px-4 py-2 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
               >
-                {savingPwd ? 'Menyimpan…' : 'Simpan kata sandi'}
+                {savingPwd ? t("Menyimpan…", "Saving…") : t("Simpan kata sandi", "Save password")}
               </button>
             </div>
           </form>
@@ -250,15 +217,15 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
           <div className="space-y-3 border-t border-[var(--rule)] pt-4">
             <div className="flex items-center justify-between">
               <h3 className="flex items-center gap-1.5 text-base font-semibold">
-                <Smartphone className="size-4 text-[var(--muted)]" /> Verifikasi dua langkah
+                <Smartphone className="size-4 text-[var(--muted)]" />{t(" Verifikasi dua langkah", " Two-factor authentication")}
               </h3>
               {user?.totpEnabled ? (
                 <span className="px-2 py-0.5 rounded-md border border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success)] text-[11px] font-medium">
-                  Aktif
+                  {t("Aktif", "Active")}
                 </span>
               ) : (
                 <span className="px-2 py-0.5 rounded-md border border-[var(--rule)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[11px] font-medium">
-                  Belum aktif
+                  {t("Belum aktif", "Disabled")}
                 </span>
               )}
             </div>
@@ -267,7 +234,7 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
               <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3.5 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between">
                   <strong className="text-amber-900 dark:text-amber-200">
-                    Simpan {recoveryCodes.length} kode pemulihan sekali pakai
+                    {t("Simpan ", "Save your ")}{recoveryCodes.length}{t(" kode pemulihan sekali pakai", " one-time recovery codes")}
                   </strong>
                   <button
                     type="button"
@@ -275,17 +242,17 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                       const ok = await copyToClipboard(recoveryCodes.join('\n'));
                       if (ok) {
                         setCopiedRecovery(true);
-                        notify(false, 'Kode pemulihan disalin.');
-                        showToast('success', 'Kode pemulihan disalin');
+                        notify(false, t("Kode pemulihan disalin.", "Recovery codes copied."));
+                        showToast('success', t("Kode pemulihan disalin", "Recovery codes copied"));
                         setTimeout(() => setCopiedRecovery(false), 1800);
                       } else {
-                        notify(true, 'Gagal menyalin kode pemulihan.');
+                        notify(true, t("Gagal menyalin kode pemulihan.", "Could not copy the recovery codes."));
                       }
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-medium"
                   >
                     {copiedRecovery ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    Salin semua
+                    {t("Salin semua", "Copy all")}
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
@@ -302,20 +269,20 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
               !totpSetup ? (
                 <div className="rounded-xl border border-[var(--rule)] bg-[var(--paper)] p-3.5 flex flex-col items-start gap-3">
                   <span className="text-[12.5px] text-[var(--text-secondary)]">
-                    Lindungi akun dengan Google Authenticator, Bitwarden, atau Ente Auth.
+                    {t("Lindungi akun dengan Google Authenticator, Bitwarden, atau Ente Auth.", "Protect your account with Google Authenticator, Bitwarden, or Ente Auth.")}
                   </span>
                   <button
                     type="button"
                     onClick={() => void handleStart2FA()}
-                    className="px-4 py-2 rounded-lg action-accent text-xs font-semibold shrink-0"
+                    className="min-h-11 px-4 py-2 rounded-lg action-accent text-xs font-semibold shrink-0"
                   >
-                    Aktifkan 2FA
+                    {t("Aktifkan 2FA", "Enable 2FA")}
                   </button>
                 </div>
               ) : (
                 <form onSubmit={(e) => void handleEnable2FA(e)} className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-3.5 space-y-3 text-xs">
                   <div>
-                    <div className="font-medium mb-1">1. Tambahkan kunci rahasia ke aplikasi autentikator:</div>
+                    <div className="font-medium mb-1">{t("1. Tambahkan kunci rahasia ke aplikasi autentikator:", "1. Add the secret key to your authenticator app:")}</div>
                     <code className="block p-2 rounded border border-[var(--rule)] bg-[var(--paper)] font-mono text-[var(--accent-text)] select-all break-all">
                       {totpSetup.secret}
                     </code>
@@ -324,82 +291,80 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                     </p>
                   </div>
                   <label className="grid gap-1 text-xs font-medium">
-                    Kata sandi saat ini
+                    {t("Kata sandi saat ini", "Current password")}
                     <input type="password" autoComplete="current-password" required value={totpPassword}
                       onChange={(e) => setTotpPassword(e.target.value)}
                       className="rounded-lg border border-[var(--rule)] bg-[var(--paper)] px-3 py-1.5" />
                   </label>
-                  <div className="flex flex-col gap-2 sm:flex-row">
+                  <div className="flex flex-col gap-2 xl:flex-row">
                     <input
                       type="text"
                       inputMode="numeric"
                       autoComplete="one-time-code"
-                      aria-label="Kode verifikasi enam digit"
+                      aria-label={t("Kode verifikasi enam digit", "Six-digit verification code")}
                       maxLength={6}
                       pattern="[0-9]{6}"
                       required
                       value={totpVerifyCode}
                       onChange={(e) => setTotpVerifyCode(e.target.value)}
-                      placeholder="Masukkan 6 digit kode"
+                      placeholder={t("Masukkan 6 digit kode", "Enter the six-digit code")}
                       className="flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-1.5 font-mono"
                     />
                     <button
                       type="submit"
                       className="px-3.5 py-1.5 rounded-lg action-accent font-medium"
                     >
-                      Verifikasi & aktifkan
+                      {t("Verifikasi & aktifkan", "Verify and enable")}
                     </button>
                   </div>
                 </form>
               )
             ) : (
-              <form onSubmit={(e) => void handleDisable2FA(e)} className="flex flex-col gap-2 text-xs sm:flex-row">
+              <form onSubmit={(e) => void handleDisable2FA(e)} className="flex flex-col gap-2 text-xs xl:flex-row">
                 <input
                   type="password"
                   autoComplete="current-password"
-                  aria-label="Kata sandi untuk menonaktifkan autentikasi dua langkah"
+                  aria-label={t("Kata sandi untuk menonaktifkan autentikasi dua langkah", "Password to disable two-factor authentication")}
                   required
                   value={disablePwd}
                   onChange={(e) => setDisablePwd(e.target.value)}
-                  placeholder="Kata sandi saat ini"
+                  placeholder={t("Kata sandi saat ini", "Current password")}
                   className="flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-1.5"
                 />
                 <input
                   type="text"
                   autoComplete="one-time-code"
-                  aria-label="Kode 2FA atau pemulihan untuk menonaktifkan autentikasi dua langkah"
+                  aria-label={t("Kode 2FA atau pemulihan untuk menonaktifkan autentikasi dua langkah", "2FA or recovery code to disable two-factor authentication")}
                   required
                   value={disableCode}
                   onChange={(e) => setDisableCode(e.target.value)}
-                  placeholder="Kode 6 digit / pemulihan"
-                  className="sm:w-44 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-1.5 font-mono"
+                  placeholder={t("Kode 6 digit / pemulihan", "Six-digit code or recovery code")}
+                  className="xl:w-44 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-1.5 font-mono"
                 />
                 <button
                   type="submit"
                   className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-medium shrink-0"
                 >
-                  Nonaktifkan 2FA
+                  {t("Nonaktifkan 2FA", "Disable 2FA")}
                 </button>
               </form>
             )}
           </div>
 
-          {user && <PCSyncSetup username={user.username} />}
-
           {/* Active Sessions */}
           <div className="space-y-2.5 border-t border-zinc-200 dark:border-zinc-800 pt-4">
             <h3 className="flex items-center gap-1.5 text-base font-semibold">
-              <Laptop className="size-4 text-[var(--muted)]" /> Perangkat yang masuk
+              <Laptop className="size-4 text-[var(--muted)]" />{t(" Perangkat yang masuk", " Signed-in devices")}
             </h3>
             {loadingSessions ? (
-              <p className="text-xs text-zinc-500">Memuat daftar sesi…</p>
+              <p className="text-xs text-zinc-500">{t("Memuat daftar sesi…", "Loading sessions…")}</p>
             ) : sessionError ? (
               <div className="space-y-1 text-xs">
                 <p role="alert" className="text-rose-700 dark:text-rose-300">{sessionError}</p>
-                <button type="button" onClick={() => void loadSessions()} className="rounded py-2 font-semibold text-[var(--accent-text)]">Coba lagi</button>
+                <button type="button" onClick={() => void loadSessions()} className="rounded py-2 font-semibold text-[var(--accent-text)]">{t("Coba lagi", "Try again")}</button>
               </div>
             ) : sessions.length === 0 ? (
-              <p className="text-xs text-zinc-500">Tidak ada sesi aktif.</p>
+              <p className="text-xs text-zinc-500">{t("Tidak ada sesi aktif.", "No active sessions.")}</p>
             ) : (
               <ul className="space-y-2">
                 {sessions.map((s) => (
@@ -409,21 +374,21 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
                   >
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="break-all font-mono font-medium">{s.ipAddress || 'IP tidak tersedia'}</span>
+                        <span className="break-all font-mono font-medium">{s.ipAddress || t("IP tidak tersedia", "IP unavailable")}</span>
                         {s.isCurrent && (
                           <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
-                            Perangkat ini
+                            {t("Perangkat ini", "This device")}
                           </span>
                         )}
                       </div>
                       <p className="text-zinc-500 truncate">{s.userAgent || 'Browser'}</p>
-                      <p className="text-[11px] text-[var(--muted)]">Masuk: {formatDateTime(s.createdAt)}</p>
+                      <p className="text-[11px] text-[var(--muted)]">{t("Masuk: ", "Signed in: ")}{formatDateTime(s.createdAt)}</p>
                     </div>
                     {!s.isCurrent && (
                       <button
                         type="button"
                         onClick={() => { setRevokeError(''); setRevokeTarget(s); }}
-                        aria-label={`Cabut sesi ${s.ipAddress || s.userAgent || 'perangkat'}`}
+                        aria-label={t(`Cabut sesi ${s.ipAddress || s.userAgent || 'perangkat'}`, `Revoke session for ${s.ipAddress || s.userAgent || 'device'}`)}
                         className="grid size-10 place-items-center rounded text-zinc-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 shrink-0"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -434,13 +399,14 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
               </ul>
             )}
           </div>
-        </fieldset>
-      </div>
+          {user && <PCSyncSetup username={user.username} />}
+        </div>
+      </fieldset>
       {revokeTarget && (
         <ConfirmDialog
-          title="Cabut sesi perangkat ini?"
-          description={`Perangkat ${revokeTarget.userAgent || 'ini'}${revokeTarget.ipAddress ? ` (${revokeTarget.ipAddress})` : ''} harus masuk kembali untuk mengakses akun Anda.`}
-          confirmLabel="Cabut sesi"
+          title={t("Cabut sesi perangkat ini?", "Revoke this device session?")}
+          description={t(`Perangkat ${revokeTarget.userAgent || 'ini'}${revokeTarget.ipAddress ? ` (${revokeTarget.ipAddress})` : ''} harus masuk kembali untuk mengakses akun Anda.`, `${revokeTarget.userAgent || 'This device'}${revokeTarget.ipAddress ? ` (${revokeTarget.ipAddress})` : ''} will need to sign in again to access your account.`)}
+          confirmLabel={t("Cabut sesi", "Revoke session")}
           danger
           busy={revoking}
           error={revokeError}
@@ -448,6 +414,6 @@ export function AccountSecurityModal({ onClose }: AccountSecurityModalProps) {
           onCancel={() => setRevokeTarget(null)}
         />
       )}
-    </dialog>
+    </section>
   );
 }

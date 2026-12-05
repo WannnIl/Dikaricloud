@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"testing"
+
+	"dikaricloud/backend/internal/modules/nodes"
 )
 
 func TestSharedReadBindsContentToRevision(t *testing.T) {
@@ -46,5 +48,35 @@ func TestSharedReadBindsContentToRevision(t *testing.T) {
 			_ = next.Close()
 		}
 		t.Fatalf("stale catalog entry: %v", err)
+	}
+}
+
+func TestSharedArchiveRechecksPermissionBeforeOpeningFile(t *testing.T) {
+	svc, _, _ := testDrive(t)
+	ctx := context.Background()
+	file, err := svc.nodesSvc.CreateTextFile(ctx, "owner", nil, "notes.txt", "Shared content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := svc.CreateInternalShare(ctx, "owner", CreateInternalShareInput{NodeID: file.ID, RecipientUsername: "recipient", Permission: "VIEWER"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := svc.nodesSvc.ArchiveSelection(ctx, []nodes.ArchiveSource{{
+		Root: *file, OwnerID: "owner",
+		Guards: []func(*sql.Tx, string) error{shareReadGuard(ctx, file, grant.ID, "recipient", nil)},
+	}})
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("prepare archive: %v %v", entries, err)
+	}
+	if _, err := svc.DeleteInternalShare(ctx, "owner", grant.ID); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := entries[0].Open()
+	if opened != nil {
+		_ = opened.Close()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected revoked share to block the file open, got %v", err)
 	}
 }

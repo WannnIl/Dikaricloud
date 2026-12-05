@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { uploadsApi } from '../api/client';
+import { translate } from '../language.ts';
 import type { QueuedFileEntry } from '../utils/dropzone';
 import { transferUpload } from '../utils/transferUpload';
 import { planUploads, type UploadUnit } from '../utils/uploadPlan';
@@ -14,19 +15,32 @@ interface UploadTaskItem {
   isFolder: boolean;
   fileCount: number;
   completedFiles: number;
+  failedFiles: number;
   itemCount: number;
   committedItems: number;
   totalBytes: number;
   uploadedBytes: number;
   speedBps: number;
   status: UploadStatus;
-  errorMessage?: string;
+  error?: Error | 'unknown';
+}
+
+interface FolderFile {
+  id: string;
+  path: string;
+}
+
+interface UploadFileDetail extends FolderFile {
+  status: 'completed' | 'error' | 'uploading' | 'pending';
 }
 
 interface Job {
   item: UploadTaskItem;
   parentId: string | null;
   pending: UploadUnit[];
+  folderFiles: FolderFile[];
+  completedFileIds: Set<string>;
+  failedFileIds: Set<string>;
   active: Map<UploadUnit, AbortController>;
   notifiedItems: number;
   sampleTime: number;
@@ -46,6 +60,7 @@ interface UploadQueue {
   resumeTask(id: string): void;
   cancelTask(id: string): void;
   clearFinished(): void;
+  getFolderFiles(id: string, offset: number, limit: number): UploadFileDetail[];
 }
 
 const ActionsContext = createContext<UploadActions | null>(null);
@@ -118,17 +133,30 @@ export function UploadProvider({ children }: { children: ReactNode }) {
         },
         committed: (entry) => {
           item.committedItems++;
-          if (!entry.directory) item.completedFiles++;
+          if (!entry.directory) {
+            item.completedFiles++;
+            if (item.isFolder) {
+              job.completedFileIds.add(entry.id);
+              job.failedFileIds.delete(entry.id);
+              item.failedFiles = job.failedFileIds.size;
+            }
+          }
         },
       });
     } catch (error) {
       if (jobs.has(item.id)) {
         job.pending.push(unit);
         if (!controller.signal.aborted) {
-          const message = error instanceof Error ? error.message : 'Gagal mengunggah';
-          if (!item.errorMessage) showToast('error', item.name + ' — ' + message);
-          item.errorMessage = message;
+          const message = error instanceof Error ? error.message : translate('Gagal mengunggah', 'Upload failed');
+          if (!item.error) showToast('error', item.name + ' — ' + message);
+          item.error = error instanceof Error ? error : 'unknown';
           item.status = 'error';
+          if (item.isFolder) {
+            for (const entry of unit.kind === 'batch' ? unit.entries : [unit.entry]) {
+              if (!entry.directory && !job.completedFileIds.has(entry.id)) job.failedFileIds.add(entry.id);
+            }
+            item.failedFiles = job.failedFileIds.size;
+          }
         }
       }
     } finally {
@@ -141,7 +169,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       } else {
         if (!job.pending.length && !job.active.size) {
           if (item.status === 'uploading') {
-            showToast('success', `"${item.name}" berhasil diunggah`);
+            showToast('success', translate(`"${item.name}" berhasil diunggah`, `"${item.name}" uploaded successfully`));
           }
           item.status = 'completed';
           item.speedBps = 0;
@@ -178,7 +206,12 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       const { units, ...summary } = group;
       const id = selectionId + '-' + index;
       jobs.set(id, {
-        item: { ...summary, id, status: 'queued', uploadedBytes: 0, speedBps: 0, completedFiles: 0, committedItems: 0 },
+        item: { ...summary, id, status: 'queued', uploadedBytes: 0, speedBps: 0, completedFiles: 0, failedFiles: 0, committedItems: 0 },
+        folderFiles: group.isFolder ? units.flatMap(unit => (unit.kind === 'batch' ? unit.entries : [unit.entry])
+          .filter(entry => !entry.directory)
+          .map(entry => ({ id: entry.id, path: entry.relativePath || entry.file.name }))) : [],
+        completedFileIds: new Set(),
+        failedFileIds: new Set(),
         parentId, pending: units.reverse(), active: new Map(), notifiedItems: 0, sampleTime: performance.now(), sampleBytes: 0,
       });
     });
@@ -205,7 +238,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     const job = jobs.get(id);
     if (!job) return;
     job.item.status = 'queued';
-    job.item.errorMessage = undefined;
+    job.item.error = undefined;
     job.sampleTime = performance.now();
     job.sampleBytes = job.item.uploadedBytes;
     publish();
@@ -221,6 +254,20 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     publish();
   };
 
+  const getFolderFiles: UploadQueue['getFolderFiles'] = (id, offset, limit) => {
+    const job = jobs.get(id);
+    if (!job) return [];
+    const activeIds = new Set<string>();
+    for (const unit of job.active.keys()) {
+      for (const entry of unit.kind === 'batch' ? unit.entries : [unit.entry]) activeIds.add(entry.id);
+    }
+    return job.folderFiles.slice(offset, offset + limit).map(file => ({
+      ...file,
+      status: job.completedFileIds.has(file.id) ? 'completed' : activeIds.has(file.id) ? 'uploading'
+        : job.failedFileIds.has(file.id) ? 'error' : 'pending',
+    }));
+  };
+
   const clearFinished = () => {
     for (const [id, job] of jobs) if (job.item.status === 'completed') jobs.delete(id);
     publish();
@@ -228,7 +275,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
 
   return (
     <ActionsContext.Provider value={actions}>
-      <QueueContext.Provider value={{ tasks, isMinimized, setIsMinimized, pauseTask, resumeTask, cancelTask, clearFinished }}>
+      <QueueContext.Provider value={{ tasks, isMinimized, setIsMinimized, pauseTask, resumeTask, cancelTask, clearFinished, getFolderFiles }}>
         {children}
       </QueueContext.Provider>
     </ActionsContext.Provider>

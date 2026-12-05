@@ -1,3 +1,4 @@
+import { useLanguage } from '../../i18n';
 import { useState } from 'react';
 import { ChevronRight, Folder, FolderPlus, Home, X } from 'lucide-react';
 import { nodesApi } from '../../api/client';
@@ -9,7 +10,7 @@ interface FolderPickerModalProps {
   mode: 'move' | 'copy';
   excludedIds: Set<string>;
   onClose: () => void;
-  onConfirm: (targetParentId: string | null) => Promise<void>;
+  onConfirm: (targetParentId: string | null) => Promise<boolean>;
 }
 
 export function FolderPickerModal({
@@ -18,6 +19,7 @@ export function FolderPickerModal({
   onClose,
   onConfirm,
 }: FolderPickerModalProps) {
+  const { t } = useLanguage();
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
   const { items: folders, breadcrumbs, loading, error, page, totalPages, setPage, refresh } =
     useNodePage({ parentId: currentFolderId, scope: 'children', type: 'folder', sortBy: 'name', sortOrder: 'asc' });
@@ -43,7 +45,7 @@ export function FolderPickerModal({
       setCreatingFolder(false);
       navigateTo(created.id);
     } catch (err) {
-      setOperationError(err instanceof Error ? err.message : 'Gagal membuat folder');
+      setOperationError(err instanceof Error ? err.message : t('Gagal membuat folder', "Could not create folder"));
     } finally {
       setSavingFolder(false);
     }
@@ -54,10 +56,9 @@ export function FolderPickerModal({
     setOperationError('');
     setSubmitting(true);
     try {
-      await onConfirm(currentFolderId);
-      onClose();
+      if (await onConfirm(currentFolderId)) onClose();
     } catch (err) {
-      setOperationError(err instanceof Error ? err.message : 'Periksa folder tujuan sebelum mencoba lagi.');
+      setOperationError(err instanceof Error ? err.message : t('Periksa folder tujuan sebelum mencoba lagi.', "Check the destination folder before retrying."));
       if (mode === 'copy') refresh();
     } finally {
       setSubmitting(false);
@@ -69,12 +70,12 @@ export function FolderPickerModal({
       <fieldset disabled={busy} className="min-w-0 p-0">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--rule)]">
           <h2 id="folder-picker-title" className="text-base font-semibold">
-            {mode === 'move' ? 'Pindahkan item ke…' : 'Salin item ke…'}
+            {mode === 'move' ? t('Pindahkan item ke…', "Move items to…") : t('Salin item ke…', "Copy items to…")}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Tutup dialog"
+            aria-label={t("Tutup dialog", "Close dialog")}
             className="rail-icon"
           >
             <X className="w-4 h-4" />
@@ -88,7 +89,7 @@ export function FolderPickerModal({
             onClick={() => navigateTo(null)}
             className="inline-flex items-center gap-1 px-1.5 py-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 font-medium shrink-0"
           >
-            <Home className="w-3.5 h-3.5" /> Drive Saya
+            <Home className="w-3.5 h-3.5" />{t(" Drive Saya", " My Drive")}
           </button>
           {breadcrumbs.map((b) => (
             <div key={b.id} className="inline-flex items-center gap-1 shrink-0">
@@ -107,14 +108,14 @@ export function FolderPickerModal({
         {/* Folder List */}
         <div className="h-[min(16rem,40dvh)] overflow-y-auto p-2">
           {loading ? (
-            <div className="py-12 text-center text-xs text-zinc-500">Memuat folder…</div>
+            <div className="py-12 text-center text-xs text-zinc-500">{t("Memuat folder…", "Loading folders…")}</div>
           ) : error ? (
             <div className="py-12 text-center text-xs">
               <p>{error}</p>
-              <button type="button" onClick={refresh} className="mt-2 underline">Coba lagi</button>
+              <button type="button" onClick={refresh} className="mt-2 underline">{t("Coba lagi", "Try again")}</button>
             </div>
           ) : folders.length === 0 ? (
-            <div className="py-12 text-center text-xs text-zinc-500">Tidak ada subfolder di lokasi ini.</div>
+            <div className="py-12 text-center text-xs text-zinc-500">{t("Tidak ada subfolder di lokasi ini.", "There are no subfolders here.")}</div>
           ) : (
             <ul className="space-y-1">
               {folders.map((f) => {
@@ -150,8 +151,8 @@ export function FolderPickerModal({
               type="text"
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder="Nama folder baru…"
-              aria-label="Nama folder baru"
+              placeholder={t("Nama folder baru…", "New folder name…")}
+              aria-label={t("Nama folder baru", "New folder name")}
               autoFocus
               className="min-w-0 flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-2.5 py-1.5 text-xs"
             />
@@ -160,7 +161,7 @@ export function FolderPickerModal({
               disabled={!newFolderName.trim()}
               className="px-3 py-1.5 rounded-lg action-primary text-xs font-medium disabled:opacity-50"
             >
-              Buat
+              {t("Buat", "Create")}
             </button>
           </form>
         )}
@@ -172,7 +173,7 @@ export function FolderPickerModal({
             onClick={() => setCreatingFolder((v) => !v)}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-text)] hover:underline"
           >
-            <FolderPlus className="w-4 h-4" /> Folder baru
+            <FolderPlus className="w-4 h-4" />{t(" Folder baru", " New folder")}
           </button>
           <div className="flex items-center gap-2">
             <button
@@ -180,7 +181,7 @@ export function FolderPickerModal({
               onClick={onClose}
               className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
             >
-              Batal
+              {t("Batal", "Cancel")}
             </button>
             <button
               type="button"
@@ -188,7 +189,7 @@ export function FolderPickerModal({
               onClick={() => void handleSubmit()}
               className="px-3.5 py-1.5 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
             >
-              {submitting ? 'Memproses…' : mode === 'move' ? 'Pindahkan ke sini' : 'Salin ke sini'}
+              {submitting ? t('Memproses…', "Working…") : mode === 'move' ? t('Pindahkan ke sini', "Move here") : t('Salin ke sini', "Copy here")}
             </button>
           </div>
         </div>

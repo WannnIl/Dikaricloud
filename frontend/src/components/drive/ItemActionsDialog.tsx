@@ -1,13 +1,18 @@
+import { useLanguage } from '../../i18n';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { nodesApi } from '../../api/client';
 import { useToast } from '../../contexts/ToastContext';
 import type { DriveNode } from '../../types/api';
 
-interface Props {
-  node: DriveNode;
+interface MenuPosition {
   anchorRect?: DOMRect | null;
+  atPointer?: boolean;
   onClose: () => void;
+}
+
+interface NodeActions extends MenuPosition {
+  node: DriveNode;
   onInfo: () => void;
   onRename: () => void;
   onShare: () => void;
@@ -15,19 +20,33 @@ interface Props {
   onTrash: () => void;
 }
 
+interface ClipboardActions extends MenuPosition {
+  node?: never;
+  clipboard: { cut?: () => void; copy?: () => void; paste?: () => void };
+}
+
+export interface MenuAction {
+  label: string;
+  onSelect: () => void;
+  danger?: boolean;
+  disabled?: boolean;
+}
+
+interface CustomActions extends MenuPosition {
+  node?: never;
+  actions: MenuAction[];
+  ariaLabel: string;
+}
+
+type Props = NodeActions | ClipboardActions | CustomActions;
+
 const VIEWPORT_MARGIN = 12;
 const ANCHOR_GAP = 6;
 
-export function ItemActionsDialog({
-  node,
-  anchorRect,
-  onClose,
-  onInfo,
-  onRename,
-  onShare,
-  onTransfer,
-  onTrash,
-}: Props) {
+export function ItemActionsDialog(props: Props) {
+  const { node, anchorRect, atPointer, onClose } = props;
+  const clipboard = 'clipboard' in props ? props.clipboard : null;
+  const { t } = useLanguage();
   const { showToast } = useToast();
   const menuRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
@@ -48,8 +67,8 @@ export function ItemActionsDialog({
     let top: number;
 
     if (anchorRect) {
-      left = anchorRect.right - menuWidth;
-      top = anchorRect.bottom + ANCHOR_GAP;
+      left = atPointer ? anchorRect.left : anchorRect.right - menuWidth;
+      top = anchorRect.bottom + (atPointer ? 0 : ANCHOR_GAP);
       if (top + menuHeight > vh - VIEWPORT_MARGIN) {
         top = anchorRect.top - menuHeight - ANCHOR_GAP;
       }
@@ -61,7 +80,7 @@ export function ItemActionsDialog({
     }
 
     setPosition({ top: Math.round(top), left: Math.round(left) });
-  }, [anchorRect, node.id]);
+  }, [anchorRect, atPointer, node?.id]);
 
   useEffect(() => {
     if (!previousFocusRef.current) {
@@ -88,7 +107,7 @@ export function ItemActionsDialog({
         return;
       }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
-      const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+      const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? []);
       if (items.length === 0) return;
       e.preventDefault();
       const index = items.indexOf(document.activeElement as HTMLElement);
@@ -131,8 +150,8 @@ export function ItemActionsDialog({
   }, []);
 
   useEffect(() => {
-    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
-  }, [node.id]);
+    (menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? menuRef.current)?.focus({ preventScroll: true });
+  }, [anchorRect, node?.id]);
 
   const choose = (action: () => void) => {
     shouldRestoreFocusRef.current = false;
@@ -147,7 +166,9 @@ export function ItemActionsDialog({
     <div
       ref={menuRef}
       role="menu"
-      aria-labelledby="item-actions-title"
+      aria-labelledby={node ? "item-actions-title" : undefined}
+      aria-label={node ? undefined : 'ariaLabel' in props ? props.ariaLabel : t("Tindakan clipboard", "Clipboard actions")}
+      tabIndex={-1}
       className="fixed z-50 w-52 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-1.5 text-[var(--ink)]"
       style={{
         top: position?.top ?? 0,
@@ -156,48 +177,66 @@ export function ItemActionsDialog({
         boxShadow: 'var(--shadow-popover)',
       }}
     >
-      <div
-        id="item-actions-title"
-        title={node.name}
-        className="mb-1 truncate border-b border-[var(--rule)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--muted)]"
-      >
-        {node.name}
-      </div>
-      <a
-        role="menuitem"
-        href={nodesApi.downloadUrl(node.id)}
-        onClick={() => {
-          showToast('info', `Mengunduh "${node.name}"…`);
-          onClose();
-        }}
-        className={itemClass}
-      >
-        Unduh
-      </a>
-      <button type="button" role="menuitem" className={itemClass} onClick={() => choose(onShare)}>
-        Bagikan
-      </button>
-      <button type="button" role="menuitem" className={itemClass} onClick={() => choose(onRename)}>
-        Ganti nama
-      </button>
-      <button type="button" role="menuitem" className={itemClass} onClick={() => choose(() => onTransfer('move'))}>
-        Pindahkan
-      </button>
-      <button type="button" role="menuitem" className={itemClass} onClick={() => choose(() => onTransfer('copy'))}>
-        Salin
-      </button>
-      <button type="button" role="menuitem" className={itemClass} onClick={() => choose(onInfo)}>
-        Informasi {node.type === 'FILE' ? 'file' : 'folder'}
-      </button>
-      <div role="separator" className="my-1 border-t border-[var(--rule)]" />
-      <button
-        type="button"
-        role="menuitem"
-        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--danger)] transition-colors hover:bg-[var(--danger-bg)] focus-visible:bg-[var(--danger-bg)]"
-        onClick={() => choose(onTrash)}
-      >
-        Pindahkan ke Sampah
-      </button>
+      {clipboard && (
+        <>
+          {clipboard.cut && <button type="button" role="menuitem" className={itemClass} onClick={() => clipboard.cut && choose(clipboard.cut)}>{t("Potong", "Cut")}</button>}
+          {clipboard.copy && <button type="button" role="menuitem" className={itemClass} onClick={() => clipboard.copy && choose(clipboard.copy)}>{t("Salin", "Copy")}</button>}
+          <button type="button" role="menuitem" disabled={!clipboard.paste} className={itemClass + ' disabled:opacity-50'} onClick={() => clipboard.paste && choose(clipboard.paste)}>{t("Tempel", "Paste")}</button>
+        </>
+      )}
+      {'actions' in props && props.actions.map(action => (
+        <button key={action.label} type="button" role="menuitem" disabled={action.disabled}
+          className={itemClass + (action.danger ? ' !text-[var(--danger)]' : '') + ' disabled:opacity-50'}
+          onClick={() => choose(action.onSelect)}>
+          {action.label}
+        </button>
+      ))}
+      {props.node && (
+        <>
+        <div
+          id="item-actions-title"
+          title={props.node.name}
+          className="mb-1 truncate border-b border-[var(--rule)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--muted)]"
+        >
+          {props.node.name}
+        </div>
+        <a
+          role="menuitem"
+          href={nodesApi.downloadUrl(props.node.id)}
+          onClick={() => {
+            showToast('info', t(`Mengunduh "${props.node.name}"…`, `Downloading "${props.node.name}"…`));
+            onClose();
+          }}
+          className={itemClass}
+        >
+          {t("Unduh", "Download")}
+        </a>
+        <button type="button" role="menuitem" className={itemClass} onClick={() => choose(props.onShare)}>
+          {t("Bagikan", "Share")}
+        </button>
+        <button type="button" role="menuitem" className={itemClass} onClick={() => choose(props.onRename)}>
+          {t("Ganti nama", "Rename")}
+        </button>
+        <button type="button" role="menuitem" className={itemClass} onClick={() => choose(() => props.onTransfer('move'))}>
+          {t("Pindahkan", "Move")}
+        </button>
+        <button type="button" role="menuitem" className={itemClass} onClick={() => choose(() => props.onTransfer('copy'))}>
+          {t("Salin", "Copy")}
+        </button>
+        <button type="button" role="menuitem" className={itemClass} onClick={() => choose(props.onInfo)}>
+          {t("Informasi ", "Details ")}{props.node.type === 'FILE' ? 'file' : 'folder'}
+        </button>
+        <div role="separator" className="my-1 border-t border-[var(--rule)]" />
+        <button
+          type="button"
+          role="menuitem"
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--danger)] transition-colors hover:bg-[var(--danger-bg)] focus-visible:bg-[var(--danger-bg)]"
+          onClick={() => choose(props.onTrash)}
+        >
+          {t("Pindahkan ke Sampah", "Move to Trash")}
+        </button>
+        </>
+      )}
     </div>,
     document.body,
   );

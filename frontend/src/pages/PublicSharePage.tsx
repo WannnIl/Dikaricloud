@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type MouseEvent } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -17,8 +17,14 @@ import { Brand } from '../components/Brand';
 import { CollectionEmpty } from '../components/layout/CollectionLayout';
 import { PreviewModal } from '../components/preview/PreviewModal';
 import { useTheme } from '../contexts/ThemeContext';
+import { LanguageMenu, useLanguage } from '../i18n';
 import type { PublicNodeItem, PublicShareContent } from '../types/api';
-import { formatBytes, formatDateTime, formatShortDate, getSharedOpenLabel } from '../utils/format';
+import { ItemActionsDialog } from '../components/drive/ItemActionsDialog';
+import { useBoxSelection } from '../components/drive/useBoxSelection';
+import { useItemSelection } from '../components/drive/useItemSelection';
+import type { SelectionMode } from '../utils/itemSelection';
+import { itemActivation, itemSurface } from '../utils/itemActivation';
+import { formatBytes, formatDateTime, formatShortDate, getSharedOpenLabel, sharedOpenLabel } from '../utils/format';
 
 export function PublicSharePage() {
   const { token = '' } = useParams();
@@ -27,6 +33,7 @@ export function PublicSharePage() {
 }
 
 function PublicShareView({ token }: { token: string }) {
+  const { t } = useLanguage();
   const [searchParams, setSearchParams] = useSearchParams();
   const folderId = searchParams.get('folder') || null;
   const { resolved, cycleTheme } = useTheme();
@@ -34,13 +41,19 @@ function PublicShareView({ token }: { token: string }) {
   const [result, setContent] = useState<PublicShareContent | null>(null);
   const content = result?.requiresPassword === false ? result : null;
   const [loading, setLoading] = useState(true);
-  const [fatalError, setFatalError] = useState<string | null>(null);
+  const [fatalError, setFatalError] = useState<ApiRequestError | 'unavailable' | null>(null);
 
   const [password, setPassword] = useState('');
-  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [unlockError, setUnlockError] = useState<ApiRequestError | 'unavailable' | null>(null);
   const [unlocking, setUnlocking] = useState(false);
 
+  const scope = JSON.stringify([token, folderId]);
+  const { selectedIds, selectItem, replaceSelection, selectAll, clearSelection, clearOnBackground } = useItemSelection(content?.items, scope);
   const [previewItem, setPreviewItem] = useState<PublicNodeItem | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ itemId: string; anchorRect: DOMRect } | null>(null);
+  const hasSelectableItems = !loading && !fatalError && content?.share.type === 'FOLDER' && Boolean(content.items?.length);
+  const { box, cancel: cancelBoxSelection, handlers: boxSelectionHandlers } =
+    useBoxSelection(hasSelectableItems && !previewItem && !contextMenu, scope, selectedIds, replaceSelection);
 
   const loadShare = useCallback(async () => {
     if (!token) return;
@@ -50,7 +63,7 @@ function PublicShareView({ token }: { token: string }) {
       const res = await publicSharesApi.get(token, folderId);
       setContent(res);
     } catch (err) {
-      setFatalError(err instanceof ApiRequestError ? err.message : 'Tautan tidak tersedia.');
+      setFatalError(err instanceof ApiRequestError ? err : 'unavailable');
     } finally {
       setLoading(false);
     }
@@ -59,6 +72,30 @@ function PublicShareView({ token }: { token: string }) {
   useEffect(() => {
     void loadShare();
   }, [loadShare]);
+
+  useEffect(() => {
+    if (!hasSelectableItems || previewItem || contextMenu) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if (event.key === 'Escape' && cancelBoxSelection()) {
+        event.preventDefault();
+        clearSelection();
+        return;
+      }
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, select, textarea'))) return;
+      if (event.key === 'Escape' && selectedIds.size > 0) {
+        event.preventDefault();
+        clearSelection();
+      } else if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+        && event.key.toLowerCase() === 'a' && !window.getSelection()?.toString()) {
+        event.preventDefault();
+        selectAll();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cancelBoxSelection, clearSelection, contextMenu, hasSelectableItems, previewItem, selectAll, selectedIds.size]);
 
   const handleUnlock = async (e: FormEvent) => {
     e.preventDefault();
@@ -69,7 +106,7 @@ function PublicShareView({ token }: { token: string }) {
       setPassword('');
       await loadShare();
     } catch (err) {
-      setUnlockError(err instanceof ApiRequestError ? err.message : 'Kata sandi salah');
+      setUnlockError(err instanceof ApiRequestError ? err : 'unavailable');
     } finally {
       setUnlocking(false);
     }
@@ -95,36 +132,63 @@ function PublicShareView({ token }: { token: string }) {
     }
   };
 
+  const openItem = (item: PublicNodeItem) => {
+    if (item.type === 'FOLDER') navigateFolder(item.id);
+    else setPreviewItem(item);
+  };
+
+  const openContextMenu = (event: MouseEvent<HTMLTableRowElement>, item: PublicNodeItem) => {
+    if (!getSharedOpenLabel(item) && !allowDownload) return;
+    event.preventDefault();
+    if (!selectedIds.has(item.id)) selectItem(item.id, 'single');
+    setContextMenu({ itemId: item.id, anchorRect: new DOMRect(event.clientX, event.clientY, 0, 0) });
+  };
+
+  const menuItem = hasSelectableItems ? content?.items?.find(item => item.id === contextMenu?.itemId) : undefined;
+  const menuActions: { label: string; onSelect: () => void }[] = [];
+  if (menuItem) {
+    const openLabel = getSharedOpenLabel(menuItem);
+    if (openLabel) menuActions.push({ label: sharedOpenLabel(openLabel, t), onSelect: () => openItem(menuItem) });
+    if (allowDownload) menuActions.push({
+      label: t('Unduh', 'Download'),
+      onSelect: () => window.location.assign(publicSharesApi.downloadUrl(token, menuItem.id)),
+    });
+  }
+
   return (
-    <div className="min-h-dvh flex flex-col bg-[var(--paper)]">
+    <div className="min-h-dvh flex flex-col bg-[var(--paper)]" onClick={clearOnBackground} {...boxSelectionHandlers}>
+      {box && <div className="drive-selection-box" style={box} aria-hidden="true" />}
       {/* Topbar */}
       <header className="flex items-center justify-between px-4 sm:px-8 h-[3.75rem] bg-[var(--surface)] border-b border-[var(--rule)]">
         <div className="flex min-w-0 items-center gap-3">
           <Brand />
-          <span className="border-l border-[var(--rule)] pl-3 text-xs font-medium text-[var(--muted)]">Tautan berbagi</span>
+          <span className="border-l border-[var(--rule)] pl-3 text-xs font-medium text-[var(--muted)]">{t('Tautan berbagi', 'Shared link')}</span>
         </div>
-        <button
-          type="button"
-          onClick={cycleTheme}
-          aria-label="Ubah tema"
-          title={resolved === 'dark' ? 'Mode terang' : 'Mode gelap'}
-          className="rail-icon"
-        >
-          {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+          <LanguageMenu />
+          <button
+            type="button"
+            onClick={cycleTheme}
+            aria-label={t('Ubah tema', 'Change theme')}
+            title={resolved === 'dark' ? t('Mode terang', 'Light mode') : t('Mode gelap', 'Dark mode')}
+            className="rail-icon"
+          >
+            {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-8 flex flex-col">
+      <main className="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-8 flex flex-col" data-selection-background>
         {loading ? (
-          <div role="status" className="py-20 text-center text-sm text-[var(--muted)]">Memuat tautan berbagi…</div>
+          <div role="status" className="py-20 text-center text-sm text-[var(--muted)]">{t('Memuat tautan berbagi…', 'Loading shared link…')}</div>
         ) : fatalError ? (
           <div className="my-auto mx-auto w-full max-w-md rounded-xl border border-[var(--rule)] bg-[var(--surface)] p-8 text-center space-y-3 shadow-sm">
             <AlertCircle className="w-10 h-10 text-rose-500 mx-auto" />
-            <h1 className="text-base font-semibold">Tautan tidak dapat diakses</h1>
-            <p className="text-xs text-[var(--muted)] leading-relaxed">{fatalError}</p>
+            <h1 className="text-base font-semibold">{t('Tautan tidak dapat diakses', 'Cannot access this link')}</h1>
+            <p className="text-xs text-[var(--muted)] leading-relaxed">{fatalError === 'unavailable' ? t('Tautan tidak tersedia.', 'The link is unavailable.') : fatalError.message}</p>
             <div className="flex flex-wrap items-center justify-center gap-3 text-sm">
-              <button type="button" onClick={() => void loadShare()} className="rounded-lg border px-3 py-2 font-medium">Coba lagi</button>
-              {folderId && <button type="button" onClick={() => setSearchParams({})} className="text-[var(--accent-text)] underline">Kembali ke tautan utama</button>}
+              <button type="button" onClick={() => void loadShare()} className="rounded-lg border px-3 py-2 font-medium">{t('Coba lagi', 'Try again')}</button>
+              {folderId && <button type="button" onClick={() => setSearchParams({})} className="text-[var(--accent-text)] underline">{t('Kembali ke tautan utama', 'Back to the main link')}</button>}
             </div>
           </div>
         ) : result?.requiresPassword ? (
@@ -134,13 +198,13 @@ function PublicShareView({ token }: { token: string }) {
               <div className="w-11 h-11 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
                 <Lock className="w-5 h-5" />
               </div>
-              <h1 className="text-xl font-semibold leading-tight tracking-tight break-all">Tautan dilindungi kata sandi</h1>
-              <p className="text-xs text-[var(--muted)]">Masukkan kata sandi untuk membuka tautan ini.</p>
+              <h1 className="text-xl font-semibold leading-tight tracking-tight break-all">{t('Tautan dilindungi kata sandi', 'This link is password protected')}</h1>
+              <p className="text-xs text-[var(--muted)]">{t('Masukkan kata sandi untuk membuka tautan ini.', 'Enter the password to open this link.')}</p>
             </div>
 
             {unlockError && (
               <div role="alert" className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 p-2.5 text-xs text-rose-600 dark:text-rose-300 text-center">
-                {unlockError}
+                {unlockError === 'unavailable' ? t('Tautan tidak dapat dibuka.', 'Could not open the link.') : unlockError.message}
               </div>
             )}
 
@@ -151,8 +215,8 @@ function PublicShareView({ token }: { token: string }) {
                 autoFocus
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Kata sandi tautan"
-                aria-label="Kata sandi tautan"
+                placeholder={t('Kata sandi tautan', 'Link password')}
+                aria-label={t('Kata sandi tautan', 'Link password')}
                 className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2.5 text-sm"
               />
               <button
@@ -160,7 +224,7 @@ function PublicShareView({ token }: { token: string }) {
                 disabled={unlocking}
                 className="w-full py-2.5 rounded-lg action-primary disabled:opacity-50 text-sm font-medium"
               >
-                {unlocking ? 'Membuka…' : 'Buka tautan'}
+                {unlocking ? t('Membuka…', 'Opening…') : t('Buka tautan', 'Open link')}
               </button>
             </form>
           </div>
@@ -187,11 +251,11 @@ function PublicShareView({ token }: { token: string }) {
             <div className="space-y-1">
               <h1 className="page-title break-all">{content.rootNode.name}</h1>
               <p className="text-xs text-[var(--muted)]">
-                {formatBytes(content.rootNode.sizeBytes)} · Diperbarui {formatShortDate(content.rootNode.updatedAt)}
+                {formatBytes(content.rootNode.sizeBytes)} · {t('Diperbarui', 'Updated')} {formatShortDate(content.rootNode.updatedAt)}
               </p>
               {content.share.expiresAt && (
                 <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                  Berlaku hingga {formatDateTime(content.share.expiresAt)}
+                  {t('Berlaku hingga', 'Expires')} {formatDateTime(content.share.expiresAt)}
                 </p>
               )}
             </div>
@@ -204,7 +268,7 @@ function PublicShareView({ token }: { token: string }) {
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
                 >
                   <RootActionIcon aria-hidden="true" className="w-4 h-4 text-[var(--accent-text)]" />
-                  <span>{rootAction}</span>
+                  <span>{sharedOpenLabel(rootAction, t)}</span>
                 </button>
               )}
 
@@ -215,19 +279,19 @@ function PublicShareView({ token }: { token: string }) {
                   className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg action-primary text-sm font-medium"
                 >
                   <Download className="w-4 h-4" />
-                  <span>Unduh file</span>
+                  <span>{t('Unduh file', 'Download file')}</span>
                 </a>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-medium">
                   <Eye aria-hidden="true" className="w-4 h-4" />
-                  {rootAction ? 'Hanya lihat · unduhan dinonaktifkan' : 'Pratinjau dan unduhan tidak tersedia'}
+                  {rootAction ? t('Hanya lihat · unduhan dinonaktifkan', 'View only · downloads disabled') : t('Pratinjau dan unduhan tidak tersedia', 'Preview and download unavailable')}
                 </span>
               )}
             </div>
           </div>
         ) : (
           /* Shared Folder Explorer */
-          <div className="space-y-5">
+          <div className="space-y-5" data-selection-background>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <div className="flex items-center flex-wrap gap-1 text-sm">
@@ -248,7 +312,7 @@ function PublicShareView({ token }: { token: string }) {
                 <h1 className="page-title">{content?.currentFolder?.name || content?.share.name}</h1>
                 {!allowDownload && (
                   <p className="text-xs text-amber-600 dark:text-amber-400 mt-1 inline-flex items-center gap-1">
-                    <Eye className="w-3.5 h-3.5" /> Hanya lihat · unduhan dinonaktifkan
+                    <Eye className="w-3.5 h-3.5" /> {t('Hanya lihat · unduhan dinonaktifkan', 'View only · downloads disabled')}
                   </p>
                 )}
               </div>
@@ -259,43 +323,52 @@ function PublicShareView({ token }: { token: string }) {
                   className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg action-primary text-xs font-medium self-start sm:self-auto"
                 >
                   <Download className="w-4 h-4" />
-                  <span>Unduh folder ZIP</span>
+                  <span>{t('Unduh folder ZIP', 'Download folder as ZIP')}</span>
                 </a>
               )}
             </div>
 
             {(content?.items || []).length === 0 ? (
-              <CollectionEmpty icon={<Eye className="size-6" />} title="Folder kosong">
-                Belum ada file atau subfolder yang dibagikan di lokasi ini.
+              <CollectionEmpty icon={<Eye className="size-6" />} title={t('Folder kosong', 'Empty folder')}>
+                {t('Belum ada file atau subfolder yang dibagikan di lokasi ini.', 'No files or subfolders have been shared here.')}
               </CollectionEmpty>
             ) : (
-              <div className="overflow-x-auto rounded-xl border border-[var(--rule)] bg-[var(--surface)]">
-                <table className="w-full text-left text-xs">
+              <div className="overflow-x-auto rounded-xl border border-[var(--rule)] bg-[var(--surface)]" data-selection-background>
+                <table className="data-table w-full text-left text-xs">
                   <thead className="border-b border-[var(--rule)] bg-zinc-50 dark:bg-zinc-950/50 text-[var(--muted)]">
                     <tr>
-                      <th className="px-4 py-3 font-semibold">Nama</th>
-                      <th className="px-4 py-3 font-semibold hidden sm:table-cell">Ukuran</th>
-                      <th className="px-4 py-3 font-semibold hidden md:table-cell">Diubah</th>
-                      <th className="px-4 py-3 font-semibold text-right">Aksi</th>
+                      <th scope="col" className="px-4 py-3 font-semibold"><span className="table-name-label">{t('Nama', 'Name')}</span></th>
+                      <th scope="col" className="table-metric table-size-cell py-3 font-semibold hidden sm:table-cell">{t('Ukuran', 'Size')}</th>
+                      <th scope="col" className="table-date-cell py-3 font-semibold hidden md:table-cell">{t('Diubah', 'Modified')}</th>
+                      <th scope="col" className="px-4 py-3 font-semibold table-action-cell">{t('Aksi', 'Actions')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
                     {(content?.items || []).map((it) => {
-                      const label = getSharedOpenLabel(it);
-                      const open = () => (it.type === 'FOLDER' ? navigateFolder(it.id) : setPreviewItem(it));
+                      const action = getSharedOpenLabel(it);
+                      const label = action && sharedOpenLabel(action, t);
+                      const open = () => openItem(it);
+                      const select = (mode: SelectionMode) => selectItem(it.id, mode);
                       const name = <>
-                        <FileTypeBadge type={it.type} mimeType={it.mimeType} extension={it.extension} />
+                        <span className="table-name-icon"><FileTypeBadge type={it.type} mimeType={it.mimeType} extension={it.extension} /></span>
                         <span className="break-all text-sm font-semibold">{it.name}</span>
                       </>;
                       return (
-                        <tr key={it.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
+                        <tr
+                          key={it.id}
+                          data-box-select-id={it.id}
+                          data-item-selected={selectedIds.has(it.id)}
+                          {...itemSurface(select, label ? open : undefined)}
+                          onContextMenu={event => openContextMenu(event, it)}
+                          className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40"
+                        >
                           <td className="px-4 py-3">
                             {label ? (
                               <button
                                 type="button"
-                                onClick={open}
+                                {...itemActivation(select, open)}
                                 aria-label={`${label} ${it.name}`}
-                                className="flex items-center gap-2.5 text-left hover:text-[var(--accent-text)]"
+                                className="flex items-center gap-2.5 text-left"
                               >
                                 {name}
                               </button>
@@ -303,13 +376,13 @@ function PublicShareView({ token }: { token: string }) {
                               <div className="flex items-center gap-2.5">{name}</div>
                             )}
                           </td>
-                          <td className="px-4 py-3 text-zinc-500 hidden sm:table-cell whitespace-nowrap">
+                          <td className="table-metric table-size-cell py-3 text-zinc-500 hidden sm:table-cell whitespace-nowrap">
                             {it.type === 'FOLDER' ? '—' : formatBytes(it.sizeBytes)}
                           </td>
-                          <td className="px-4 py-3 text-zinc-500 hidden md:table-cell whitespace-nowrap">
+                          <td className="table-date-cell py-3 text-zinc-500 hidden md:table-cell whitespace-nowrap">
                             {formatShortDate(it.updatedAt)}
                           </td>
-                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <td className="table-action-cell py-3 whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
                               {label && (
                                 <button
@@ -324,8 +397,8 @@ function PublicShareView({ token }: { token: string }) {
                               {allowDownload && (
                                 <a
                                   href={publicSharesApi.downloadUrl(token, it.id)}
-                                  aria-label={`Unduh ${it.name}`}
-                                  title="Unduh"
+                                  aria-label={t(`Unduh ${it.name}`, `Download ${it.name}`)}
+                                  title={t('Unduh', 'Download')}
                                   className="inline-grid size-9 place-items-center rounded-md action-primary"
                                 >
                                   <Download className="w-3.5 h-3.5" />
@@ -343,6 +416,16 @@ function PublicShareView({ token }: { token: string }) {
           </div>
         )}
       </main>
+
+      {contextMenu && menuItem && menuActions.length > 0 && (
+        <ItemActionsDialog
+          actions={menuActions}
+          ariaLabel={menuItem.name}
+          anchorRect={contextMenu.anchorRect}
+          atPointer
+          onClose={() => setContextMenu(null)}
+        />
+      )}
 
       <PreviewModal
         item={previewItem}

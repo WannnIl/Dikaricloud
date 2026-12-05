@@ -143,3 +143,61 @@ func TestInvalidAdminUpdateLeavesProfileIntact(t *testing.T) {
 		t.Fatalf("failed update changed display name to %q", displayName)
 	}
 }
+
+func TestSelfServiceProfile(t *testing.T) {
+	_, ts := setupTestApp(t)
+	admin, member := newClient(t), newClient(t)
+	base := ts.URL + "/api/v1"
+	loginIP := "198.51.100.1"
+	login := func(client *http.Client, identifier, password string) int {
+		resp, _ := doJSON(t, client, http.MethodPost, base+"/auth/login", map[string]string{"identifier": identifier, "password": password}, map[string]string{"X-Forwarded-For": loginIP})
+		return resp.StatusCode
+	}
+	login(admin, "admin", "AdminStrongPass123!")
+	const password = "MemberPassword123!"
+	resp, created := doJSON(t, admin, http.MethodPost, base+"/admin/users", map[string]string{
+		"username": "member", "email": "member@example.test", "password": password, "role": "USER",
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatal(created)
+	}
+	id := created["data"].(map[string]any)["id"]
+	input := map[string]string{"username": "updated", "email": "UPDATED@example.test", "displayName": "Nama Baru", "currentPassword": password}
+	save := func(want int) {
+		t.Helper()
+		resp, body := doJSON(t, member, http.MethodPatch, base+"/auth/profile", input, nil)
+		if resp.StatusCode != want {
+			t.Fatalf("profile: want %d, got %d %v", want, resp.StatusCode, body)
+		}
+	}
+	save(http.StatusUnauthorized)
+	login(member, "member", password)
+	input["currentPassword"] = "incorrect"
+	save(http.StatusBadRequest)
+	input["currentPassword"] = password
+	input["username"] = "ADMIN"
+	save(http.StatusConflict)
+	input["username"] = "updated"
+	input["email"] = "invalid"
+	save(http.StatusUnprocessableEntity)
+	_, before := doJSON(t, member, http.MethodGet, base+"/auth/me", nil, nil)
+	if before["data"].(map[string]any)["user"].(map[string]any)["username"] != "member" {
+		t.Fatal("rejected change persisted")
+	}
+	input["email"] = "UPDATED@example.test"
+	save(http.StatusOK)
+	_, after := doJSON(t, member, http.MethodGet, base+"/auth/me", nil, nil)
+	user := after["data"].(map[string]any)["user"].(map[string]any)
+	if user["id"] != id || user["role"] != "USER" || user["username"] != "updated" || user["email"] != "updated@example.test" || user["displayName"] != "Nama Baru" {
+		t.Fatalf("unexpected profile: %v", user)
+	}
+	loginIP = "198.51.100.2"
+	for _, ident := range []string{"updated", "updated@example.test"} {
+		if login(newClient(t), ident, password) != http.StatusOK {
+			t.Fatalf("new login identifier rejected: %s", ident)
+		}
+	}
+	if login(newClient(t), "member", password) != http.StatusUnauthorized {
+		t.Fatal("old username accepted")
+	}
+}

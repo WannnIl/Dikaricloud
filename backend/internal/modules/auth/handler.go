@@ -169,6 +169,53 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func writeCredentialError(w http.ResponseWriter, err error) bool {
+	var lock *accountLockError
+	if errors.As(err, &lock) {
+		seconds := max(0, int((time.Until(lock.until)+time.Second-1)/time.Second))
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		response.Error(w, http.StatusLocked, "ACCOUNT_LOCKED", err.Error(), nil)
+		return true
+	}
+	if WritePasswordBusy(w, err) {
+		return true
+	}
+	if errors.Is(err, ErrInvalidCredentials) {
+		response.BadRequest(w, "WRONG_CURRENT_PASSWORD", "Password saat ini tidak sesuai.")
+		return true
+	}
+	return false
+}
+
+func (h *Handler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
+	u := h.ext.CurrUser(r)
+	var req struct {
+		Profile
+		CurrentPassword string `json:"currentPassword"`
+	}
+	if err := response.DecodeJSON(w, r, &req, 16*1024); err != nil {
+		response.BadRequest(w, "INVALID_JSON", err.Error())
+		return
+	}
+	profile, err := h.svc.UpdateProfile(r.Context(), u.ID, req.CurrentPassword, req.Profile)
+	if err != nil {
+		if writeCredentialError(w, err) {
+			return
+		}
+		switch {
+		case errors.Is(err, ErrInvalidProfile):
+			response.ValidationError(w, err.Error(), nil)
+		case errors.Is(err, ErrDuplicateUser):
+			response.Conflict(w, "DUPLICATE_USER", err.Error())
+		default:
+			response.InternalError(w)
+		}
+		return
+	}
+	h.audit.Log(r.Context(), audit.Entry{ActorUserID: &u.ID, Action: "AUTH_PROFILE_UPDATE", TargetType: "USER", TargetID: u.ID, IPAddress: h.ext.ClientIP(r), UserAgent: r.UserAgent()})
+	response.JSON(w, http.StatusOK, profile)
+}
+
 type changePasswordRequest struct {
 	CurrentPassword     string `json:"currentPassword"`
 	NewPassword         string `json:"newPassword"`
@@ -184,18 +231,7 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.svc.ChangePassword(r.Context(), u.ID, sessID, req.CurrentPassword, req.NewPassword, req.RevokeOtherSessions); err != nil {
-		var lock *accountLockError
-		if errors.As(err, &lock) {
-			seconds := max(0, int((time.Until(lock.until)+time.Second-1)/time.Second))
-			w.Header().Set("Retry-After", strconv.Itoa(seconds))
-			response.Error(w, http.StatusLocked, "ACCOUNT_LOCKED", err.Error(), nil)
-			return
-		}
-		if WritePasswordBusy(w, err) {
-			return
-		}
-		if errors.Is(err, ErrInvalidCredentials) {
-			response.BadRequest(w, "WRONG_CURRENT_PASSWORD", "Password saat ini tidak sesuai.")
+		if writeCredentialError(w, err) {
 			return
 		}
 		response.ValidationError(w, err.Error(), nil)

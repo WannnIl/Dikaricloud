@@ -160,6 +160,7 @@ func (h *Handler) Rename(w http.ResponseWriter, r *http.Request) {
 }
 
 type batchMoveCopyRequest struct {
+	TransferOptions
 	NodeIDs        []string `json:"nodeIds"`
 	TargetParentID *string  `json:"targetParentId"`
 }
@@ -171,9 +172,9 @@ func (h *Handler) Move(w http.ResponseWriter, r *http.Request) {
 		response.BadRequest(w, "INVALID_JSON", err.Error())
 		return
 	}
-	moved, err := h.svc.MoveNodes(r.Context(), u.ID, req.NodeIDs, req.TargetParentID)
+	moved, err := h.svc.MoveNodes(r.Context(), u.ID, req.NodeIDs, req.TargetParentID, req.TransferOptions)
 	if err != nil {
-		h.writeServiceErr(w, err)
+		h.writeTransferErr(w, err)
 		return
 	}
 	h.audit.Log(r.Context(), audit.Entry{
@@ -195,9 +196,9 @@ func (h *Handler) Copy(w http.ResponseWriter, r *http.Request) {
 		response.BadRequest(w, "INVALID_JSON", err.Error())
 		return
 	}
-	copied, err := h.svc.CopyNodes(r.Context(), u.ID, req.NodeIDs, req.TargetParentID)
+	copied, err := h.svc.CopyNodes(r.Context(), u.ID, req.NodeIDs, req.TargetParentID, req.TransferOptions)
 	if err != nil {
-		h.writeServiceErr(w, err)
+		h.writeTransferErr(w, err)
 		return
 	}
 	h.audit.Log(r.Context(), audit.Entry{
@@ -210,6 +211,15 @@ func (h *Handler) Copy(w http.ResponseWriter, r *http.Request) {
 		Metadata:    map[string]any{"count": len(copied), "targetParentId": req.TargetParentID},
 	})
 	response.JSON(w, http.StatusCreated, copied)
+}
+
+func (h *Handler) writeTransferErr(w http.ResponseWriter, err error) {
+	var conflicts TransferConflicts
+	if errors.As(err, &conflicts) {
+		response.Error(w, http.StatusConflict, "NAME_CONFLICT", err.Error(), conflicts)
+		return
+	}
+	h.writeServiceErr(w, err)
 }
 
 type DuplicateCopy struct {

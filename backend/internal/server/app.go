@@ -130,6 +130,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 
 			priv.Post("/auth/logout", authHandler.Logout)
 			priv.Get("/auth/me", authHandler.Me)
+			priv.With(loginLimiter.Middleware).Patch("/auth/profile", authHandler.UpdateProfile)
 			priv.With(loginLimiter.Middleware).Patch("/auth/password", authHandler.ChangePassword)
 			priv.Get("/auth/sessions", authHandler.ListSessions)
 			priv.Delete("/auth/sessions/{id}", authHandler.RevokeSession)
@@ -193,6 +194,9 @@ func NewApp(cfg *config.Config) (*App, error) {
 
 			priv.Route("/shared-with-me", func(swr chi.Router) {
 				swr.Get("/", sharesHandler.ListSharedWithMe)
+				swr.Get("/copy", sharesHandler.SharedCopyAvailability)
+				swr.Post("/copy", sharesHandler.CopySharedWithMe)
+				swr.Post("/archive", sharesHandler.ArchiveSharedWithMe)
 				swr.Get("/{shareId}/browse", sharesHandler.BrowseSharedWithMe)
 				swr.Get("/{shareId}/stream", sharesHandler.StreamSharedWithMe)
 				swr.Get("/{shareId}/preview-text", sharesHandler.PreviewTextSharedWithMe)

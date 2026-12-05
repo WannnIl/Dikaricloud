@@ -1,3 +1,5 @@
+import { translate } from '../language';
+import { useLanguage } from '../i18n';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
@@ -44,17 +46,17 @@ interface AdminAction {
   name: string;
 }
 
-const actionLabels = {
-  deleteUser: 'Hapus akun',
-  deleteInvite: 'Hapus undangan',
-  unlock: 'Buka kunci akun',
-};
-
 export function AdminPage() {
+  const { t } = useLanguage();
+  const actionLabels = {
+    deleteUser: t("Hapus akun", "Delete account"),
+    deleteInvite: t("Hapus undangan", "Delete invitation"),
+    unlock: t("Buka kunci akun", "Unlock account"),
+  };
   const { user: currentUser, refreshUser } = useAuth();
   const { showToast } = useToast();
 
-  const [tab, setTab] = useState<'overview' | 'audit' | 'maintenance'>('overview');
+  const [tab, setTab] = useState<'overview' | 'users' | 'invites' | 'audit' | 'maintenance'>('overview');
   const [stats, setStats] = useState<ServerStats | null>(null);
   const [invites, setInvites] = useState<FamilyInviteRecord[]>([]);
   const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
@@ -111,7 +113,7 @@ export function AdminPage() {
       setStats(s);
       setInvites(invList);
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal memuat statistik server');
+      showToast('error', err instanceof ApiRequestError ? err.message : translate("Gagal memuat statistik server", "Could not load server statistics"));
     } finally {
       setLoadingStats(false);
     }
@@ -129,7 +131,7 @@ export function AdminPage() {
       setLogs(res.data);
       setLogMeta(res.meta || null);
     } catch {
-      showToast('error', 'Gagal memuat log audit');
+      showToast('error', translate("Gagal memuat log audit", "Could not load the audit log"));
     } finally {
       setLoadingLogs(false);
     }
@@ -158,7 +160,7 @@ export function AdminPage() {
         role: newRole,
         quotaBytes,
       });
-      showToast('success', `Pengguna @${newUsername} berhasil dibuat`);
+      showToast('success', t(`Pengguna @${newUsername} berhasil dibuat`, `User @${newUsername} created`));
       setCreateOpen(false);
       setNewUsername('');
       setNewEmail('');
@@ -166,7 +168,7 @@ export function AdminPage() {
       setNewPassword('');
       await loadStats();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal membuat pengguna');
+      showToast('error', err instanceof ApiRequestError ? err.message : t("Gagal membuat pengguna", "Could not create the user"));
     }
   };
 
@@ -176,7 +178,7 @@ export function AdminPage() {
     void adminApi.listInviteRedemptions(historyInvite.id).then(
       (items) => { if (current) setRedemptions(items); },
       (err: unknown) => {
-        if (current) setHistoryError(err instanceof ApiRequestError ? err.message : 'Riwayat gagal dimuat.');
+        if (current) setHistoryError(err instanceof ApiRequestError ? err.message : translate("Riwayat gagal dimuat.", "Could not load registration history."));
       },
     );
     return () => { current = false; };
@@ -207,7 +209,7 @@ export function AdminPage() {
     const quotaBytes = Math.round(Number(inviteQuotaGB) * GB);
     const maxUses = Number(inviteMaxUses);
     if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 0) {
-      setInviteError('Masukkan kuota yang valid.');
+      setInviteError(t("Masukkan kuota yang valid.", "Enter a valid quota."));
       return;
     }
     const note = inviteNote.trim();
@@ -228,10 +230,10 @@ export function AdminPage() {
       setInvites((previous) => editingInvite
         ? previous.map((invite) => invite.id === saved.id ? saved : invite)
         : [saved, ...previous]);
-      showToast('success', editingInvite ? 'Perubahan undangan disimpan.' : `Kode undangan ${saved.code} dibuat.`);
+      showToast('success', editingInvite ? t("Perubahan undangan disimpan.", "Invitation changes saved.") : t(`Kode undangan ${saved.code} dibuat.`, `Invitation code ${saved.code} created.`));
       setInviteOpen(false);
     } catch (err) {
-      setInviteError(err instanceof ApiRequestError ? err.message : 'Undangan gagal disimpan.');
+      setInviteError(err instanceof ApiRequestError ? err.message : t("Undangan gagal disimpan.", "Could not save the invitation."));
     } finally {
       setInviteBusy(false);
     }
@@ -242,10 +244,10 @@ export function AdminPage() {
     const ok = await copyToClipboard(link);
     if (ok) {
       setCopiedInviteId(inv.id);
-      showToast('success', `Tautan undangan ${inv.code} disalin`);
+      showToast('success', t(`Tautan undangan ${inv.code} disalin`, `Invitation link for ${inv.code} copied`));
       setTimeout(() => setCopiedInviteId((prev) => (prev === inv.id ? null : prev)), 2000);
     } else {
-      showToast('error', 'Gagal menyalin tautan undangan');
+      showToast('error', t("Gagal menyalin tautan undangan", "Could not copy the invitation link"));
     }
   };
 
@@ -269,12 +271,12 @@ export function AdminPage() {
         isActive: editActive,
         password: editResetPassword.trim() || undefined,
       });
-      showToast('success', `Pengaturan @${editingUser.username} disimpan`);
+      showToast('success', t(`Pengaturan @${editingUser.username} disimpan`, `Settings for @${editingUser.username} saved`));
       setEditingUser(null);
       await refreshUser();
       await loadStats();
     } catch (err) {
-      showToast('error', err instanceof ApiRequestError ? err.message : 'Gagal memperbarui pengguna');
+      showToast('error', err instanceof ApiRequestError ? err.message : t("Gagal memperbarui pengguna", "Could not update the user"));
     }
   };
 
@@ -292,20 +294,20 @@ export function AdminPage() {
       if (action.kind === 'deleteInvite') {
         await adminApi.deleteInvite(action.id);
         setInvites((previous) => previous.filter((invite) => invite.id !== action.id));
-        showToast('success', `Undangan ${action.name} dihapus.`);
+        showToast('success', t(`Undangan ${action.name} dihapus.`, `Invitation ${action.name} deleted.`));
       } else if (action.kind === 'deleteUser') {
         await adminApi.deleteUser(action.id);
         setEditingUser(null);
-        showToast('success', `Akun @${action.name} dihapus.`);
+        showToast('success', t(`Akun @${action.name} dihapus.`, `Account @${action.name} deleted.`));
       } else {
         await adminApi.updateUser(action.id, { unlockAccount: true });
         setEditingUser((previous) => previous?.id === action.id ? { ...previous, isLocked: false } : previous);
-        showToast('success', `Kunci akun @${action.name} dibuka.`);
+        showToast('success', t(`Kunci akun @${action.name} dibuka.`, `Account @${action.name} unlocked.`));
       }
       setAction(null);
       void loadStats();
     } catch (err) {
-      setActionError(err instanceof ApiRequestError ? err.message : 'Permintaan gagal. Silakan coba lagi.');
+      setActionError(err instanceof ApiRequestError ? err.message : t("Permintaan gagal. Silakan coba lagi.", "Request failed. Please try again."));
     } finally {
       setActionBusy(false);
       submittingAction.current = false;
@@ -318,12 +320,12 @@ export function AdminPage() {
       const res = await adminApi.optimizeDatabase();
       showToast(
         'success',
-        `Optimasi selesai: ${String(res.reconciledUsers ?? 0)} pengguna direkonsiliasi, ${String(res.expiredSessionsPurged ?? 0)} sesi usang dihapus.`
+        t(`Optimasi selesai: ${String(res.reconciledUsers ?? 0)} pengguna direkonsiliasi, ${String(res.expiredSessionsPurged ?? 0)} sesi usang dihapus.`, `Optimization complete: ${String(res.reconciledUsers ?? 0)} users reconciled, ${String(res.expiredSessionsPurged ?? 0)} expired sessions removed.`)
       );
       await refreshUser();
       await loadStats();
     } catch {
-      showToast('error', 'Gagal menjalankan optimasi database');
+      showToast('error', t("Gagal menjalankan optimasi database", "Could not optimize the database"));
     } finally {
       setRunningOptimize(false);
     }
@@ -333,10 +335,10 @@ export function AdminPage() {
     setRunningBackup(true);
     try {
       const b = await adminApi.backupDatabase();
-      showToast('success', `Backup ${b.name} (${formatBytes(b.sizeBytes)}) dibuat`);
+      showToast('success', t(`Backup ${b.name} (${formatBytes(b.sizeBytes)}) dibuat`, `Backup ${b.name} (${formatBytes(b.sizeBytes)}) created`));
       await loadStats();
     } catch {
-      showToast('error', 'Gagal membuat backup SQLite');
+      showToast('error', t("Gagal membuat backup SQLite", "Could not create the SQLite backup"));
     } finally {
       setRunningBackup(false);
     }
@@ -348,62 +350,50 @@ export function AdminPage() {
       : 0;
 
   return (
-    <div className="workspace-page w-full max-w-[90rem]">
-      <div className="space-y-4">
-        <h1 className="page-title">Admin server</h1>
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--rule)]">
-          <div className="flex min-w-0 flex-wrap" aria-label="Bagian administrasi">
-            {([
-              ['overview', 'Ringkasan'],
-              ['audit', 'Log audit'],
-              ['maintenance', 'Pemeliharaan'],
-            ] as const).map(([value, label]) => (
-              <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)}
-                className="-mb-px min-h-11 whitespace-nowrap border-b-2 border-transparent px-3 text-sm font-medium text-[var(--muted)] hover:text-[var(--ink)] aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent-text)]">
-                {label}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              void (tab === 'audit' ? loadAuditLogs() : loadStats()).then(() =>
-                showToast('info', 'Status server diperbarui'),
-              );
-            }}
-            aria-label="Muat ulang data"
-            className="grid size-9 place-items-center rounded-lg border border-[var(--rule)] bg-[var(--surface)] hover:bg-zinc-100 dark:hover:bg-zinc-800"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
-        </div>
+    <div className="workspace-page management-page">
+      <div className="management-toolbar">
+        <h1 className="page-title">{t("Admin server", "Server administration")}</h1>
+        <button type="button" onClick={() => void (tab === 'audit' ? loadAuditLogs() : loadStats())}
+          disabled={tab === 'audit' ? loadingLogs : loadingStats} className="management-button disabled:opacity-50">
+          <RefreshCw aria-hidden="true" className="size-4" />{t("Muat ulang", "Refresh")}
+        </button>
       </div>
-
-      {tab === 'overview' ? (
-        loadingStats || !stats ? (
-          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="h-28 rounded-xl bg-zinc-200/70 dark:bg-zinc-800/80 motion-safe:animate-pulse" />
-            ))}
-          </div>
-        ) : (
-          <div className="space-y-6">
+      <div role="group" aria-label={t("Bagian administrasi", "Administration sections")} className="admin-nav">
+        {([
+          ['overview', t("Ringkasan", "Overview"), HardDrive],
+          ['users', t("Pengguna", "Users"), Users],
+          ['invites', t("Undangan", "Invitations"), UserPlus],
+          ['audit', t("Log audit", "Audit log"), Activity],
+          ['maintenance', t("Pemeliharaan", "Maintenance"), Database],
+        ] as const).map(([value, label, Icon]) => (
+          <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)} className="management-nav-link">
+            <Icon aria-hidden="true" className="size-4 shrink-0" />{label}
+          </button>
+        ))}
+      </div>
+      {tab !== 'audit' && !stats ? (
+        <p role={loadingStats ? 'status' : 'alert'} className="management-panel text-sm text-[var(--text-secondary)]">
+          {loadingStats ? t("Memuat data server…", "Loading server data…")
+            : t("Data server gagal dimuat. Pilih Muat ulang untuk mencoba lagi.", "Could not load server data. Select Refresh to try again.")}
+        </p>
+      ) : tab === 'overview' && stats ? (
+        <div>
             {/* Real-Time Proxmox Disk Card */}
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-3">
+            <div className="management-panel space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <HardDrive className="w-5 h-5 text-[var(--accent)]" />
                   <div>
-                    <h2 className="text-sm font-semibold">Partisi penyimpanan server (/data)</h2>
-                    <p className="text-xs text-[var(--muted)]">Status ruang hardisk fisik host/bind-mount secara real-time</p>
+                    <h2 className="text-sm font-semibold">{t("Partisi penyimpanan server (/data)", "Server storage volume (/data)")}</h2>
+                    <p className="text-xs text-[var(--muted)]">{t("Status ruang hardisk fisik host/bind-mount secara real-time", "Live disk usage for the host or bind mount")}</p>
                   </div>
                 </div>
                 <div className="text-right tabular-nums">
                   <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400">
-                    {formatBytes(stats.disk.freeBytes)} tersedia
+                    {formatBytes(stats.disk.freeBytes)}{t(" tersedia", " available")}
                   </span>
                   <span className="text-xs text-[var(--muted)] ml-1.5">
-                    dari {formatBytes(stats.disk.totalBytes)} ({diskPct}% terpakai)
+                    {t("dari ", "of ")}{formatBytes(stats.disk.totalBytes)} ({diskPct}{t("% terpakai)", "% used)")}
                   </span>
                 </div>
               </div>
@@ -417,55 +407,58 @@ export function AdminPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 text-xs">
-                <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950/60 p-3 border border-zinc-100 dark:border-zinc-800">
-                  <div className="text-[var(--muted)]">Terpakai Drive</div>
-                  <div className="text-sm font-semibold tabular-nums mt-0.5">{formatBytes(stats.totalDriveUsedBytes)}</div>
+              <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+                <div className="rounded-lg bg-[var(--paper)] px-3 py-3">
+                  <div className="text-[var(--muted)]">{t("Terpakai Drive", "Drive usage")}</div>
+                  <div className="text-base font-semibold tabular-nums mt-1">{formatBytes(stats.totalDriveUsedBytes)}</div>
                 </div>
-                <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950/60 p-3 border border-zinc-100 dark:border-zinc-800">
-                  <div className="text-[var(--muted)]">Di dalam Sampah</div>
+                <div className="rounded-lg bg-[var(--paper)] px-3 py-3">
+                  <div className="text-[var(--muted)]">{t("Di dalam Sampah", "In Trash")}</div>
                   <div className="text-sm font-semibold tabular-nums mt-0.5">{formatBytes(stats.totalTrashBytes)}</div>
                 </div>
-                <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950/60 p-3 border border-zinc-100 dark:border-zinc-800">
-                  <div className="text-[var(--muted)]">Pengguna aktif</div>
+                <div className="rounded-lg bg-[var(--paper)] px-3 py-3">
+                  <div className="text-[var(--muted)]">{t("Pengguna aktif", "Active users")}</div>
                   <div className="text-sm font-semibold tabular-nums mt-0.5">
                     {stats.activeUsers} / {stats.totalUsers}
                   </div>
                 </div>
-                <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950/60 p-3 border border-zinc-100 dark:border-zinc-800">
-                  <div className="text-[var(--muted)]">File / Tautan aktif</div>
+                <div className="rounded-lg bg-[var(--paper)] px-3 py-3">
+                  <div className="text-[var(--muted)]">{t("File / Tautan aktif", "Files / Active links")}</div>
                   <div className="text-sm font-semibold tabular-nums mt-0.5">
-                    {stats.totalFiles} file · {stats.activeShares} tautan
+                    {stats.totalFiles}{t(" file · ", " files · ")}{stats.activeShares}{t(" tautan", " links")}
                   </div>
                 </div>
               </div>
             </div>
 
+        </div>
+      ) : tab === 'users' && stats ? (
+        <div className="space-y-4">
             {/* User Management Section */}
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="management-toolbar">
                 <h2 className="text-sm font-semibold flex items-center gap-2">
                   <Users className="w-4 h-4 text-[var(--accent)]" />
-                  <span>Manajemen pengguna & kuota</span>
+                  <span>{t("Manajemen pengguna & kuota", "Users and quotas")}</span>
                 </h2>
                 <button
                   type="button"
                   onClick={() => setCreateOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg action-primary text-xs font-medium"
+                  className="action-primary inline-flex min-h-11 items-center gap-1.5 rounded-lg px-3 text-sm font-semibold"
                 >
-                  <Plus className="w-4 h-4" /> Tambah pengguna
+                  <Plus className="w-4 h-4" />{t(" Tambah pengguna", " Add user")}
                 </button>
               </div>
 
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/50 text-[var(--muted)]">
+              <div className="admin-table" role="region" tabIndex={0} aria-label={t("Pengguna dan kuota", "Users and quotas")}>
+                <table className="data-table w-full text-left text-sm">
+                  <thead className="border-b border-[var(--rule)] bg-[var(--paper)] text-xs text-[var(--text-secondary)]">
                     <tr>
-                      <th className="px-4 py-3 font-semibold">Pengguna</th>
-                      <th className="px-4 py-3 font-semibold">Peran & status</th>
-                      <th className="px-4 py-3 font-semibold">Pemakaian kuota</th>
-                      <th className="px-4 py-3 font-semibold hidden md:table-cell">Item</th>
-                      <th className="px-4 py-3 font-semibold text-right">Aksi</th>
+                      <th scope="col" className="px-4 py-3 font-semibold w-[34%]">{t("Pengguna", "User")}</th>
+                      <th scope="col" className="px-4 py-3 font-semibold">{t("Peran & status", "Role & status")}</th>
+                      <th scope="col" className="px-4 py-3 font-semibold w-[24%]">{t("Pemakaian kuota", "Quota usage")}</th>
+                      <th scope="col" className="px-4 py-3 font-semibold hidden md:table-cell">{t("Item", "Items")}</th>
+                      <th scope="col" className="px-4 py-3 font-semibold table-action-cell">{t("Aksi", "Actions")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
@@ -480,7 +473,7 @@ export function AdminPage() {
                             </div>
                           </td>
                           <td className="px-4 py-3">
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <span
                                 className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
                                   u.role === 'ADMIN'
@@ -497,11 +490,11 @@ export function AdminPage() {
                                     : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                                 }`}
                               >
-                                {u.isActive ? 'Aktif' : 'Nonaktif'}
+                                {u.isActive ? t("Aktif", "Active") : t("Nonaktif", "Inactive")}
                               </span>
                               {u.totpEnabled && (
                                 <span
-                                  title="2FA TOTP Aktif"
+                                  title={t("2FA TOTP Aktif", "TOTP 2FA is enabled")}
                                   className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold"
                                 >
                                   <ShieldCheck className="w-3 h-3" /> 2FA
@@ -511,16 +504,16 @@ export function AdminPage() {
                                 <button
                                   type="button"
                                   onClick={() => requestAction('unlock', u.id, u.username)}
-                                  title="Klik untuk membuka kunci akun"
+                                  title={t("Klik untuk membuka kunci akun", "Unlock account")}
                                   className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold hover:bg-amber-500/25"
                                 >
-                                  <Unlock className="w-3 h-3" /> Terkunci
+                                  <Unlock className="w-3 h-3" />{t(" Terkunci", " Locked")}
                                 </button>
                               )}
                             </div>
                           </td>
                           <td className="px-4 py-3 min-w-44">
-                            <div className="flex justify-between text-[11px] mb-1">
+                            <div className="mb-1 flex flex-wrap justify-between gap-x-3 text-[11px] tabular-nums">
                               <span className="font-medium">{formatBytes(u.usedBytes)}</span>
                               <span className="text-zinc-500">{formatQuota(u.quotaBytes)}</span>
                             </div>
@@ -531,15 +524,15 @@ export function AdminPage() {
                             )}
                           </td>
                           <td className="px-4 py-3 hidden md:table-cell text-zinc-500">
-                            {u.fileCount} file · {u.folderCount} folder
+                            {u.fileCount}{t(" file · ", " files · ")}{u.folderCount}{t(" folder", " folders")}
                           </td>
-                          <td className="px-4 py-3 text-right">
+                          <td className="table-action-cell py-3">
                             <button
                               type="button"
                               onClick={() => openEditUser(u)}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-sky-500 font-medium"
                             >
-                              <UserCog className="w-3.5 h-3.5" /> Kelola
+                              <UserCog className="w-3.5 h-3.5" />{t(" Kelola", " Manage")}
                             </button>
                           </td>
                         </tr>
@@ -555,138 +548,137 @@ export function AdminPage() {
               <Shield className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <div>
                 <div className="font-semibold text-emerald-900 dark:text-emerald-200">
-                  Zero-Peek Privacy Aktif
+                  {t("Zero-Peek Privacy Aktif", "Zero-Peek Privacy Enabled")}
                 </div>
                 <p className="text-emerald-800/90 dark:text-emerald-300/90 mt-0.5">
-                  Semua anggota keluarga berbagi pool penyimpanan disk yang sama secara dinamis dengan isolasi direktori pribadi penuh. Log audit memakai ID untuk mengenali file dan folder.
+                  {t("Semua anggota keluarga berbagi pool penyimpanan disk yang sama secara dinamis dengan isolasi direktori pribadi penuh. Log audit memakai ID untuk mengenali file dan folder.", "Family members share the available disk space while keeping their private folders isolated. The audit log identifies files and folders by ID.")}
                 </p>
               </div>
             </div>
 
-            {/* Family Invites Section */}
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold flex items-center gap-2">
-                  <UserPlus className="w-4 h-4 text-[var(--accent)]" />
-                  <span>Undangan anggota keluarga</span>
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => openInviteForm(null)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--accent)] text-[var(--accent-text)] hover:bg-[var(--accent-wash)] text-xs font-medium"
-                >
-                  <Plus className="w-4 h-4" /> Buat kode undangan
-                </button>
+        </div>
+      ) : tab === 'invites' ? (
+        <div className="space-y-3">
+              <div className="management-toolbar">
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <UserPlus className="w-4 h-4 text-[var(--accent)]" />
+              <span>{t("Undangan anggota keluarga", "Family invitations")}</span>
+            </h2>
+            <button
+              type="button"
+              onClick={() => openInviteForm(null)}
+              className="action-primary inline-flex min-h-11 items-center gap-1.5 rounded-lg px-3 text-sm font-semibold"
+            >
+              <Plus className="w-4 h-4" />{t(" Buat kode undangan", " Create invitation code")}
+            </button>
               </div>
 
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/50 text-[var(--muted)]">
-                    <tr>
-                      <th className="px-4 py-2.5 font-semibold">Kode undangan</th>
-                      <th className="px-4 py-2.5 font-semibold">Catatan</th>
-                      <th className="px-4 py-2.5 font-semibold">Batas kuota</th>
-                      <th className="px-4 py-2.5 font-semibold">Pemakaian</th>
-                      <th className="px-4 py-2.5 font-semibold hidden md:table-cell">Kedaluwarsa</th>
-                      <th className="px-4 py-2.5 font-semibold text-right">Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                    {invites.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="px-4 py-6 text-center text-zinc-500">
-                          Belum ada undangan keluarga. Buat kode undangan agar anggota keluarga dapat mendaftar sendiri.
+              <div className="admin-table" role="region" tabIndex={0} aria-label={t("Undangan keluarga", "Family invitations")}>
+            <table className="data-table w-full text-left text-sm">
+              <thead className="border-b border-[var(--rule)] bg-[var(--paper)] text-xs text-[var(--text-secondary)]">
+                <tr>
+                  <th scope="col" className="px-4 py-2.5 font-semibold">{t("Kode undangan", "Invitation code")}</th>
+                  <th scope="col" className="px-4 py-2.5 font-semibold w-[28%]">{t("Catatan", "Note")}</th>
+                  <th scope="col" className="px-4 py-2.5 font-semibold table-metric">{t("Batas kuota", "Quota limit")}</th>
+                  <th scope="col" className="px-4 py-2.5 font-semibold table-count-cell">{t("Pemakaian", "Usage")}</th>
+                  <th scope="col" className="px-4 py-2.5 font-semibold hidden md:table-cell">{t("Masa berlaku", "Expires")}</th>
+                  <th scope="col" className="px-4 py-2.5 font-semibold table-action-cell">{t("Aksi", "Actions")}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                {invites.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-zinc-500">
+                      {t("Belum ada undangan keluarga. Buat kode undangan agar anggota keluarga dapat mendaftar sendiri.", "No family invitations yet. Create an invitation code so family members can register.")}
+                    </td>
+                  </tr>
+                ) : (
+                  invites.map((inv) => {
+                    const exhausted = inv.usedCount >= inv.maxUses;
+                    const usable = inv.isActive && !inv.isExpired && !exhausted;
+                    return (
+                      <tr key={inv.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
+                        <td className="px-4 py-2.5 font-mono font-semibold">{inv.code}</td>
+                        <td className="px-4 py-2.5 text-zinc-600 dark:text-zinc-300">{inv.note || '—'}</td>
+                        <td className="table-metric px-4 py-2.5">
+                          {inv.quotaBytes > 0 ? formatQuota(inv.quotaBytes) : t("Ruang bersama", "Shared storage")}
+                        </td>
+                        <td className="table-count-cell px-4 py-2.5">
+                          <button
+                            type="button"
+                            onClick={() => openInviteHistory(inv)}
+                            aria-label={t(`Riwayat pemakaian ${inv.code}`, `Usage history for ${inv.code}`)}
+                            className="inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-[var(--paper)]"
+                          >
+                            <History className="size-3.5 text-[var(--muted)]" />
+                            <span className="whitespace-nowrap tabular-nums">{inv.usedCount} / {inv.maxUses}</span>
+                          </button>
+                          {!usable && (
+                            <p className="px-2 text-[var(--muted)]">
+                              {!inv.isActive ? t("Nonaktif", "Inactive") : exhausted ? t("Penuh", "Fully used") : t("Kedaluwarsa", "Expired")}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 hidden md:table-cell text-zinc-500">
+                          {formatDateTime(inv.expiresAt)}
+                        </td>
+                        <td className="table-action-cell py-2.5">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyInviteLink(inv)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-sky-500 font-medium"
+                            >
+                              {copiedInviteId === inv.id ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />{t(" Tersalin", " Copied")}
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />{t(" Salin tautan", " Copy link")}
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openInviteForm(inv)}
+                              aria-label={t(`Edit undangan ${inv.code}`, `Edit invitation ${inv.code}`)}
+                              className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-[var(--rule)] px-2.5 font-medium hover:bg-[var(--paper)]"
+                            >
+                              <Pencil className="size-3.5" /> Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => requestAction('deleteInvite', inv.id, inv.code)}
+                              aria-label={t(`Hapus undangan ${inv.code}`, `Delete invitation ${inv.code}`)}
+                              className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
-                    ) : (
-                      invites.map((inv) => {
-                        const exhausted = inv.usedCount >= inv.maxUses;
-                        const usable = inv.isActive && !inv.isExpired && !exhausted;
-                        return (
-                          <tr key={inv.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
-                            <td className="px-4 py-2.5 font-mono font-semibold">{inv.code}</td>
-                            <td className="px-4 py-2.5 text-zinc-600 dark:text-zinc-300">{inv.note || '—'}</td>
-                            <td className="px-4 py-2.5">
-                              {inv.quotaBytes > 0 ? formatQuota(inv.quotaBytes) : 'Ruang bersama'}
-                            </td>
-                            <td className="px-4 py-2.5">
-                              <button
-                                type="button"
-                                onClick={() => openInviteHistory(inv)}
-                                aria-label={`Riwayat pemakaian ${inv.code}`}
-                                className="inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-[var(--paper)]"
-                              >
-                                <History className="size-3.5 text-[var(--muted)]" />
-                                <span className="whitespace-nowrap tabular-nums">{inv.usedCount} / {inv.maxUses}</span>
-                              </button>
-                              {!usable && (
-                                <p className="px-2 text-[var(--muted)]">
-                                  {!inv.isActive ? 'Nonaktif' : exhausted ? 'Penuh' : 'Kedaluwarsa'}
-                                </p>
-                              )}
-                            </td>
-                            <td className="px-4 py-2.5 hidden md:table-cell text-zinc-500">
-                              {formatDateTime(inv.expiresAt)}
-                            </td>
-                            <td className="px-4 py-2.5 text-right">
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleCopyInviteLink(inv)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-sky-500 font-medium"
-                                >
-                                  {copiedInviteId === inv.id ? (
-                                    <>
-                                      <Check className="w-3.5 h-3.5 text-emerald-600" /> Tersalin
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Copy className="w-3.5 h-3.5" /> Salin tautan
-                                    </>
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openInviteForm(inv)}
-                                  aria-label={`Edit undangan ${inv.code}`}
-                                  className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-[var(--rule)] px-2.5 font-medium hover:bg-[var(--paper)]"
-                                >
-                                  <Pencil className="size-3.5" /> Edit
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => requestAction('deleteInvite', inv.id, inv.code)}
-                                  aria-label={`Hapus undangan ${inv.code}`}
-                                  className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
               </div>
-            </div>
-          </div>
-        )
+        </div>
       ) : tab === 'audit' ? (
         /* AUDIT LOGS TAB */
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2.5">
             <select
-              aria-label="Filter tipe aksi audit"
+              aria-label={t("Filter tipe aksi audit", "Filter audit actions")}
               value={filterAction}
               onChange={(e) => {
                 setFilterAction(e.target.value);
                 setLogPage(1);
               }}
-              className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-[var(--surface)] px-3 py-2 text-xs font-medium"
+              className="rounded-lg border border-zinc-200 dark:border-zinc-800 min-h-11 min-w-0 bg-[var(--surface)] px-3 py-2 text-sm font-medium"
             >
-              <option value="">Semua aktivitas</option>
+              <option value="">{t("Semua aktivitas", "All activity")}</option>
               <option value="AUTH_LOGIN_SUCCESS">AUTH_LOGIN_SUCCESS</option>
               <option value="AUTH_LOGIN_FAILED">AUTH_LOGIN_FAILED</option>
               <option value="FILE_UPLOAD">FILE_UPLOAD</option>
@@ -707,34 +699,34 @@ export function AdminPage() {
                 setFilterIP(e.target.value);
                 setLogPage(1);
               }}
-              placeholder="Filter alamat IP…"
-              aria-label="Filter alamat IP"
-              className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-[var(--surface)] px-3 py-2 text-xs"
+              placeholder={t("Filter alamat IP…", "Filter by IP address…")}
+              aria-label={t("Filter alamat IP", "Filter by IP address")}
+              className="rounded-lg border border-zinc-200 dark:border-zinc-800 min-h-11 min-w-0 bg-[var(--surface)] px-3 py-2 text-sm"
             />
           </div>
 
-          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/50 text-[var(--muted)]">
+          <div className="admin-table" role="region" tabIndex={0} aria-label={t("Log audit", "Audit log")}>
+            <table className="data-table w-full text-left text-sm">
+              <thead className="border-b border-[var(--rule)] bg-[var(--paper)] text-xs text-[var(--text-secondary)]">
                 <tr>
-                  <th className="px-4 py-3 font-semibold">Waktu</th>
-                  <th className="px-4 py-3 font-semibold">Aksi</th>
-                  <th className="px-4 py-3 font-semibold">Aktor</th>
-                  <th className="px-4 py-3 font-semibold">Alamat IP</th>
-                  <th className="px-4 py-3 font-semibold">Detail</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">{t("Waktu", "Time")}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">{t("Aktivitas", "Activity")}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">{t("Aktor", "Actor")}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">{t("Alamat IP", "IP address")}</th>
+                  <th scope="col" className="px-4 py-3 font-semibold w-[34%]">{t("Detail", "Details")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
                 {loadingLogs ? (
                   <tr>
                     <td colSpan={5} className="px-4 py-8 text-center text-zinc-500">
-                      Memuat jejak audit…
+                      {t("Memuat jejak audit…", "Loading the audit log…")}
                     </td>
                   </tr>
                 ) : logs.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-4 py-8 text-center text-zinc-500">
-                      Tidak ada catatan audit.
+                      {t("Tidak ada catatan audit.", "No audit entries.")}
                     </td>
                   </tr>
                 ) : (
@@ -756,7 +748,7 @@ export function AdminPage() {
                           </span>
                         </td>
                         <td className="px-4 py-2.5 whitespace-nowrap">
-                          {l.actorUsername ? `@${l.actorUsername}` : <span className="text-[var(--muted)]">Tamu / Anonim</span>}
+                          {l.actorUsername ? `@${l.actorUsername}` : <span className="text-[var(--muted)]">{t("Tamu / Anonim", "Guest / Anonymous")}</span>}
                         </td>
                         <td className="px-4 py-2.5 font-mono text-zinc-600 dark:text-zinc-300 whitespace-nowrap">
                           {l.ipAddress || '—'}
@@ -773,9 +765,9 @@ export function AdminPage() {
           </div>
 
           {logMeta && logMeta.totalPages > 1 && (
-            <div className="flex items-center justify-between text-xs text-[var(--muted)]">
+            <div className="management-toolbar text-xs text-[var(--text-secondary)]">
               <span className="tabular-nums">
-                Halaman {logMeta.page} dari {logMeta.totalPages} ({logMeta.totalItems} entri)
+                {t("Halaman ", "Page ")}{logMeta.page}{t(" dari ", " of ")}{logMeta.totalPages} ({logMeta.totalItems}{t(" entri)", " entries)")}
               </span>
               <div className="flex gap-1.5">
                 <button
@@ -784,7 +776,7 @@ export function AdminPage() {
                   onClick={() => setLogPage((p) => p - 1)}
                   className="min-h-9 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
                 >
-                  Sebelumnya
+                  {t("Sebelumnya", "Previous")}
                 </button>
                 <button
                   type="button"
@@ -792,7 +784,7 @@ export function AdminPage() {
                   onClick={() => setLogPage((p) => p + 1)}
                   className="min-h-9 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
                 >
-                  Berikutnya
+                  {t("Berikutnya", "Next")}
                 </button>
               </div>
             </div>
@@ -802,39 +794,39 @@ export function AdminPage() {
         /* MAINTENANCE & BACKUP TAB */
         <div className="space-y-6">
           <div className="grid md:grid-cols-2 gap-4">
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-3">
+            <div className="management-panel flex flex-col items-start gap-3">
               <div className="flex items-center gap-2.5">
                 <Sparkles className="w-5 h-5 text-[var(--accent)]" />
                 <div>
-                  <h2 className="text-sm font-semibold">Optimasi SQLite WAL & rekonsiliasi kuota</h2>
+                  <h2 className="text-sm font-semibold">{t("Optimasi SQLite WAL & rekonsiliasi kuota", "SQLite WAL optimization and quota reconciliation")}</h2>
                   <p className="text-xs text-[var(--muted)]">
-                    Bersihkan sesi usang, chunk upload kedaluwarsa, sinkronkan pemakaian kuota, & jalankan WAL checkpoint.
+                    {t("Bersihkan sesi usang, chunk upload kedaluwarsa, sinkronkan pemakaian kuota, & jalankan WAL checkpoint.", "Remove expired sessions and upload chunks, reconcile quotas, and run a WAL checkpoint.")}
                   </p>
                 </div>
               </div>
               {stats && (
                 <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800 p-3 text-xs">
-                  <p className="font-semibold">Deduplikasi unggahan: {stats.smartDedupEnabled ? 'Aktif' : 'Nonaktif'}</p>
-                  <p className="mt-1">Ukuran logis salinan ekstra dalam masing-masing Drive: <strong>{formatBytes(stats.duplicateSavingsBytes || 0)}</strong></p>
+                  <p className="font-semibold">{t("Deduplikasi unggahan: ", "Upload deduplication: ")}{stats.smartDedupEnabled ? t("Aktif", "Active") : t("Nonaktif", "Inactive")}</p>
+                  <p className="mt-1">{t("Ukuran logis salinan ekstra dalam masing-masing Drive: ", "Total logical size of extra copies across all Drives: ")}<strong>{formatBytes(stats.duplicateSavingsBytes || 0)}</strong></p>
                 </div>
               )}
               <button
                 type="button"
                 disabled={runningOptimize}
                 onClick={() => void handleOptimizeDB()}
-                className="px-4 py-2 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
+                className="action-primary mt-auto min-h-11 rounded-lg px-4 text-sm font-medium disabled:opacity-50"
               >
-                {runningOptimize ? 'Mengoptimalkan…' : 'Jalankan optimasi sekarang'}
+                {runningOptimize ? t("Mengoptimalkan…", "Optimizing…") : t("Jalankan optimasi sekarang", "Optimize now")}
               </button>
             </div>
 
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-3">
+            <div className="management-panel flex flex-col items-start gap-3">
               <div className="flex items-center gap-2.5">
                 <Archive className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                 <div>
-                  <h2 className="text-sm font-semibold">Backup online database (VACUUM INTO)</h2>
+                  <h2 className="text-sm font-semibold">{t("Backup online database (VACUUM INTO)", "Online database backup (VACUUM INTO)")}</h2>
                   <p className="text-xs text-[var(--muted)]">
-                    Buat salinan bersih dikaricloud.db ke /data/backups/ tanpa mematikan server (retensi 7 backup terbaru).
+                    {t("Buat salinan bersih dikaricloud.db ke /data/backups/ tanpa mematikan server (retensi 7 backup terbaru).", "Copy dikaricloud.db to /data/backups/ while the server is running. The seven most recent backups are kept.")}
                   </p>
                 </div>
               </div>
@@ -842,37 +834,37 @@ export function AdminPage() {
                 type="button"
                 disabled={runningBackup}
                 onClick={() => void handleBackupDB()}
-                className="px-4 py-2 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
+                className="action-primary mt-auto min-h-11 rounded-lg px-4 text-sm font-medium disabled:opacity-50"
               >
-                {runningBackup ? 'Membuat backup…' : 'Buat snapshot backup'}
+                {runningBackup ? t("Membuat backup…", "Creating backup…") : t("Buat snapshot backup", "Create backup snapshot")}
               </button>
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-x-auto">
+          <div className="admin-table" role="region" tabIndex={0} aria-label={t("Riwayat backup", "Backup history")}>
             <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 text-xs font-semibold">
-              Riwayat backup database (/data/backups)
+              {t("Riwayat backup database (/data/backups)", "Database backup history (/data/backups)")}
             </div>
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/50 text-[var(--muted)]">
+            <table className="data-table w-full text-left text-sm">
+              <thead className="border-b border-[var(--rule)] bg-[var(--paper)] text-xs text-[var(--text-secondary)]">
                 <tr>
-                  <th className="px-4 py-2.5 font-semibold">Nama file snapshot</th>
-                  <th className="px-4 py-2.5 font-semibold">Ukuran</th>
-                  <th className="px-4 py-2.5 font-semibold">Waktu dibuat</th>
+                  <th scope="col" className="px-4 py-2.5 font-semibold w-[58%]">{t("Nama file snapshot", "Snapshot filename")}</th>
+                  <th scope="col" className="table-metric px-4 py-2.5 font-semibold">{t("Ukuran", "Size")}</th>
+                  <th scope="col" className="px-4 py-2.5 font-semibold">{t("Waktu dibuat", "Created")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
                 {!stats || stats.backups.length === 0 ? (
                   <tr>
                     <td colSpan={3} className="px-4 py-8 text-center text-zinc-500">
-                      Belum ada snapshot backup database. Klik &ldquo;Buat snapshot backup&rdquo; di atas.
+                      {t("Belum ada snapshot backup database. Klik “Buat snapshot backup” di atas.", "No database backup snapshots yet. Select “Create backup snapshot” to make one.")}
                     </td>
                   </tr>
                 ) : (
                   stats.backups.map((b) => (
                     <tr key={b.name}>
                       <td className="px-4 py-2.5 font-mono font-medium">{b.name}</td>
-                      <td className="px-4 py-2.5 text-zinc-500">{formatBytes(b.sizeBytes)}</td>
+                      <td className="table-metric px-4 py-2.5 text-zinc-500">{formatBytes(b.sizeBytes)}</td>
                       <td className="px-4 py-2.5 text-zinc-500">{formatDateTime(b.createdAt)}</td>
                     </tr>
                   ))
@@ -888,8 +880,8 @@ export function AdminPage() {
         <DriveDialog titleId="admin-create-user-title" width="max-w-md" onCancel={() => setCreateOpen(false)}>
           <form onSubmit={(e) => void handleCreateUser(e)} className="p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h2 id="admin-create-user-title" className="text-base font-semibold">Tambah pengguna baru</h2>
-              <button type="button" onClick={() => setCreateOpen(false)} aria-label="Tutup" className="rail-icon">
+              <h2 id="admin-create-user-title" className="text-base font-semibold">{t("Tambah pengguna baru", "Add new user")}</h2>
+              <button type="button" onClick={() => setCreateOpen(false)} aria-label={t("Tutup", "Close")} className="rail-icon">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -908,7 +900,7 @@ export function AdminPage() {
                 />
               </div>
               <div>
-                <label htmlFor="admin-new-display" className="block text-xs font-medium mb-1">Nama tampilan</label>
+                <label htmlFor="admin-new-display" className="block text-xs font-medium mb-1">{t("Nama tampilan", "Display name")}</label>
                 <input
                   id="admin-new-display"
                   type="text"
@@ -935,7 +927,7 @@ export function AdminPage() {
             </div>
 
             <div>
-              <label htmlFor="admin-new-password" className="block text-xs font-medium mb-1">Kata sandi awal (min. 8 karakter)</label>
+              <label htmlFor="admin-new-password" className="block text-xs font-medium mb-1">{t("Kata sandi awal (min. 8 karakter)", "Initial password (at least 8 characters)")}</label>
               <input
                 id="admin-new-password"
                 type="password"
@@ -949,7 +941,7 @@ export function AdminPage() {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label htmlFor="admin-new-role" className="block text-xs font-medium mb-1">Peran</label>
+                <label htmlFor="admin-new-role" className="block text-xs font-medium mb-1">{t("Peran", "Role")}</label>
                 <select
                   id="admin-new-role"
                   value={newRole}
@@ -961,7 +953,7 @@ export function AdminPage() {
                 </select>
               </div>
               <div>
-                <label htmlFor="admin-new-quota" className="block text-xs font-medium mb-1">Kuota (GB, 0 = ruang bersama)</label>
+                <label htmlFor="admin-new-quota" className="block text-xs font-medium mb-1">{t("Kuota (GB, 0 = ruang bersama)", "Quota (GB, 0 = shared storage)")}</label>
                 <input
                   id="admin-new-quota"
                   type="number"
@@ -980,13 +972,13 @@ export function AdminPage() {
                 onClick={() => setCreateOpen(false)}
                 className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
               >
-                Batal
+                {t("Batal", "Cancel")}
               </button>
               <button
                 type="submit"
                 className="px-4 py-2 rounded-lg action-primary text-xs font-medium"
               >
-                Buat akun
+                {t("Buat akun", "Create account")}
               </button>
             </div>
           </form>
@@ -999,36 +991,36 @@ export function AdminPage() {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 id="admin-invite-title" className="text-base font-semibold">
-                  {editingInvite ? 'Edit undangan keluarga' : 'Buat undangan keluarga'}
+                  {editingInvite ? t("Edit undangan keluarga", "Edit family invitation") : t("Buat undangan keluarga", "Create family invitation")}
                 </h2>
                 {editingInvite && <p className="mt-1 font-mono text-xs text-[var(--muted)]">{editingInvite.code}</p>}
               </div>
-              <button type="button" disabled={inviteBusy} onClick={() => setInviteOpen(false)} aria-label="Tutup" className="rail-icon">
+              <button type="button" disabled={inviteBusy} onClick={() => setInviteOpen(false)} aria-label={t("Tutup", "Close")} className="rail-icon">
                 <X className="size-4" />
               </button>
             </div>
 
             {editingInvite && (
-              <p className="text-xs text-[var(--muted)]">Perubahan berlaku untuk pendaftaran berikutnya.</p>
+              <p className="text-xs text-[var(--muted)]">{t("Perubahan berlaku untuk pendaftaran berikutnya.", "Changes apply to future registrations.")}</p>
             )}
 
             {inviteError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{inviteError}</p>}
 
             <div>
-              <label htmlFor="admin-invite-note" className="mb-1 block text-xs font-medium">Catatan untuk penerima (opsional)</label>
+              <label htmlFor="admin-invite-note" className="mb-1 block text-xs font-medium">{t("Catatan untuk penerima (opsional)", "Note for the recipient (optional)")}</label>
               <input
                 id="admin-invite-note"
                 type="text"
                 value={inviteNote}
                 onChange={(e) => setInviteNote(e.target.value)}
-                placeholder="Misal: Untuk Adik / HP Ibu"
+                placeholder={t("Misal: Untuk Adik / HP Ibu", "Example: For a family member")}
                 className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
               />
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor="admin-invite-quota" className="block text-xs font-medium mb-1">Kuota GB (0 = bersama)</label>
+                <label htmlFor="admin-invite-quota" className="block text-xs font-medium mb-1">{t("Kuota GB (0 = bersama)", "Quota in GB (0 = shared)")}</label>
                 <input
                   id="admin-invite-quota"
                   type="number"
@@ -1041,7 +1033,7 @@ export function AdminPage() {
                 />
               </div>
               <div>
-                <label htmlFor="admin-invite-uses" className="block text-xs font-medium mb-1">Maks. akun</label>
+                <label htmlFor="admin-invite-uses" className="block text-xs font-medium mb-1">{t("Maks. akun", "Maximum accounts")}</label>
                 <input
                   id="admin-invite-uses"
                   type="number"
@@ -1055,7 +1047,7 @@ export function AdminPage() {
               </div>
               {editingInvite ? (
                 <div className="sm:col-span-2">
-                  <label htmlFor="admin-invite-expiry" className="mb-1 block text-xs font-medium">Tanggal dan jam kedaluwarsa</label>
+                  <label htmlFor="admin-invite-expiry" className="mb-1 block text-xs font-medium">{t("Tanggal dan jam kedaluwarsa", "Expiration date and time")}</label>
                   <input
                     id="admin-invite-expiry"
                     type="datetime-local"
@@ -1067,7 +1059,7 @@ export function AdminPage() {
                 </div>
               ) : (
                 <div>
-                  <label htmlFor="admin-invite-days" className="block text-xs font-medium mb-1">Berlaku (hari)</label>
+                  <label htmlFor="admin-invite-days" className="block text-xs font-medium mb-1">{t("Berlaku (hari)", "Valid for (days)")}</label>
                   <input
                     id="admin-invite-days"
                     type="number"
@@ -1090,7 +1082,7 @@ export function AdminPage() {
                   onChange={(e) => setInviteActive(e.target.checked)}
                   className="size-4 accent-[var(--accent)]"
                 />
-                Izinkan pendaftaran
+                {t("Izinkan pendaftaran", "Allow registration")}
               </label>
             )}
 
@@ -1101,14 +1093,14 @@ export function AdminPage() {
                 onClick={() => setInviteOpen(false)}
                 className="min-h-10 rounded-lg border border-[var(--rule)] px-4 text-sm font-medium disabled:opacity-50"
               >
-                Batal
+                {t("Batal", "Cancel")}
               </button>
               <button
                 type="submit"
                 disabled={inviteBusy}
                 className="action-primary min-h-10 rounded-lg px-4 text-sm font-medium disabled:opacity-50"
               >
-                {inviteBusy ? 'Menyimpan…' : editingInvite ? 'Simpan perubahan' : 'Buat kode undangan'}
+                {inviteBusy ? t("Menyimpan…", "Saving…") : editingInvite ? t("Simpan perubahan", "Save changes") : t("Buat kode undangan", "Create invitation code")}
               </button>
             </div>
           </form>
@@ -1120,12 +1112,12 @@ export function AdminPage() {
           <div className="space-y-4 p-5">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 id="admin-invite-history-title" className="text-base font-semibold">Riwayat pendaftaran</h2>
+                <h2 id="admin-invite-history-title" className="text-base font-semibold">{t("Riwayat pendaftaran", "Registration history")}</h2>
                 <p className="mt-1 text-xs text-[var(--muted)]">
-                  <span className="font-mono">{historyInvite.code}</span> · {historyInvite.usedCount} pendaftaran
+                  <span className="font-mono">{historyInvite.code}</span> · {historyInvite.usedCount}{t(" pendaftaran", " registrations")}
                 </p>
               </div>
-              <button type="button" onClick={() => setHistoryInvite(null)} aria-label="Tutup" className="rail-icon">
+              <button type="button" onClick={() => setHistoryInvite(null)} aria-label={t("Tutup", "Close")} className="rail-icon">
                 <X className="size-4" />
               </button>
             </div>
@@ -1133,7 +1125,7 @@ export function AdminPage() {
             {historyError ? (
               <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{historyError}</p>
             ) : redemptions === null ? (
-              <p role="status" className="text-sm text-[var(--muted)]">Memuat riwayat…</p>
+              <p role="status" className="text-sm text-[var(--muted)]">{t("Memuat riwayat…", "Loading history…")}</p>
             ) : (
               <>
                 {redemptions.length > 0 ? (
@@ -1143,8 +1135,8 @@ export function AdminPage() {
                         <div className="min-w-0 break-words">
                           {entry.displayName && <p className="font-medium">{entry.displayName}</p>}
                           <p className="text-xs text-[var(--muted)]">
-                            {entry.username ? `@${entry.username}` : 'Nama pengguna tidak tersedia'}
-                            {!entry.accountExists ? ' · Akun dihapus' : ''}
+                            {entry.username ? `@${entry.username}` : t("Nama pengguna tidak tersedia", "Username unavailable")}
+                            {!entry.accountExists ? t(" · Akun dihapus", " · Account deleted") : ''}
                           </p>
                         </div>
                         <time dateTime={entry.registeredAt} className="text-xs tabular-nums text-[var(--muted)]">
@@ -1154,11 +1146,11 @@ export function AdminPage() {
                     ))}
                   </ul>
                 ) : historyInvite.usedCount === 0 && (
-                  <p className="text-sm text-[var(--muted)]">Undangan ini belum dipakai untuk mendaftar.</p>
+                  <p className="text-sm text-[var(--muted)]">{t("Undangan ini belum dipakai untuk mendaftar.", "This invitation has not been used.")}</p>
                 )}
                 {redemptions.length < historyInvite.usedCount && (
                   <p className="text-sm text-[var(--muted)]">
-                    Rincian {historyInvite.usedCount - redemptions.length} pendaftaran lama tidak tersedia.
+                    {t("Rincian ", "Details for ")}{historyInvite.usedCount - redemptions.length}{t(" pendaftaran lama tidak tersedia.", " earlier registrations are unavailable.")}
                   </p>
                 )}
               </>
@@ -1173,10 +1165,10 @@ export function AdminPage() {
           <form onSubmit={(e) => void handleUpdateUser(e)} className="p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div>
-                <h2 id="admin-edit-user-title" className="text-base font-semibold">Kelola @{editingUser.username}</h2>
-                <p className="text-xs text-[var(--muted)]">Terpakai saat ini: {formatBytes(editingUser.usedBytes)}</p>
+                <h2 id="admin-edit-user-title" className="text-base font-semibold">{t("Kelola @", "Manage @")}{editingUser.username}</h2>
+                <p className="text-xs text-[var(--muted)]">{t("Terpakai saat ini: ", "Current usage: ")}{formatBytes(editingUser.usedBytes)}</p>
               </div>
-              <button type="button" onClick={() => setEditingUser(null)} aria-label="Tutup" className="rail-icon">
+              <button type="button" onClick={() => setEditingUser(null)} aria-label={t("Tutup", "Close")} className="rail-icon">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1184,21 +1176,21 @@ export function AdminPage() {
             {editingUser.isLocked && (
               <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 text-xs">
                 <span className="text-amber-900 dark:text-amber-200">
-                  Akun ini sedang terkunci karena gagal login beruntun.
+                  {t("Akun ini sedang terkunci karena gagal login beruntun.", "This account is locked after repeated failed sign-in attempts.")}
                 </span>
                 <button
                   type="button"
                   onClick={() => requestAction('unlock', editingUser.id, editingUser.username)}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-700 hover:bg-amber-800 text-white font-medium shrink-0"
                 >
-                  <Unlock className="w-3 h-3" /> Buka kunci
+                  <Unlock className="w-3 h-3" />{t(" Buka kunci", " Unlock")}
                 </button>
               </div>
             )}
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label htmlFor="admin-edit-role" className="block text-xs font-medium mb-1">Peran</label>
+                <label htmlFor="admin-edit-role" className="block text-xs font-medium mb-1">{t("Peran", "Role")}</label>
                 <select
                   id="admin-edit-role"
                   value={editRole}
@@ -1212,7 +1204,7 @@ export function AdminPage() {
               </div>
               <div>
                 <label htmlFor="admin-edit-quota" className="flex items-center gap-1 text-xs font-medium mb-1">
-                  <Database className="w-3.5 h-3.5" /> Kuota (GB, 0 = tanpa batas)
+                  <Database className="w-3.5 h-3.5" />{t(" Kuota (GB, 0 = tanpa batas)", " Quota (GB, 0 = unlimited)")}
                 </label>
                 <input
                   id="admin-edit-quota"
@@ -1227,14 +1219,14 @@ export function AdminPage() {
             </div>
 
             <div>
-              <label htmlFor="admin-edit-password" className="block text-xs font-medium mb-1">Reset kata sandi (kosongkan jika tidak diubah)</label>
+              <label htmlFor="admin-edit-password" className="block text-xs font-medium mb-1">{t("Reset kata sandi (kosongkan jika tidak diubah)", "Reset password (leave blank to keep the current password)")}</label>
               <input
                 id="admin-edit-password"
                 type="password"
                 minLength={8}
                 value={editResetPassword}
                 onChange={(e) => setEditResetPassword(e.target.value)}
-                placeholder="Kata sandi baru minimal 8 karakter"
+                placeholder={t("Kata sandi baru minimal 8 karakter", "New password must have at least 8 characters")}
                 className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
               />
             </div>
@@ -1247,7 +1239,7 @@ export function AdminPage() {
                   onChange={(e) => setEditActive(e.target.checked)}
                   className="rounded border-zinc-300"
                 />
-                <span>Akun aktif (izinkan masuk)</span>
+                <span>{t("Akun aktif (izinkan masuk)", "Active account (allow sign-in)")}</span>
               </label>
             )}
 
@@ -1258,7 +1250,7 @@ export function AdminPage() {
                   onClick={() => requestAction('deleteUser', editingUser.id, editingUser.username)}
                   className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 hover:underline"
                 >
-                  <Trash2 className="w-3.5 h-3.5" /> Hapus akun
+                  <Trash2 className="w-3.5 h-3.5" />{t(" Hapus akun", " Delete account")}
                 </button>
               ) : (
                 <span />
@@ -1269,13 +1261,13 @@ export function AdminPage() {
                   onClick={() => setEditingUser(null)}
                   className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
                 >
-                  Batal
+                  {t("Batal", "Cancel")}
                 </button>
                 <button
                   type="submit"
                   className="px-4 py-1.5 rounded-lg action-primary text-xs font-medium"
                 >
-                  Simpan perubahan
+                  {t("Simpan perubahan", "Save changes")}
                 </button>
               </div>
             </div>
@@ -1287,10 +1279,10 @@ export function AdminPage() {
           title={`${actionLabels[action.kind]}?`}
           description={
             action.kind === 'deleteUser'
-              ? `Akun @${action.name} dan seluruh file miliknya akan dihapus permanen. Tindakan ini tidak dapat dibatalkan.`
+              ? t(`Akun @${action.name} dan seluruh file miliknya akan dihapus permanen. Tindakan ini tidak dapat dibatalkan.`, `Account @${action.name} and all its files will be permanently deleted. This action cannot be undone.`)
               : action.kind === 'deleteInvite'
-                ? `Kode ${action.name} beserta riwayat pemakaiannya akan dihapus. Akun yang sudah terdaftar tetap dapat masuk.`
-                : `Pengguna @${action.name} dapat mencoba masuk lagi setelah kunci dibuka.`
+                ? t(`Kode ${action.name} beserta riwayat pemakaiannya akan dihapus. Akun yang sudah terdaftar tetap dapat masuk.`, `Code ${action.name} and its usage history will be deleted. Existing accounts can still sign in.`)
+                : t(`Pengguna @${action.name} dapat mencoba masuk lagi setelah kunci dibuka.`, `User @${action.name} can sign in again after the account is unlocked.`)
           }
           confirmLabel={actionLabels[action.kind]}
           danger={action.kind !== 'unlock'}

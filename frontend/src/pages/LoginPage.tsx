@@ -5,10 +5,12 @@ import { Brand } from '../components/Brand';
 import { ApiRequestError, authApi } from '../api/client';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
+import { LanguageMenu, useLanguage } from '../i18n';
 import type { InvitePublicInfo } from '../types/api';
 import { formatDateTime, formatQuota } from '../utils/format';
 
 function RetryNotice({ deadline, message }: { deadline: number; message: string }) {
+  const { t } = useLanguage();
   const [now, setNow] = useState(Date.now);
   const seconds = Math.max(0, Math.ceil((deadline - now) / 1000));
   const waiting = seconds > 0;
@@ -19,13 +21,14 @@ function RetryNotice({ deadline, message }: { deadline: number; message: string 
   }, [waiting]);
 
   return <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
-    <p role="status">{waiting ? message : 'Waktu tunggu selesai. Silakan coba lagi.'}</p>
-    {waiting && <p className="mt-1 text-xs">Coba lagi pukul {new Date(deadline).toLocaleTimeString('id-ID')}.
-      {' '}<span role="timer" className="tabular-nums">Sisa {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}.</span></p>}
+    <p role="status">{waiting ? message : t('Waktu tunggu selesai. Silakan coba lagi.', 'The wait is over. Try again.')}</p>
+    {waiting && <p className="mt-1 text-xs">{t('Coba lagi pukul', 'Try again at')} {new Date(deadline).toLocaleTimeString(t('id-ID', 'en-US'))}.
+      {' '}<span role="timer" className="tabular-nums">{t('Sisa', 'Remaining')} {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}.</span></p>}
   </div>;
 }
 
 export function LoginPage() {
+  const { t } = useLanguage();
   const { user, isLoading, login, registerWithInvite } = useAuth();
   const { resolved, cycleTheme } = useTheme();
   const location = useLocation();
@@ -52,8 +55,8 @@ export function LoginPage() {
 
   const [showPwd, setShowPwd] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [retry, setRetry] = useState<{ deadline: number; message: string; identifier: string | null; mode: typeof mode } | null>(null);
+  const [formError, setError] = useState<ApiRequestError | 'invite' | 'network' | null>(null);
+  const [retry, setRetry] = useState<{ deadline: number; error: ApiRequestError; identifier: string | null; mode: typeof mode } | null>(null);
 
   const verifyInviteCode = async (code: string) => {
     const version = ++inviteVersion.current;
@@ -64,14 +67,14 @@ export function LoginPage() {
       return;
     }
     setCheckingInvite(true);
-    setErrorMsg(null);
+    setError(null);
     setInviteInfo(null);
     try {
       const info = await authApi.getInvite(trimmed);
       if (version === inviteVersion.current) setInviteInfo(info);
     } catch (err) {
       if (version !== inviteVersion.current) return;
-      setErrorMsg(err instanceof ApiRequestError ? err.message : 'Kode undangan tidak valid atau kedaluwarsa.');
+      setError(err instanceof ApiRequestError ? err : 'invite');
     } finally {
       if (version === inviteVersion.current) setCheckingInvite(false);
     }
@@ -96,7 +99,7 @@ export function LoginPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (submitting) return;
-    setErrorMsg(null);
+    setError(null);
     setRetry(null);
     setSubmitting(true);
     try {
@@ -120,43 +123,48 @@ export function LoginPage() {
           setRetry({
             deadline: Date.now() + err.retryAfterSec * 1000,
             identifier: err.code === 'ACCOUNT_LOCKED' ? identifier.trim() : null,
-            message: err.code === 'ACCOUNT_LOCKED' ? 'Akun dikunci sementara setelah beberapa percobaan masuk gagal. Admin dapat membuka kunci lebih awal.' : err.message,
+            error: err,
             mode,
           });
         } else {
-          setErrorMsg(err.message);
+          setError(err);
         }
       } else {
-        setErrorMsg('Tidak dapat terhubung ke server.');
+        setError('network');
       }
     } finally {
       setSubmitting(false);
     }
   };
 
+  const errorMsg = formError instanceof ApiRequestError ? formError.message
+    : formError === 'invite' ? t('Kode undangan tidak valid atau kedaluwarsa.', 'The invitation code is invalid or has expired.')
+    : formError === 'network' ? t('Tidak dapat terhubung ke server.', 'Could not connect to the server.') : null;
   return (
     <div className="login-shell">
       <header className="login-mast">
         <Brand />
-      <button
-        type="button"
-        onClick={cycleTheme}
-        aria-label="Ubah tema terang atau gelap"
-        title={resolved === 'dark' ? 'Mode terang' : 'Mode gelap'}
-        className="grid size-11 place-items-center rounded-lg border border-[var(--rule)] bg-[var(--surface)] text-[var(--muted)] hover:bg-zinc-100 hover:text-[var(--ink)] dark:hover:bg-zinc-800"
-      >
-        {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-      </button>
-
+        <div className="login-controls">
+          <LanguageMenu />
+          <button
+            type="button"
+            onClick={cycleTheme}
+            aria-label={t('Ubah tema terang atau gelap', 'Switch between light and dark themes')}
+            title={resolved === 'dark' ? t('Mode terang', 'Light mode') : t('Mode gelap', 'Dark mode')}
+            className="grid size-11 place-items-center rounded-lg border border-[var(--rule)] bg-[var(--surface)] text-[var(--muted)] hover:bg-zinc-100 hover:text-[var(--ink)] dark:hover:bg-zinc-800"
+          >
+            {resolved === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
       </header>
       <main className="login-body space-y-6">
         <div>
-          <h1>{mode === 'register' ? 'Daftar akun' : needsTwoFactor ? 'Verifikasi akun' : 'Masuk ke Drive'}</h1>
-          {mode === 'register' && <p className="mt-2 text-sm text-[var(--muted)]">Gunakan kode undangan keluarga Anda.</p>}
+          <h1>{mode === 'register' ? t('Daftar akun', 'Create an account') : needsTwoFactor ? t('Verifikasi akun', 'Verify your account') : t('Masuk ke Drive', 'Sign in to Drive')}</h1>
+          {mode === 'register' && <p className="mt-2 text-sm text-[var(--muted)]">{t('Gunakan kode undangan keluarga Anda.', 'Use your family invitation code.')}</p>}
         </div>
 
         {retry && mode === retry.mode && (retry.identifier === null || identifier.trim() === retry.identifier) &&
-          <RetryNotice key={retry.deadline} deadline={retry.deadline} message={retry.message} />}
+          <RetryNotice key={retry.deadline} deadline={retry.deadline} message={retry.identifier === null ? retry.error.message : t('Akun dikunci sementara setelah beberapa percobaan masuk gagal. Admin dapat membuka kunci lebih awal.', 'Your account is temporarily locked after several unsuccessful sign-in attempts. An administrator can unlock it earlier.')} />}
         {errorMsg && (
           <div
             role="alert"
@@ -173,7 +181,7 @@ export function LoginPage() {
             <>
               <div>
                 <label htmlFor="reg-invite" className="block text-xs font-medium mb-1.5">
-                  Kode undangan keluarga
+                  {t('Kode undangan keluarga', 'Family invitation code')}
                 </label>
                 <div className="flex gap-1.5">
                   <div className="relative flex-1">
@@ -188,7 +196,7 @@ export function LoginPage() {
                         setInviteCode(e.target.value.toUpperCase());
                         setInviteInfo(null);
                         setCheckingInvite(false);
-                        setErrorMsg(null);
+                        setError(null);
                       }}
                       placeholder="FAM-XXXX-YYYY"
                       className="w-full pl-9 pr-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm font-mono uppercase"
@@ -200,7 +208,7 @@ export function LoginPage() {
                     onClick={() => void verifyInviteCode(inviteCode)}
                     className="px-3.5 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
                   >
-                    {checkingInvite ? 'Memeriksa…' : 'Cek'}
+                    {checkingInvite ? t('Memeriksa…', 'Checking…') : t('Cek', 'Check')}
                   </button>
                 </div>
               </div>
@@ -210,10 +218,10 @@ export function LoginPage() {
                   <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                   <div className="space-y-0.5">
                     <div className="font-semibold">
-                      Undangan valid {inviteInfo.note ? `· ${inviteInfo.note}` : ''}
+                      {t('Undangan valid', 'Invitation accepted')} {inviteInfo.note ? `· ${inviteInfo.note}` : ''}
                     </div>
                     <div className="text-[11px] opacity-90">
-                      Kuota: {inviteInfo.quotaBytes > 0 ? formatQuota(inviteInfo.quotaBytes) : 'Ruang bersama'} · Berlaku s/d{' '}
+                      {t('Kuota', 'Quota')}: {inviteInfo.quotaBytes > 0 ? formatQuota(inviteInfo.quotaBytes) : t('Ruang bersama', 'Shared storage')} · {t('Berlaku s/d', 'Valid until')}{' '}
                       {formatDateTime(inviteInfo.expiresAt)}
                     </div>
                   </div>
@@ -240,7 +248,7 @@ export function LoginPage() {
                 </div>
                 <div>
                   <label htmlFor="reg-display" className="block text-xs font-medium mb-1.5">
-                    Nama lengkap (opsional)
+                    {t('Nama lengkap (opsional)', 'Full name (optional)')}
                   </label>
                   <input
                     id="reg-display"
@@ -275,7 +283,7 @@ export function LoginPage() {
 
               <div>
                 <label htmlFor="reg-pwd" className="block text-xs font-medium mb-1.5">
-                  Kata sandi (min. 8 karakter)
+                  {t('Kata sandi (min. 8 karakter)', 'Password (at least 8 characters)')}
                 </label>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -293,7 +301,7 @@ export function LoginPage() {
                   <button
                     type="button"
                     onClick={() => setShowPwd((v) => !v)}
-                    aria-label={showPwd ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                    aria-label={showPwd ? t('Sembunyikan kata sandi', 'Hide password') : t('Tampilkan kata sandi', 'Show password')}
                     className="absolute right-1.5 top-1/2 -translate-y-1/2 grid size-9 place-items-center rounded-md text-[var(--muted)] hover:text-[var(--ink)]"
                   >
                     {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -305,7 +313,7 @@ export function LoginPage() {
             <>
               <div>
                 <label htmlFor="login-ident" className="block text-xs font-medium mb-1.5">
-                  Username atau email
+                  {t('Username atau email', 'Username or email')}
                 </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -325,7 +333,7 @@ export function LoginPage() {
 
               <div>
                 <label htmlFor="login-pwd" className="block text-xs font-medium mb-1.5">
-                  Kata sandi
+                  {t('Kata sandi', 'Password')}
                 </label>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -342,7 +350,7 @@ export function LoginPage() {
                   <button
                     type="button"
                     onClick={() => setShowPwd((v) => !v)}
-                    aria-label={showPwd ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                    aria-label={showPwd ? t('Sembunyikan kata sandi', 'Hide password') : t('Tampilkan kata sandi', 'Show password')}
                     className="absolute right-1.5 top-1/2 -translate-y-1/2 grid size-9 place-items-center rounded-md text-[var(--muted)] hover:text-[var(--ink)]"
                   >
                     {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -353,11 +361,11 @@ export function LoginPage() {
           ) : (
             <div className="space-y-3">
               <div className="rounded-lg bg-[var(--accent-wash)] border border-[var(--rule)] p-3 text-xs text-[var(--accent-text)]">
-                Masukkan 6 digit kode dari aplikasi autentikator Anda, atau gunakan salah satu kode pemulihan.
+                {t('Masukkan 6 digit kode dari aplikasi autentikator Anda, atau gunakan salah satu kode pemulihan.', 'Enter the 6-digit code from your authenticator app, or use a recovery code.')}
               </div>
               <div>
                 <label htmlFor="login-totp" className="block text-xs font-medium mb-1.5">
-                  Kode autentikasi 2FA / pemulihan
+                  {t('Kode autentikasi 2FA / pemulihan', 'Two-factor or recovery code')}
                 </label>
                 <input
                   id="login-totp"
@@ -367,7 +375,7 @@ export function LoginPage() {
                   autoFocus
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value)}
-                  placeholder="123456 atau XXXX-XXXX"
+                  placeholder={t('123456 atau XXXX-XXXX', '123456 or XXXX-XXXX')}
                   className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm font-mono tracking-wider text-center"
                 />
               </div>
@@ -377,11 +385,11 @@ export function LoginPage() {
                 onClick={() => {
                   setNeedsTwoFactor(false);
                   setTotpCode('');
-                  setErrorMsg(null);
+                  setError(null);
                 }}
                 className="text-xs text-[var(--muted)] hover:text-[var(--ink)]"
               >
-                ← Kembali ganti akun
+                {t('← Kembali ganti akun', '← Switch accounts')}
               </button>
             </div>
           )}
@@ -394,14 +402,14 @@ export function LoginPage() {
             {mode === 'register' ? (
               <>
                 <UserPlus className="w-4 h-4" />
-                <span>{submitting ? 'Mendaftarkan akun…' : 'Buat akun & masuk'}</span>
+                <span>{submitting ? t('Mendaftarkan akun…', 'Creating your account…') : t('Buat akun & masuk', 'Create account and sign in')}</span>
               </>
             ) : submitting ? (
-              'Memverifikasi…'
+              t('Memverifikasi…', 'Verifying…')
             ) : needsTwoFactor ? (
-              'Verifikasi & masuk'
+              t('Verifikasi & masuk', 'Verify and sign in')
             ) : (
-              'Masuk'
+              t('Masuk', 'Sign in')
             )}
           </button>
           </fieldset>
@@ -414,14 +422,14 @@ export function LoginPage() {
               disabled={submitting}
               onClick={() => {
                 setMode('register');
-                setErrorMsg(null);
+                setError(null);
                 setNeedsTwoFactor(false);
                 setShowPwd(false);
                 setTotpCode('');
               }}
               className="text-xs font-medium text-[var(--accent-text)] hover:underline inline-flex items-center gap-1"
             >
-              <Ticket className="w-3.5 h-3.5" /> Daftar dengan kode undangan
+              <Ticket className="w-3.5 h-3.5" /> {t('Daftar dengan kode undangan', 'Sign up with an invitation code')}
             </button>
           ) : (
             <button
@@ -431,12 +439,12 @@ export function LoginPage() {
                 inviteVersion.current++;
                 setCheckingInvite(false);
                 setMode('login');
-                setErrorMsg(null);
+                setError(null);
                 setShowPwd(false);
               }}
               className="text-xs font-medium text-[var(--accent-text)] hover:underline"
             >
-              Sudah punya akun? Masuk di sini
+              {t('Sudah punya akun? Masuk di sini', 'Already have an account? Sign in')}
             </button>
           )}
         </div>

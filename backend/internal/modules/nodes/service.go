@@ -631,7 +631,7 @@ func (s *Service) RenameNode(ctx context.Context, userID, nodeID, rawNewName str
 	return s.GetActiveNode(ctx, userID, node.ID)
 }
 
-func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string, targetParentID *string) ([]Node, error) {
+func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string, targetParentID *string, options ...TransferOptions) ([]Node, error) {
 	if len(nodeIDs) == 0 {
 		return []Node{}, nil
 	}
@@ -656,7 +656,13 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 		return nil, err
 	}
 
-	// Pre-validate cycles and name conflicts before mutating anything
+	opts := transferOptions(options)
+	replacements, err := s.planTransfer(ctx, userID, srcNodes, dstParentID, true, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	// Pre-validate cycles and legacy name conflicts before mutating anything
 	for _, n := range srcNodes {
 		if sameParent(n.ParentID, dstParentID) {
 			continue
@@ -666,8 +672,10 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 				return nil, ErrCyclicMove
 			}
 		}
-		if err := s.checkSiblingConflict(ctx, userID, dstParentID, n.Name, n.ID); err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrNameConflict, n.Name)
+		if opts.ConflictPolicy == "" {
+			if err := s.checkSiblingConflict(ctx, userID, dstParentID, n.Name, n.ID); err != nil {
+				return nil, fmt.Errorf("%w: %s", ErrNameConflict, n.Name)
+			}
 		}
 	}
 
@@ -680,9 +688,19 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 			continue
 		}
 
-		newRelPath := n.Name
+		target := replacements[n.ID]
+		name := n.Name
+		if target.ID != "" {
+			name = target.Name
+		} else if opts.ConflictPolicy != "" {
+			name, err = s.FindUniqueSiblingName(ctx, userID, dstParentID, name, "Copy")
+			if err != nil {
+				return nil, err
+			}
+		}
+		newRelPath := name
 		if dstParentRel != "" {
-			newRelPath = dstParentRel + "/" + n.Name
+			newRelPath = dstParentRel + "/" + name
 		}
 
 		oldDisk, err := storage.ResolveUserFile(s.cfg.DataDir, userID, n.RelPath)
@@ -699,17 +717,26 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 			return nil, err
 		}
 
+		var backup string
+		if target.ID != "" {
+			backup, err = s.stageTransferReplacement(ctx, tx, userID, target, now)
+			if err != nil {
+				_ = tx.Rollback()
+				return nil, err
+			}
+		}
+
 		result, err := tx.ExecContext(ctx, `
 			WITH RECURSIVE ancestors(id, parent_id) AS (
 				SELECT id, parent_id FROM nodes WHERE id = ? AND user_id = ? AND is_trashed = 0
 				UNION
 				SELECT n.id, n.parent_id FROM nodes n JOIN ancestors a ON a.parent_id = n.id WHERE n.user_id = ?
 			)
-			UPDATE nodes SET parent_id = ?, rel_path = ?, updated_at = ?
+			UPDATE nodes SET parent_id = ?, name = ?, rel_path = ?, updated_at = ?
 			WHERE id = ? AND user_id = ? AND is_trashed = 0 AND rel_path = ?
 			  AND (? IS NULL OR EXISTS (SELECT 1 FROM nodes dest WHERE dest.id = ? AND dest.user_id = ? AND dest.is_trashed = 0 AND dest.rel_path = ?))
 			  AND id NOT IN (SELECT id FROM ancestors)
-		`, dstParentID, userID, userID, dstParentID, newRelPath, now, n.ID, userID, n.RelPath, dstParentID, dstParentID, userID, dstParentRel)
+		`, dstParentID, userID, userID, dstParentID, name, newRelPath, now, n.ID, userID, n.RelPath, dstParentID, dstParentID, userID, dstParentRel)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
@@ -726,7 +753,12 @@ func (s *Service) MoveNodes(ctx context.Context, userID string, nodeIDs []string
 			}
 		}
 
-		if err := storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, oldDisk, newDisk); err != nil {
+		if backup != "" {
+			err = storage.CommitFileReplacement(ctx, s.db, tx, s.cfg.DataDir, oldDisk, newDisk, backup)
+		} else {
+			err = storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, oldDisk, newDisk)
+		}
+		if err != nil {
 			_ = tx.Rollback()
 			return nil, fmt.Errorf("move physical path: %w", err)
 		}
@@ -753,8 +785,27 @@ func updateDescendantPaths(ctx context.Context, tx *sql.Tx, userID, folderID, ne
 	return err
 }
 
-func (s *Service) CopyNodes(ctx context.Context, userID string, nodeIDs []string, targetParentID *string) ([]Node, error) {
-	if len(nodeIDs) == 0 {
+type CopySource struct {
+	Node      Node
+	ReadGuard func(*sql.Tx, string) error
+}
+
+func (s *Service) CopyNodes(ctx context.Context, userID string, nodeIDs []string, targetParentID *string, options ...TransferOptions) ([]Node, error) {
+	srcNodes, err := s.loadUniqueTopLevelNodes(ctx, userID, nodeIDs)
+	if err != nil {
+		return nil, err
+	}
+	sources := make([]CopySource, len(srcNodes))
+	for i, node := range srcNodes {
+		sources[i].Node = node
+	}
+	return s.CopySourcesTo(ctx, userID, sources, targetParentID, transferOptions(options))
+}
+
+// CopySourcesTo accepts server-resolved sources and requires a read guard for every
+// source owned by a different account. The destination and quota always belong to userID.
+func (s *Service) CopySourcesTo(ctx context.Context, userID string, sources []CopySource, targetParentID *string, options TransferOptions) ([]Node, error) {
+	if len(sources) == 0 {
 		return []Node{}, nil
 	}
 
@@ -773,24 +824,28 @@ func (s *Service) CopyNodes(ctx context.Context, userID string, nodeIDs []string
 		dstParentRel = dstFolder.RelPath
 	}
 
-	srcNodes, err := s.loadUniqueTopLevelNodes(ctx, userID, nodeIDs)
-	if err != nil {
-		return nil, err
+	srcNodes := make([]Node, len(sources))
+	for i, source := range sources {
+		n := source.Node
+		srcNodes[i] = n
+		if n.UserID != userID && source.ReadGuard == nil {
+			return nil, ErrNodeNotFound
+		}
+		if n.Type == "FOLDER" && n.UserID == userID &&
+			(dstParentRel == n.RelPath || strings.HasPrefix(dstParentRel, n.RelPath+"/")) {
+			return nil, ErrCyclicMove
+		}
 	}
 
-	// Prevent copying a folder into itself or its own subfolder
-	for _, n := range srcNodes {
-		if n.Type == "FOLDER" && dstParentRel != "" {
-			if dstParentRel == n.RelPath || strings.HasPrefix(dstParentRel, n.RelPath+"/") {
-				return nil, ErrCyclicMove
-			}
-		}
+	replacements, err := s.planTransfer(ctx, userID, srcNodes, dstParentID, false, options)
+	if err != nil {
+		return nil, err
 	}
 
 	// Calculate total bytes needed for quota check
 	var totalBytesNeeded int64
 	for _, n := range srcNodes {
-		sz, err := s.calcSubtreeBytes(ctx, userID, &n)
+		sz, err := s.calcSubtreeBytes(ctx, n.UserID, &n)
 		if err != nil {
 			return nil, err
 		}
@@ -803,8 +858,8 @@ func (s *Service) CopyNodes(ctx context.Context, userID string, nodeIDs []string
 
 	copied := make([]Node, 0, len(srcNodes))
 	committed := 0
-	for _, n := range srcNodes {
-		cloned, err := s.cloneNodeRecursive(ctx, userID, &n, dstParentID, dstParentRel, &committed)
+	for _, source := range sources {
+		cloned, err := s.cloneNodeRecursive(ctx, userID, source, dstParentID, dstParentRel, &committed, replacements[source.Node.ID])
 		if err != nil {
 			if committed > 0 {
 				return nil, &partialCopyError{count: committed, cause: err}
@@ -911,10 +966,15 @@ func FindUniqueSiblingName(ctx context.Context, db rowQuerier, userID string, pa
 	return "", ErrNameConflict
 }
 
-func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *Node, dstParentID *string, dstParentRel string, committed *int) (*Node, error) {
-	targetName, err := s.FindUniqueSiblingName(ctx, userID, dstParentID, src.Name, "Copy")
-	if err != nil {
-		return nil, err
+func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, source CopySource, dstParentID *string, dstParentRel string, committed *int, replacement Node) (*Node, error) {
+	src := &source.Node
+	targetName := replacement.Name
+	if replacement.ID == "" {
+		var err error
+		targetName, err = s.FindUniqueSiblingName(ctx, userID, dstParentID, src.Name, "Copy")
+		if err != nil {
+			return nil, err
+		}
 	}
 	newRelPath := targetName
 	if dstParentRel != "" {
@@ -932,24 +992,42 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 	if src.Type == "FILE" {
 		tempPath := filepath.Join(s.cfg.UploadsDir(), "copy-"+newID)
 		defer os.Remove(tempPath)
-		source, err := storage.OpenIndexedFile(ctx, s.db, s.cfg.DataDir, userID, src.ID, src.SHA256, src.RelPath)
+		var guards []func(*sql.Tx, string) error
+		if source.ReadGuard != nil {
+			guards = append(guards, source.ReadGuard)
+		}
+		file, err := storage.OpenIndexedFile(ctx, s.db, s.cfg.DataDir, src.UserID, src.ID, src.SHA256, src.RelPath, guards...)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNodeChanged
 		}
 		if err != nil {
 			return nil, err
 		}
-		copyErr := storage.CopyOpenedFile(source, tempPath)
-		if err := errors.Join(copyErr, source.Close()); err != nil {
+		copyErr := storage.CopyOpenedFile(file, tempPath)
+		if err := errors.Join(copyErr, file.Close()); err != nil {
 			return nil, err
 		}
-		tx, err := s.db.BeginTx(ctx, nil)
+		txContext := ctx
+		if replacement.ID != "" || source.ReadGuard != nil {
+			txContext = context.WithoutCancel(ctx)
+		}
+		tx, err := s.db.BeginTx(txContext, nil)
 		if err != nil {
 			return nil, err
 		}
 		defer tx.Rollback()
 		if err := ChargeQuota(ctx, tx, userID, src.SizeBytes); err != nil {
 			return nil, err
+		}
+		if err := recheckCopyReadGuard(tx, source); err != nil {
+			return nil, err
+		}
+		var backup string
+		if replacement.ID != "" {
+			backup, err = s.stageTransferReplacement(ctx, tx, userID, replacement, now)
+			if err != nil {
+				return nil, err
+			}
 		}
 		thumbStatus := src.ThumbStatus
 		if thumbStatus == "PENDING" || thumbStatus == "READY" {
@@ -962,7 +1040,7 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 			  AND (? IS NULL OR EXISTS (
 				SELECT 1 FROM nodes dest WHERE dest.id = ? AND dest.user_id = ? AND dest.is_trashed = 0 AND dest.rel_path = ?))
 		`, newID, userID, dstParentID, targetName, newRelPath, src.SizeBytes, src.MimeType, src.Extension, src.SHA256, thumbStatus, now, now,
-			src.ID, userID, src.RelPath, src.SizeBytes, src.SHA256, dstParentID, dstParentID, userID, dstParentRel)
+			src.ID, src.UserID, src.RelPath, src.SizeBytes, src.SHA256, dstParentID, dstParentID, userID, dstParentRel)
 		if err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "unique") {
 				return nil, ErrNameConflict
@@ -976,12 +1054,22 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 		if count == 0 {
 			return nil, ErrNodeChanged
 		}
-		if err := storage.AtomicMove(tempPath, dstDisk); err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			_ = os.Remove(dstDisk)
-			return nil, err
+		if backup != "" {
+			if err := storage.CommitFileReplacement(ctx, s.db, tx, s.cfg.DataDir, tempPath, dstDisk, backup); err != nil {
+				return nil, err
+			}
+		} else if source.ReadGuard != nil {
+			if err := storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, tempPath, dstDisk); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := storage.AtomicMove(tempPath, dstDisk); err != nil {
+				return nil, err
+			}
+			if err := tx.Commit(); err != nil {
+				_ = os.Remove(dstDisk)
+				return nil, err
+			}
 		}
 		(*committed)++
 		if s.thumbs != nil && (src.ThumbStatus == "READY" || src.ThumbStatus == "PENDING") {
@@ -990,15 +1078,39 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 		return s.GetActiveNode(ctx, userID, newID)
 	}
 
-	// Folder clone
-	if err := os.MkdirAll(dstDisk, 0o750); err != nil {
+	// Pin the source folder and destination while installing the new directory.
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
 		return nil, err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
 		INSERT INTO nodes (id, user_id, parent_id, name, type, rel_path, size_bytes, mime_type, extension, thumb_status, is_trashed, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 'FOLDER', ?, 0, 'inode/directory', '', 'NONE', 0, ?, ?)
-	`, newID, userID, dstParentID, targetName, newRelPath, now, now)
+		SELECT ?, ?, ?, ?, 'FOLDER', ?, 0, 'inode/directory', '', 'NONE', 0, ?, ?
+		FROM nodes WHERE id=? AND user_id=? AND type='FOLDER' AND is_trashed=0 AND rel_path=?
+		  AND (? IS NULL OR EXISTS (
+		    SELECT 1 FROM nodes d WHERE d.id=? AND d.user_id=? AND d.type='FOLDER' AND d.is_trashed=0 AND d.rel_path=?))
+	`, newID, userID, dstParentID, targetName, newRelPath, now, now, src.ID, src.UserID, src.RelPath,
+		dstParentID, dstParentID, userID, dstParentRel)
 	if err != nil {
+		return nil, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, ErrNodeChanged
+	}
+	if err := recheckCopyReadGuard(tx, source); err != nil {
+		return nil, err
+	}
+	tempDir := filepath.Join(s.cfg.UploadsDir(), "copy-"+newID)
+	if err := os.Mkdir(tempDir, 0o750); err != nil {
+		return nil, err
+	}
+	defer os.Remove(tempDir)
+	if err := storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, tempDir, dstDisk); err != nil {
 		return nil, err
 	}
 
@@ -1008,7 +1120,7 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 		SELECT id, user_id, parent_id, name, type, rel_path, size_bytes, mime_type, extension, sha256, thumb_status, created_at, updated_at
 		FROM nodes
 		WHERE user_id = ? AND parent_id = ? AND is_trashed = 0
-	`, userID, src.ID)
+	`, src.UserID, src.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1028,13 +1140,28 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, src *No
 	rows.Close()
 
 	parentRef := newID
-	for i := range children {
-		if _, err := s.cloneNodeRecursive(ctx, userID, &children[i], &parentRef, newRelPath, committed); err != nil {
+	for _, child := range children {
+		if !strings.HasPrefix(child.RelPath, src.RelPath+"/") {
+			return nil, ErrNodeChanged
+		}
+		if _, err := s.cloneNodeRecursive(ctx, userID, CopySource{Node: child, ReadGuard: source.ReadGuard}, &parentRef, newRelPath, committed, Node{}); err != nil {
 			return nil, err
 		}
 	}
 
 	return s.GetActiveNode(ctx, userID, newID)
+}
+
+func recheckCopyReadGuard(tx *sql.Tx, source CopySource) error {
+	if source.ReadGuard != nil {
+		if err := source.ReadGuard(tx, source.Node.RelPath); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNodeNotFound
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) calcSubtreeBytes(ctx context.Context, userID string, n *Node) (int64, error) {

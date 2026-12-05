@@ -1,6 +1,7 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import { useLanguage } from '../i18n';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { WorkspaceSearchSlot } from '../components/layout/AppShell';
+import { WorkspaceDriveClipboard, WorkspaceSearchSlot } from '../components/layout/AppShell';
 import { useSearchParams } from 'react-router-dom';
 import {
   ArrowDownAZ,
@@ -20,6 +21,8 @@ import {
   Link2,
   List,
   MoreHorizontal,
+  Pencil,
+  UserPlus,
   Search,
   Square,
   Star,
@@ -27,13 +30,16 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { ApiRequestError, nodesApi } from '../api/client';
+import { ApiRequestError, nodesApi, sharedWithMeApi, type SharedCopyItem } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { CollectionEmpty } from '../components/layout/CollectionLayout';
 import { FileVisual } from '../components/drive/FileVisual';
 import { DriveCommandMenu } from '../components/drive/DriveCommandMenu';
+import { SelectionToolbar } from '../components/drive/SelectionToolbar';
 import { ItemInfoDialog } from '../components/drive/ItemInfoDialog';
 import { DriveDialog } from '../components/drive/DriveDialog';
+import { TransferConflictDialog } from '../components/drive/TransferConflictDialog';
+import { useTransferConflicts } from '../components/drive/useTransferConflicts';
 import { ItemActionsDialog } from '../components/drive/ItemActionsDialog';
 import { FolderPickerModal } from '../components/drive/FolderPickerModal';
 import './DrivePage.css';
@@ -46,21 +52,31 @@ import { useToast } from '../contexts/ToastContext';
 import { useUploadActions } from '../contexts/UploadContext';
 import type { DriveNode, DuplicateGroup } from '../types/api';
 import { extractDroppedFiles, extractInputFiles, pickDirectory, type QueuedFileEntry } from '../utils/dropzone';
+import { useDriveItemDrag } from '../components/drive/useDriveItemDrag';
+import { useBoxSelection } from '../components/drive/useBoxSelection';
+import { isSelectionBackground, useItemSelection } from '../components/drive/useItemSelection';
+import type { SelectionMode } from '../utils/itemSelection';
+import { itemActivation, itemSelectionMode, itemSurface } from '../utils/itemActivation';
+import { DRIVE_ITEM_DRAG } from '../utils/driveDrop';
 import { formatBytes, formatShortDate } from '../utils/format';
 
-const CATEGORIES = [
-  { id: '', label: 'Semua' },
-  { id: 'starred', label: 'Favorit' },
-  { id: 'folder', label: 'Folder' },
-  { id: 'image', label: 'Gambar' },
-  { id: 'video', label: 'Video' },
-  { id: 'audio', label: 'Audio' },
-  { id: 'doc', label: 'Dokumen' },
-  { id: 'archive', label: 'Arsip' },
-];
-
 export function DrivePage() {
+  const { t } = useLanguage();
+  const CATEGORIES = [
+    { id: '', label: t('Semua', "All") },
+    { id: 'starred', label: t('Favorit', "Starred") },
+    { id: 'folder', label: 'Folder' },
+    { id: 'image', label: t('Gambar', "Images") },
+    { id: 'video', label: 'Video' },
+    { id: 'audio', label: 'Audio' },
+    { id: 'doc', label: t('Dokumen', "Documents") },
+    { id: 'archive', label: t('Arsip', "Archives") },
+  ];
   const searchSlot = useContext(WorkspaceSearchSlot);
+  const workspaceClipboard = useContext(WorkspaceDriveClipboard);
+  const clipboard = workspaceClipboard?.[0];
+  const setClipboard = workspaceClipboard?.[1];
+  const cutIds = useMemo(() => new Set(clipboard?.mode === 'move' ? clipboard.ids : []), [clipboard]);
   const [searchParams, setSearchParams] = useSearchParams();
   const currentParentId = searchParams.get('folder') || null;
 
@@ -77,9 +93,9 @@ export function DrivePage() {
     localStorage.getItem('dikaricloud_view') === 'grid' ? 'grid' : 'list'
   );
 
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const dragDepthRef = useRef(0);
+  const moveOrCopyInFlight = useRef(false);
 
   // Modals
   const formInFlight = useRef(false);
@@ -98,6 +114,8 @@ export function DrivePage() {
   const [loadingDuplicates, setLoadingDuplicates] = useState(false);
   const [duplicateError, setDuplicateError] = useState('');
   const duplicateScan = useRef<AbortController | null>(null);
+  const [clipboardMenu, setClipboardMenu] = useState<{ anchorRect: DOMRect; ids: string[]; folderId?: string } | null>(null);
+  const { conflicts: transferConflicts, chooseConflict, requestTransfer } = useTransferConflicts();
   const [actionMenu, setActionMenu] = useState<{ node: DriveNode; anchorRect: DOMRect } | null>(null);
   const [trashRequest, setTrashRequest] = useState<{ ids: string[]; label: string; duplicates?: { id: string; keeperId: string; sha256: string }[]; paths?: string[] } | null>(null);
   const [trashing, setTrashing] = useState(false);
@@ -141,7 +159,7 @@ export function DrivePage() {
       });
     } catch (err) {
       if (!controller.signal.aborted) {
-        setDuplicateError(err instanceof ApiRequestError ? err.message : 'Gagal memeriksa duplikat.');
+        setDuplicateError(err instanceof ApiRequestError ? err.message : t('Gagal memeriksa duplikat.', "Could not check for duplicates."));
       }
     } finally {
       if (duplicateScan.current === controller) {
@@ -149,7 +167,7 @@ export function DrivePage() {
         setLoadingDuplicates(false);
       }
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => () => {
     duplicatesOpenRef.current = false;
@@ -166,9 +184,11 @@ export function DrivePage() {
   const { items, setItems, breadcrumbs, loading, error, refresh: fetchNodes, page, totalPages, totalItems, setPage } =
     useNodePage({ parentId: currentParentId, q: debouncedQuery, type: category, sortBy, sortOrder });
 
-  useEffect(() => {
-    setSelectedIds(new Set());
-  }, [currentParentId, debouncedQuery, category, sortBy, sortOrder, page]);
+  const selectionScope = JSON.stringify([currentParentId, debouncedQuery, category, sortBy, sortOrder, page]);
+  const { selectedIds, selectItem, replaceSelection, selectAll, toggleSelectAll, clearSelection, clearOnBackground } =
+    useItemSelection(items, selectionScope);
+  const { box, cancel: cancelBoxSelection, handlers: boxSelectionHandlers } =
+    useBoxSelection(!loading && !error && items.length > 0, selectionScope + viewMode, selectedIds, replaceSelection);
 
   useEffect(() => {
     return onUploadCompleteSubscribe(() => {
@@ -176,14 +196,6 @@ export function DrivePage() {
       void scanDuplicates();
     });
   }, [fetchNodes, onUploadCompleteSubscribe, scanDuplicates]);
-
-  useEffect(() => {
-    const visible = new Set(items.map(item => item.id));
-    setSelectedIds(previous => {
-      const remaining = [...previous].filter(id => visible.has(id));
-      return remaining.length === previous.size ? previous : new Set(remaining);
-    });
-  }, [items]);
 
   const navigateFolder = (folderId: string | null) => {
     setSearchText('');
@@ -201,23 +213,6 @@ export function DrivePage() {
     setViewMode(mode);
   };
 
-  const toggleSelect = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleSelectAll = () => {
-    if (selectedIds.size === items.length) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(items.map((it) => it.id)));
-    }
-  };
-
   const fileItems = useMemo(() => items.filter((it) => it.type === 'FILE'), [items]);
   const previewIdx = useMemo(
     () => (previewNode ? fileItems.findIndex((f) => f.id === previewNode.id) : -1),
@@ -232,17 +227,21 @@ export function DrivePage() {
     }
   };
 
-  // Drag & Drop Handlers
+  // Upload a drop from the desktop or another external file source.
+
   const handleDragEnter = (e: DragEvent) => {
     e.preventDefault();
+    if (e.dataTransfer.types.includes(DRIVE_ITEM_DRAG) || !e.dataTransfer.types.includes('Files')) return;
     dragDepthRef.current += 1;
-    if (e.dataTransfer.types.includes('Files')) {
-      setIsDraggingOver(true);
-    }
+    setIsDraggingOver(true);
   };
 
-  const handleDragLeave = (e: DragEvent) => {
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (e.dataTransfer.types.includes(DRIVE_ITEM_DRAG)) {
+      driveItemDrag.leave(e);
+      return;
+    }
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
       setIsDraggingOver(false);
@@ -255,7 +254,7 @@ export function DrivePage() {
       enqueueFiles(await read, currentParentId);
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        showToast('error', 'Folder gagal dibaca. Periksa izin akses, lalu pilih atau seret folder kembali.');
+        showToast('error', t('Folder gagal dibaca. Periksa izin akses, lalu pilih atau seret folder kembali.', "Could not read the folder. Check access permissions, then select or drop it again."));
       }
     } finally {
       setReadingFolders((n) => n - 1);
@@ -268,10 +267,12 @@ export function DrivePage() {
     else folderInputRef.current?.click();
   };
 
-  const handleDrop = (e: DragEvent) => {
+  const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     dragDepthRef.current = 0;
     setIsDraggingOver(false);
+    if (driveItemDrag.drop(e)) return;
+    if (!e.dataTransfer.types.includes('Files')) return;
     void enqueueDirectory(extractDroppedFiles(e.dataTransfer));
   };
 
@@ -287,10 +288,10 @@ export function DrivePage() {
       await nodesApi.createFolder(currentParentId, name);
       setNewFolderName('');
       setCreateFolderOpen(false);
-      showToast('success', `Folder "${name}" dibuat`);
+      showToast('success', t(`Folder "${name}" dibuat`, `Created folder "${name}"`));
       await fetchNodes();
     } catch (err) {
-      setFormError(err instanceof ApiRequestError ? err.message : 'Gagal membuat folder');
+      setFormError(err instanceof ApiRequestError ? err.message : t('Gagal membuat folder', "Could not create folder"));
     } finally {
       formInFlight.current = false;
       setSavingForm(false);
@@ -308,11 +309,11 @@ export function DrivePage() {
       setCreateFileOpen(false);
       setNewFileName('catatan.md');
       setNewFileContent('');
-      showToast('success', `"${created.name}" berhasil dibuat`);
+      showToast('success', t(`"${created.name}" berhasil dibuat`, `Created "${created.name}"`));
       await refreshUser();
       await fetchNodes();
     } catch (err) {
-      setFormError(err instanceof ApiRequestError ? err.message : 'Gagal membuat file teks');
+      setFormError(err instanceof ApiRequestError ? err.message : t('Gagal membuat file teks', "Could not create text file"));
     } finally {
       formInFlight.current = false;
       setSavingForm(false);
@@ -323,10 +324,10 @@ export function DrivePage() {
     try {
       const updated = await nodesApi.toggleStar(node.id, !node.isStarred);
       setItems((prev) => prev.map((it) => (it.id === node.id ? updated : it)));
-      showToast('success', updated.isStarred ? `"${node.name}" ditambahkan ke Favorit` : `"${node.name}" dihapus dari Favorit`);
+      showToast('success', updated.isStarred ? t(`"${node.name}" ditambahkan ke Favorit`, `Added "${node.name}" to Starred`) : t(`"${node.name}" dihapus dari Favorit`, `Removed "${node.name}" from Starred`));
       if (category === 'starred') fetchNodes();
     } catch {
-      showToast('error', 'Gagal mengubah status favorit');
+      showToast('error', t('Gagal mengubah status favorit', "Could not update starred status"));
     }
   };
 
@@ -347,7 +348,7 @@ export function DrivePage() {
   const requestTrash = (ids: string[]) => {
     if (ids.length === 0) return;
     const node = ids.length === 1 ? items.find(item => item.id === ids[0]) : undefined;
-    setTrashRequest({ ids, label: node ? `“${node.name}”` : `${ids.length} item yang dipilih` });
+    setTrashRequest({ ids, label: node ? `“${node.name}”` : t(`${ids.length} item yang dipilih`, `${ids.length} selected items`) });
   };
 
   const requestDuplicateCleanup = () => {
@@ -359,14 +360,112 @@ export function DrivePage() {
     if (extras.length) setTrashRequest({
       ids: extras.map(file => file.id),
       paths: extras.map(file => file.relPath),
-      label: `${extras.length} salinan ekstra`,
+      label: t(`${extras.length} salinan ekstra`, `${extras.length} extra copies`),
       duplicates: extras.map(({ id, keeperId, sha256 }) => ({ id, keeperId, sha256 })),
     });
   };
 
+  const moveOrCopyItems = useCallback(async (mode: 'move' | 'copy', ids: string[], targetParentId: string | null, sharedItems?: SharedCopyItem[]) => {
+    if (moveOrCopyInFlight.current) throw new Error(t('Operasi file masih berjalan.', 'A file operation is still running.'));
+    moveOrCopyInFlight.current = true;
+    let cancelled = false;
+    const singleName = ids.length === 1
+      ? items.find((it) => it.id === ids[0])?.name
+      : undefined;
+    try {
+      if (!await requestTransfer(options => sharedItems
+        ? sharedWithMeApi.copy(sharedItems, targetParentId, options)
+        : nodesApi[mode](ids, targetParentId, options))) {
+        cancelled = true;
+        return false;
+      }
+      if (mode === 'move') {
+        showToast('success', singleName ? t(`"${singleName}" berhasil dipindahkan`, `Moved "${singleName}"`) : t(`${ids.length} item berhasil dipindahkan`, `Moved ${ids.length} items`));
+      } else {
+        showToast('success', singleName ? t(`"${singleName}" berhasil disalin`, `Copied "${singleName}"`) : t(`${ids.length} item berhasil disalin`, `Copied ${ids.length} items`));
+      }
+      clearSelection();
+      return true;
+    } catch (err) {
+      const fallback = mode === 'copy'
+        ? t('Hasil penyalinan belum dapat dipastikan. Periksa folder tujuan sebelum mencoba lagi.', "Could not confirm the copy. Check the destination folder before retrying.")
+        : t('Operasi gagal', "Operation failed");
+      throw err instanceof ApiRequestError ? err : new Error(fallback);
+    } finally {
+      moveOrCopyInFlight.current = false;
+      if (!cancelled) {
+        fetchNodes();
+        if (mode === 'copy') {
+          void refreshUser();
+          void scanDuplicates();
+        }
+      }
+    }
+  }, [clearSelection, fetchNodes, items, refreshUser, requestTransfer, scanDuplicates, showToast, t]);
+
+  const driveItemDrag = useDriveItemDrag(items, selectedIds, id => selectItem(id, 'single'), selectionScope,
+    moveOrCopyInFlight, (ids, destination) => {
+      void moveOrCopyItems('move', ids, destination).catch(error => {
+        showToast('error', error instanceof Error ? error.message : t('Gagal memindahkan item.', 'Could not move items.'));
+      });
+    });
+  const { dropFolder } = driveItemDrag;
+
+  const pasteItems = useCallback(async (targetParentId = currentParentId) => {
+    if (!clipboard || moveOrCopyInFlight.current) return;
+    if (targetParentId && clipboard.ids.includes(targetParentId)) {
+      showToast('error', t('Folder tidak bisa ditempel ke dalam dirinya sendiri.', 'A folder cannot be pasted into itself.'));
+      return;
+    }
+
+    const ids = clipboard.mode === 'move'
+      ? clipboard.ids.filter(id => !items.some(item => item.id === id && item.parentId === targetParentId))
+      : clipboard.ids;
+    if (ids.length === 0) {
+      showToast('info', t('Item sudah berada di folder ini.', 'The items are already in this folder.'));
+      return;
+    }
+
+    try {
+      const changed = await moveOrCopyItems(clipboard.mode, ids, targetParentId, clipboard.sharedItems);
+      if (changed && clipboard.mode === 'move') setClipboard?.(current => current === clipboard ? null : current);
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : t('Gagal menempel item.', 'Could not paste items.'));
+    }
+  }, [clipboard, currentParentId, items, moveOrCopyItems, setClipboard, showToast, t]);
+
+  const stageClipboard = useCallback((mode: 'move' | 'copy', ids: string[]) => {
+    if (!setClipboard || !ids.length) return;
+    setClipboard({ mode, ids });
+    showToast('info', mode === 'move'
+      ? t(`${ids.length} item dipotong. Buka folder tujuan dan tempel.`, `${ids.length} items cut. Open the destination folder and paste.`)
+      : t(`${ids.length} item siap ditempel.`, `${ids.length} items ready to paste.`));
+  }, [setClipboard, showToast, t]);
+
+  useEffect(() => {
+    setClipboardMenu(null);
+  }, [selectionScope]);
+
+  const handleContextMenu = (event: MouseEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof Element) || !event.currentTarget.contains(target)
+      || target.closest('input, textarea, select, [contenteditable], dialog')) return;
+    const id = target.closest<HTMLElement>('[data-box-select-id]')?.dataset.boxSelectId;
+    if (!id && !isSelectionBackground(event) && !target.closest('[data-drive-empty-folder]')) return;
+    event.preventDefault();
+    let ids: string[] = [];
+    if (id) {
+      ids = selectedIds.has(id) ? [...selectedIds] : [id];
+      if (!selectedIds.has(id)) selectItem(id, 'single');
+    }
+    setActionMenu(null);
+    const folderId = id && items.some(item => item.id === id && item.type === 'FOLDER') ? id : undefined;
+    setClipboardMenu({ anchorRect: new DOMRect(event.clientX, event.clientY, 0, 0), ids, folderId });
+  };
+
   useEffect(() => {
     const anyModalOpen =
-      Boolean(actionMenu) ||
+      Boolean(actionMenu) || Boolean(clipboardMenu) ||
       Boolean(infoNode) ||
       Boolean(trashRequest) ||
       Boolean(previewNode) ||
@@ -378,7 +477,11 @@ export function DrivePage() {
       pickerState.open;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (anyModalOpen || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (e.defaultPrevented || anyModalOpen || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (e.key === 'Escape' && cancelBoxSelection()) {
+        clearSelection();
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -398,9 +501,24 @@ export function DrivePage() {
 
       if (loading || error) return;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      const key = e.key.toLowerCase();
+      const shortcut = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
+      if (shortcut && key === 'v' && clipboard) {
         e.preventDefault();
-        setSelectedIds(new Set(items.map((it) => it.id)));
+        if (!e.repeat) void pasteItems();
+        return;
+      }
+      if (shortcut && (key === 'x' || key === 'c') && selectedIds.size > 0 && setClipboard) {
+        const textSelection = window.getSelection();
+        if (textSelection && !textSelection.isCollapsed) return;
+        e.preventDefault();
+        if (!e.repeat) stageClipboard(key === 'x' ? 'move' : 'copy', [...selectedIds]);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && key === 'a') {
+        e.preventDefault();
+        selectAll();
       } else if (e.key === 'F2' && selectedIds.size === 1) {
         e.preventDefault();
         const id = Array.from(selectedIds)[0];
@@ -414,15 +532,25 @@ export function DrivePage() {
         e.preventDefault();
         requestTrash(Array.from(selectedIds));
       } else if (e.key === 'Escape') {
-        setSelectedIds(new Set());
+        clearSelection();
+        if (clipboard?.mode === 'move') setClipboard?.(null);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    t,
     items,
     selectedIds,
+    clipboard,
+    setClipboard,
+    pasteItems,
+    stageClipboard,
+    clipboardMenu,
+    selectAll,
+    clearSelection,
+    cancelBoxSelection,
     loading,
     error,
     trashRequest,
@@ -447,10 +575,10 @@ export function DrivePage() {
     try {
       await nodesApi.rename(renamingNode.id, nextName);
       setRenamingNode(null);
-      showToast('success', `Nama diubah menjadi "${nextName}"`);
+      showToast('success', t(`Nama diubah menjadi "${nextName}"`, `Renamed to "${nextName}"`));
       await fetchNodes();
     } catch (err) {
-      setFormError(err instanceof ApiRequestError ? err.message : 'Gagal mengganti nama');
+      setFormError(err instanceof ApiRequestError ? err.message : t('Gagal mengganti nama', "Could not rename"));
     } finally {
       formInFlight.current = false;
       setSavingForm(false);
@@ -464,19 +592,19 @@ export function DrivePage() {
     try {
       if (trashRequest.duplicates) {
         const { trashedCount: trashed, skippedCount: skipped } = await nodesApi.trashDuplicates(trashRequest.duplicates);
-        if (skipped) showToast('info', `${trashed} salinan dipindahkan. ${skipped} dilewati karena hasil pemeriksaan berubah.`);
-        else showToast('info', `${trashed} salinan ekstra dipindahkan ke Sampah`);
+        if (skipped) showToast('info', t(`${trashed} salinan dipindahkan. ${skipped} dilewati karena hasil pemeriksaan berubah.`, `${trashed} copies moved to Trash. ${skipped} skipped because the results changed.`));
+        else showToast('info', t(`${trashed} salinan ekstra dipindahkan ke Sampah`, `${trashed} extra copies moved to Trash`));
         return;
       }
       const { trashedCount } = await nodesApi.trash(trashRequest.ids);
       if (trashRequest.ids.length === 1) {
-        showToast('info', `${trashRequest.label} dipindahkan ke Sampah`);
+        showToast('info', t(`${trashRequest.label} dipindahkan ke Sampah`, `Moved ${trashRequest.label} to Trash`));
       } else {
-        showToast('info', `${trashedCount} item dipindahkan ke Sampah`);
+        showToast('info', t(`${trashedCount} item dipindahkan ke Sampah`, `Moved ${trashedCount} items to Trash`));
       }
     } catch (err) {
-      const message = err instanceof ApiRequestError ? err.message : 'Pemindahan ke Sampah belum dapat dipastikan.';
-      showToast('error', `${message} Periksa kembali daftar item.`);
+      const message = err instanceof ApiRequestError ? err.message : t('Pemindahan ke Sampah belum dapat dipastikan.', "Could not confirm the move to Trash.");
+      showToast('error', t(`${message} Periksa kembali daftar item.`, `${message} Check the item list and try again.`));
     } finally {
       // The server may have moved some items even when a batch returns an error.
       fetchNodes();
@@ -487,55 +615,42 @@ export function DrivePage() {
     }
   };
 
-  const handleMoveOrCopyConfirm = async (targetParentId: string | null) => {
-    const singleName = pickerState.ids.length === 1
-      ? items.find((it) => it.id === pickerState.ids[0])?.name
-      : undefined;
-    try {
-      if (pickerState.mode === 'move') {
-        await nodesApi.move(pickerState.ids, targetParentId);
-        showToast('success', singleName ? `"${singleName}" berhasil dipindahkan` : `${pickerState.ids.length} item berhasil dipindahkan`);
-      } else {
-        await nodesApi.copy(pickerState.ids, targetParentId);
-        showToast('success', singleName ? `"${singleName}" berhasil disalin` : `${pickerState.ids.length} item berhasil disalin`);
-      }
-      setSelectedIds(new Set());
-    } catch (err) {
-      const fallback = pickerState.mode === 'copy'
-        ? 'Hasil penyalinan belum dapat dipastikan. Periksa folder tujuan sebelum mencoba lagi.'
-        : 'Operasi gagal';
-      throw err instanceof ApiRequestError ? err : new Error(fallback);
-    } finally {
-      fetchNodes();
-      if (pickerState.mode === 'copy') {
-        void refreshUser();
-        void scanDuplicates();
-      }
-    }
+  const openRename = (node: DriveNode) => {
+    setFormError('');
+    setRenameValue(node.name);
+    setRenamingNode(node);
   };
 
   return (
     <div
+      onPointerDownCapture={driveItemDrag.onPointerDownCapture}
+      onDragStartCapture={driveItemDrag.onDragStartCapture}
+      onDragEnd={driveItemDrag.onDragEnd}
       onDragEnter={handleDragEnter}
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={driveItemDrag.onDragOver}
       onDragLeave={handleDragLeave}
       onDrop={(e) => void handleDrop(e)}
+      {...boxSelectionHandlers}
+      onClick={clearOnBackground}
+      onContextMenu={handleContextMenu}
       className="workspace-page drive-workspace relative"
     >
+      {box && <div className="drive-selection-box" style={box} aria-hidden="true" />}
+
       {/* Drag & Drop Full Overlay */}
       {isDraggingOver && (
         <div className="fixed inset-3 z-40 rounded-2xl border-2 border-dashed border-sky-500 bg-sky-50/95 dark:bg-sky-950/95 flex flex-col items-center justify-center pointer-events-none">
           <Upload className="w-12 h-12 text-sky-600 dark:text-sky-400 mb-2" />
           <p className="text-base font-semibold text-sky-900 dark:text-sky-100">
-            Lepaskan file atau folder di sini untuk mengunggah
+            {t("Lepaskan file atau folder di sini untuk mengunggah", "Drop files or folders here to upload")}
           </p>
           <p className="text-xs text-sky-700 dark:text-sky-300 mt-1">
-            Struktur folder dan subfolder akan dipertahankan.
+            {t("Struktur folder dan subfolder akan dipertahankan.", "Your folder structure will be preserved.")}
           </p>
         </div>
       )}
 
-      {readingFolders > 0 && <p role="status" className="text-sm text-[var(--muted)]">Membaca isi folder…</p>}
+      {readingFolders > 0 && <p role="status" className="text-sm text-[var(--muted)]">{t("Membaca isi folder…", "Reading folder contents…")}</p>}
 
       {/* Hidden File & Folder Inputs */}
       <input
@@ -558,7 +673,7 @@ export function DrivePage() {
         onChange={(e) => {
           const list = extractInputFiles(e.target.files);
           if (list.length > 0) enqueueFiles(list, currentParentId);
-          else showToast('info', 'Folder tidak berisi file. Seret folder kosong ke Drive untuk mengunggahnya.');
+          else showToast('info', t('Folder tidak berisi file. Seret folder kosong ke Drive untuk mengunggahnya.', "This folder contains no files. Drop an empty folder into Drive to upload it."));
           e.target.value = '';
         }}
       />
@@ -566,32 +681,31 @@ export function DrivePage() {
       <header className="drive-heading">
         <div className="min-w-0">
           {currentParentId && (
-            <nav aria-label="Lokasi folder" className="drive-path">
-              <button type="button" onClick={() => navigateFolder(null)}>Drive Saya</button>
+            <nav aria-label={t("Lokasi folder", "Folder location")} className="drive-path">
+              <button type="button" data-drive-drop-folder="" data-drive-drop-active={dropFolder === ''} onClick={() => navigateFolder(null)}>{t("Drive Saya", "My Drive")}</button>
               {breadcrumbs.slice(0, -1).map((crumb) => (
                 <span key={crumb.id}>
                   <ChevronRight aria-hidden="true" size={13} />
-                  <button type="button" title={crumb.name} onClick={() => navigateFolder(crumb.id)}>{crumb.name}</button>
+                  <button type="button" title={crumb.name} data-drive-drop-folder={crumb.id} data-drive-drop-active={dropFolder === crumb.id} onClick={() => navigateFolder(crumb.id)}>{crumb.name}</button>
                 </span>
               ))}
-              <ChevronRight aria-hidden="true" size={13} />
             </nav>
           )}
-          <h1 className="page-title">{currentParentId ? breadcrumbs.at(-1)?.name || 'Folder' : 'Drive Saya'}</h1>
+          <h1 className="page-title">{currentParentId ? breadcrumbs.at(-1)?.name || 'Folder' : t('Drive Saya', "My Drive")}</h1>
         </div>
         <div className="drive-actions">
-          <DriveCommandMenu label="Baru" icon={<Plus size={16} />}>
-            <button type="button" onClick={() => { setFormError(''); setCreateFolderOpen(true); }}><FolderPlus size={16} /> Folder baru</button>
-            <button type="button" onClick={() => { setFormError(''); setCreateFileOpen(true); }}><FilePlus2 size={16} /> File teks</button>
+          <DriveCommandMenu label={t("Baru", "New")} icon={<Plus size={16} />}>
+            <button type="button" onClick={() => { setFormError(''); setCreateFolderOpen(true); }}><FolderPlus size={16} />{t(" Folder baru", " New folder")}</button>
+            <button type="button" onClick={() => { setFormError(''); setCreateFileOpen(true); }}><FilePlus2 size={16} />{t(" File teks", " Text file")}</button>
           </DriveCommandMenu>
-          <DriveCommandMenu label="Unggah" icon={<Upload size={16} />} primary>
-            <button type="button" onClick={() => fileInputRef.current?.click()}><Upload size={16} />Unggah file</button>
-            <button type="button" onClick={chooseFolder}><FolderUp size={16} />Unggah folder</button>
+          <DriveCommandMenu label={t("Unggah", "Upload")} icon={<Upload size={16} />} primary>
+            <button type="button" onClick={() => fileInputRef.current?.click()}><Upload size={16} />{t("Unggah file", "Upload files")}</button>
+            <button type="button" onClick={chooseFolder}><FolderUp size={16} />{t("Unggah folder", "Upload folder")}</button>
           </DriveCommandMenu>
         </div>
       </header>
 
-      <section className="drive-tools" aria-label="Telusuri Drive">
+      <section className="drive-tools" aria-label={t("Telusuri Drive", "Browse Drive")}>
         <div className="drive-tool-row">
           {searchSlot && createPortal(
             <div className="drive-search">
@@ -601,8 +715,8 @@ export function DrivePage() {
                 type="search"
                 value={searchText}
                 onChange={e => setSearchText(e.target.value)}
-                placeholder="Cari file atau folder di Dikaricloud…"
-                aria-label="Cari file atau folder"
+                placeholder={t("Cari file atau folder di Dikaricloud…", "Search files or folders in Dikaricloud…")}
+                aria-label={t("Cari file atau folder", "Search files or folders")}
               />
               {searchText ? (
                 <button
@@ -611,7 +725,7 @@ export function DrivePage() {
                     setSearchText('');
                     searchInputRef.current?.focus();
                   }}
-                  aria-label="Hapus pencarian"
+                  aria-label={t("Hapus pencarian", "Clear search")}
                   className="text-[var(--muted)] hover:text-[var(--ink)]"
                 >
                   <X size={15} />
@@ -626,23 +740,23 @@ export function DrivePage() {
               )}
             </div>, searchSlot
           )}
-          <div className="drive-order" aria-label="Pengaturan tampilan">
+          <div className="drive-order" aria-label={t("Pengaturan tampilan", "View settings")}>
           <div className="flex items-center gap-1.5">
             <select
-              aria-label="Urutkan berdasarkan"
+              aria-label={t("Urutkan berdasarkan", "Sort by")}
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
               className="h-9 rounded-lg border border-[var(--rule)] bg-[var(--surface)] px-2.5 text-xs font-medium"
             >
-              <option value="name">Nama</option>
-              <option value="updatedAt">Terakhir diubah</option>
-              <option value="size">Ukuran</option>
+              <option value="name">{t("Nama", "Name")}</option>
+              <option value="updatedAt">{t("Terakhir diubah", "Last modified")}</option>
+              <option value="size">{t("Ukuran", "Size")}</option>
             </select>
             <button
               type="button"
               onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}
-              aria-label="Balik urutan"
-              title={sortOrder === 'asc' ? 'Urutan naik' : 'Urutan turun'}
+              aria-label={t("Balik urutan", "Reverse order")}
+              title={sortOrder === 'asc' ? t('Urutan naik', "Ascending") : t('Urutan turun', "Descending")}
               className="grid size-9 place-items-center rounded-lg border border-[var(--rule)] bg-[var(--surface)] hover:bg-[var(--bg-subtle)]"
             >
               {sortOrder === 'asc' ? <ArrowDownAZ className="w-4 h-4" /> : <ArrowUpAZ className="w-4 h-4" />}
@@ -653,7 +767,7 @@ export function DrivePage() {
             <button
               type="button"
               onClick={() => toggleViewMode('grid')}
-              aria-label="Tampilan kisi"
+              aria-label={t("Tampilan kisi", "Grid view")}
               aria-pressed={viewMode === 'grid'}
               className={`inline-grid size-8 place-items-center rounded-md ${
                 viewMode === 'grid'
@@ -666,7 +780,7 @@ export function DrivePage() {
             <button
               type="button"
               onClick={() => toggleViewMode('list')}
-              aria-label="Tampilan daftar"
+              aria-label={t("Tampilan daftar", "List view")}
               aria-pressed={viewMode === 'list'}
               className={`inline-grid size-8 place-items-center rounded-md ${
                 viewMode === 'list'
@@ -680,7 +794,7 @@ export function DrivePage() {
           </div>
         </div>
         <div className="drive-filter-row">
-          <div className="drive-filters" role="group" aria-label="Filter jenis file">
+          <div className="drive-filters" role="group" aria-label={t("Filter jenis file", "File type filters")}>
             {CATEGORIES.map(c => (
               <button key={c.id} type="button" onClick={() => setCategory(c.id)} aria-pressed={category === c.id}>{c.label}</button>
             ))}
@@ -688,83 +802,71 @@ export function DrivePage() {
         </div>
       </section>
 
-      <div className="drive-inventory">
-        <span aria-live="polite">{loading ? 'Memuat item…' : error ? 'Daftar item' : totalItems.toLocaleString('id-ID') + (debouncedQuery || category ? ' hasil' : ' item')}</span>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <label className="inline-flex min-h-10 cursor-pointer items-center gap-2">
-            <input type="checkbox" checked={thumbnails} className="size-4 accent-[var(--accent-text)]"
-              onChange={event => {
-                setThumbnails(event.target.checked);
-                localStorage.setItem('dikaricloud_thumbnails', event.target.checked ? 'on' : 'off');
-              }} />
-            Tampilkan thumbnail
-          </label>
-          <button
-            type="button"
-            onClick={openDuplicatesModal}
-            className="min-h-8 px-2.5 rounded-lg border border-[var(--rule)] bg-[var(--paper)] hover:border-[var(--border-strong)] text-xs font-medium text-[var(--ink)] flex items-center gap-2 transition-colors"
-          >
-            <Layers size={14} className="text-[var(--accent)] shrink-0" />
-            <span>Periksa duplikat</span>
-          </button>
+      <div className="selection-slot">
+        <div className="drive-inventory" inert={selectedIds.size > 0 && !loading && !error}>
+          <span aria-live="polite">{loading ? t('Memuat item…', "Loading items…") : error ? t('Daftar item', "Item list") : totalItems.toLocaleString(t('id-ID', 'en-US')) + (debouncedQuery || category ? t(' hasil', " results") : ' item')}</span>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <label className="inline-flex min-h-10 cursor-pointer items-center gap-2">
+              <input type="checkbox" checked={thumbnails} className="size-4 accent-[var(--accent-text)]"
+                onChange={event => {
+                  setThumbnails(event.target.checked);
+                  localStorage.setItem('dikaricloud_thumbnails', event.target.checked ? 'on' : 'off');
+                }} />
+              {t("Tampilkan thumbnail", "Show thumbnails")}
+            </label>
+            <button
+              type="button"
+              onClick={openDuplicatesModal}
+              className="min-h-8 px-2.5 rounded-lg border border-[var(--rule)] bg-[var(--paper)] hover:border-[var(--border-strong)] text-xs font-medium text-[var(--ink)] flex items-center gap-2 transition-colors"
+            >
+              <Layers size={14} className="text-[var(--accent)] shrink-0" />
+              <span>{t("Periksa duplikat", "Check for duplicates")}</span>
+            </button>
+          </div>
         </div>
+
+        {/* Batch Multi-Select Toolbar */}
+        {!loading && !error && items.length > 0 && (
+          <div inert={selectedIds.size === 0}>
+            <SelectionToolbar count={selectedIds.size} onClear={clearSelection}
+              selectAll={<button type="button" className="selection-clear" onClick={toggleSelectAll}
+                aria-label={t("Pilih atau batalkan semua item di halaman ini", "Select or deselect all items on this page")}
+                title={t("Pilih atau batalkan semua item di halaman ini", "Select or deselect all items on this page")}
+                aria-pressed={selectedIds.size === items.length}>
+                {selectedIds.size === items.length ? <CheckSquare aria-hidden className="size-4" /> : <Square aria-hidden className="size-4" />}
+              </button>}>
+              <a
+                href={nodesApi.archiveUrl(Array.from(selectedIds))}
+                onClick={() => showToast('info', t(`Mengunduh ${selectedIds.size} item sebagai ZIP…`, `Downloading ${selectedIds.size} items as a ZIP…`))}
+                className="selection-action"
+              >
+                <Download className="w-3.5 h-3.5" />{t(" Unduh ZIP", " Download ZIP")}
+              </a>
+              <button
+                type="button"
+                onClick={() => setPickerState({ open: true, mode: 'move', ids: Array.from(selectedIds) })}
+                className="selection-action"
+              >
+                <FolderInput className="w-3.5 h-3.5" />{t(" Pindahkan", " Move")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPickerState({ open: true, mode: 'copy', ids: Array.from(selectedIds) })}
+                className="selection-action"
+              >
+                <Copy className="w-3.5 h-3.5" />{t(" Salin", " Copy")}
+              </button>
+              <button
+                type="button"
+                onClick={() => requestTrash(Array.from(selectedIds))}
+                className="selection-action selection-danger"
+              >
+                <Trash2 className="w-3.5 h-3.5" />{t(" Ke Sampah", " Move to Trash")}
+              </button>
+            </SelectionToolbar>
+          </div>
+        )}
       </div>
-
-      {/* Batch Multi-Select Toolbar */}
-      {!loading && !error && selectedIds.size > 0 && (
-        <div className="drive-selection flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-[var(--accent-wash)] border border-[var(--accent-border)] text-xs">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={toggleSelectAll}
-              title="Pilih atau batalkan semua item di halaman ini"
-              aria-pressed={selectedIds.size === items.length}
-              className="inline-flex items-center gap-1.5 font-semibold text-[var(--accent-text)]"
-            >
-              <CheckSquare className="w-4 h-4" />
-              <span>{selectedIds.size} dipilih</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedIds(new Set())}
-              className="text-[var(--accent-text)] hover:underline"
-            >
-              Batalkan pilihan
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <a
-              href={nodesApi.archiveUrl(Array.from(selectedIds))}
-              onClick={() => showToast('info', `Mengunduh ${selectedIds.size} item sebagai ZIP…`)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--rule)] font-medium hover:border-[var(--border-strong)]"
-            >
-              <Download className="w-3.5 h-3.5" /> Unduh ZIP
-            </a>
-            <button
-              type="button"
-              onClick={() => setPickerState({ open: true, mode: 'move', ids: Array.from(selectedIds) })}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--rule)] font-medium hover:border-[var(--border-strong)]"
-            >
-              <FolderInput className="w-3.5 h-3.5" /> Pindahkan
-            </button>
-            <button
-              type="button"
-              onClick={() => setPickerState({ open: true, mode: 'copy', ids: Array.from(selectedIds) })}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--rule)] font-medium hover:border-[var(--border-strong)]"
-            >
-              <Copy className="w-3.5 h-3.5" /> Salin
-            </button>
-            <button
-              type="button"
-              onClick={() => requestTrash(Array.from(selectedIds))}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] dark:bg-rose-700 dark:hover:bg-rose-600 text-white font-medium"
-            >
-              <Trash2 className="w-3.5 h-3.5" /> Ke Sampah
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Main Content States */}
       {loading ? (
@@ -781,14 +883,14 @@ export function DrivePage() {
             onClick={() => void fetchNodes()}
             className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-medium"
           >
-            Coba lagi
+            {t("Coba lagi", "Try again")}
           </button>
         </div>
       ) : items.length === 0 ? (
-        <div className="border-y border-[var(--rule)]">
+        <div className="border-y border-[var(--rule)]" data-drive-empty-folder>
           <CollectionEmpty
             icon={debouncedQuery || category ? <Search className="size-6" /> : <Upload className="size-6" />}
-            title={debouncedQuery || category ? 'Tidak ada item yang cocok' : 'Folder ini masih kosong'}
+            title={debouncedQuery || category ? t('Tidak ada item yang cocok', "No matching items") : t('Folder ini masih kosong', "This folder is empty")}
             action={debouncedQuery || category ? (
               <button
                 type="button"
@@ -799,21 +901,29 @@ export function DrivePage() {
                   setCategory('');
                 }}
               >
-                Tampilkan semua item
+                {t("Tampilkan semua item", "Show all items")}
               </button>
             ) : undefined}
           >
-            {debouncedQuery || category ? 'Coba kata kunci atau kategori lain.' : 'Tarik file atau folder ke sini untuk mengunggahnya.'}
+            {debouncedQuery || category ? t('Coba kata kunci atau kategori lain.', "Try a different search term or category.") : t('Tarik file atau folder ke sini untuk mengunggahnya.', "Drag files or folders here to upload them.")}
           </CollectionEmpty>
         </div>
       ) : viewMode === 'grid' ? (
         /* GRID VIEW */
-        <div className="drive-grid">
+        <div className="drive-grid" data-selection-background>
           {items.map((node) => {
             const isSelected = selectedIds.has(node.id);
+            const select = (mode: SelectionMode) => selectItem(node.id, mode);
+            const open = () => openItem(node);
             return (
               <div
                 key={node.id}
+                draggable
+                data-box-select-id={node.id}
+                data-drive-cut={cutIds.has(node.id)}
+                data-drive-drop-folder={node.type === 'FOLDER' ? node.id : undefined}
+                data-drive-drop-active={dropFolder === node.id}
+                {...itemSurface(select, open)}
                 className={`drive-tile group relative flex flex-col rounded-xl border overflow-hidden transition ${
                   isSelected
                     ? 'border-[var(--accent)] bg-[var(--bg-selected)]'
@@ -825,9 +935,9 @@ export function DrivePage() {
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    toggleSelect(node.id);
+                    select(itemSelectionMode(e, 'toggle'));
                   }}
-                  aria-label={`Pilih ${node.name}`}
+                  aria-label={t(`Pilih ${node.name}`, `Select ${node.name}`)}
                   aria-pressed={isSelected}
                   className={`absolute top-1.5 left-1.5 z-10 grid size-7 place-items-center rounded-md bg-[var(--surface)]/90 transition ${
                     isSelected ? 'text-[var(--accent-text)]' : 'drive-tile-checkbox text-[var(--muted)] hover:text-[var(--ink)]'
@@ -838,7 +948,7 @@ export function DrivePage() {
 
                 {node.isShared && (
                   <span
-                    title="Memiliki tautan berbagi aktif"
+                    title={t("Memiliki tautan berbagi aktif", "Has an active sharing link")}
                     className="absolute top-2 right-2 z-10 p-1 rounded-md bg-[var(--accent)] text-white shadow-xs"
                   >
                     <Link2 className="w-3 h-3" />
@@ -848,9 +958,11 @@ export function DrivePage() {
                 {/* Visual Thumbnail or Icon Area */}
                 <button
                   type="button"
-                  onClick={() => openItem(node)}
-                  aria-label={`Buka ${node.name}`}
-                  className="drive-thumbnail h-28 w-full flex items-center justify-center overflow-hidden bg-[var(--paper)] border-b border-[var(--rule)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+                  draggable
+                  data-drive-drag-handle
+                  {...itemActivation(select, open)}
+                  aria-label={t(`Buka ${node.name}`, `Open ${node.name}`)}
+                  className="drive-thumbnail h-28 w-full flex items-center justify-center overflow-hidden bg-[var(--paper)] border-b border-[var(--rule)]"
                 >
                   <FileVisual node={node} thumbnails={thumbnails} large />
                 </button>
@@ -859,8 +971,10 @@ export function DrivePage() {
                 <div className="p-3 flex flex-col gap-1.5">
                   <button
                     type="button"
-                    onClick={() => openItem(node)}
-                    className="text-left text-sm font-semibold truncate hover:text-[var(--accent-text)]"
+                    draggable
+                    data-drive-drag-handle
+                    {...itemActivation(select, open)}
+                    className="text-left text-sm font-semibold truncate"
                     title={node.name}
                   >
                     {node.name}
@@ -874,8 +988,8 @@ export function DrivePage() {
                     <button
                       type="button"
                       onClick={() => void handleToggleStar(node)}
-                      title={node.isStarred ? 'Hapus dari favorit' : 'Tandai favorit'}
-                      aria-label={`Favorit ${node.name}`}
+                      title={node.isStarred ? t('Hapus dari favorit', "Remove from Starred") : t('Tandai favorit', "Add to Starred")}
+                      aria-label={t(`Favorit ${node.name}`, `Starred status for ${node.name}`)}
                       aria-pressed={node.isStarred}
                       className={`inline-grid size-8 place-items-center rounded-md hover:bg-[var(--bg-subtle)] ${
                         node.isStarred ? 'text-[var(--warning)]' : 'text-[var(--muted)] hover:text-[var(--warning)]'
@@ -885,9 +999,9 @@ export function DrivePage() {
                     </button>
                     <a
                       href={nodesApi.downloadUrl(node.id)}
-                      onClick={() => showToast('info', `Mengunduh "${node.name}"…`)}
-                      title="Unduh"
-                      aria-label={`Unduh ${node.name}`}
+                      onClick={() => showToast('info', t(`Mengunduh "${node.name}"…`, `Downloading "${node.name}"…`))}
+                      title={t("Unduh", "Download")}
+                      aria-label={t(`Unduh ${node.name}`, `Download ${node.name}`)}
                       className="inline-grid size-8 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]"
                     >
                       <Download className="size-4" />
@@ -898,10 +1012,10 @@ export function DrivePage() {
                         const rect = e.currentTarget.getBoundingClientRect();
                         setActionMenu((prev) => (prev?.node.id === node.id ? null : { node, anchorRect: rect }));
                       }}
-                      aria-label={`Tindakan untuk ${node.name}`}
+                      aria-label={t(`Tindakan untuk ${node.name}`, `Actions for ${node.name}`)}
                       aria-haspopup="menu"
                       aria-expanded={actionMenu?.node.id === node.id}
-                      title="Tindakan lainnya"
+                      title={t("Tindakan lainnya", "More actions")}
                       className="inline-grid size-8 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]"
                     >
                       <MoreHorizontal className="size-4" />
@@ -914,12 +1028,12 @@ export function DrivePage() {
         </div>
       ) : (
         /* LIST VIEW */
-        <div className="drive-catalog overflow-x-auto">
-          <table className="w-full table-fixed text-left text-xs">
+        <div className="drive-catalog file-catalog overflow-x-auto" data-selection-background>
+          <table className="data-table drive-file-table w-full table-fixed text-left text-xs">
             <thead className="border-b border-[var(--rule)] text-[var(--muted)] bg-[var(--paper)]">
               <tr>
-                <th className="w-10 ps-0 pe-1 py-2">
-                  <button type="button" onClick={toggleSelectAll} aria-label="Pilih semua di halaman ini" aria-pressed={selectedIds.size === items.length}>
+                <th scope="col" className="w-10 ps-0 pe-1 py-2">
+                  <button type="button" onClick={toggleSelectAll} aria-label={t("Pilih semua di halaman ini", "Select all on this page")} aria-pressed={selectedIds.size === items.length}>
                     {selectedIds.size === items.length && items.length > 0 ? (
                       <CheckSquare className="w-4 h-4 text-[var(--accent-text)]" />
                     ) : (
@@ -927,18 +1041,26 @@ export function DrivePage() {
                     )}
                   </button>
                 </th>
-                <th className="ps-0 pe-2 py-2.5 font-semibold">Nama</th>
-                <th className="w-24 px-3 py-2.5 font-semibold hidden sm:table-cell">Ukuran</th>
-                <th className="w-32 px-3 py-2.5 font-semibold hidden md:table-cell">Diubah</th>
-                <th className="w-20 py-2.5 pe-1 font-semibold text-right">Aksi</th>
+                <th scope="col" className="drive-name-cell py-2.5 font-semibold"><span className="table-name-label">{t("Nama", "Name")}</span></th>
+                <th scope="col" className="table-metric drive-size-cell py-2.5 font-semibold hidden sm:table-cell">{t("Ukuran", "Size")}</th>
+                <th scope="col" className="drive-modified-cell py-2.5 font-semibold hidden md:table-cell">{t("Diubah", "Modified")}</th>
+                <th scope="col" className="table-action-cell py-2.5 font-semibold">{t("Aksi", "Actions")}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--rule)]">
               {items.map((node) => {
                 const isSelected = selectedIds.has(node.id);
+                const select = (mode: SelectionMode) => selectItem(node.id, mode);
+                const open = () => openItem(node);
                 return (
                   <tr
                     key={node.id}
+                    draggable
+                    data-box-select-id={node.id}
+                    data-drive-cut={cutIds.has(node.id)}
+                    data-drive-drop-folder={node.type === 'FOLDER' ? node.id : undefined}
+                    data-drive-drop-active={dropFolder === node.id}
+                    {...itemSurface(select, open)}
                     className={`transition-colors ${
                       isSelected ? 'bg-[var(--bg-selected)]' : 'hover:bg-[var(--paper)]'
                     }`}
@@ -946,8 +1068,8 @@ export function DrivePage() {
                     <td>
                       <button
                         type="button"
-                        onClick={() => toggleSelect(node.id)}
-                        aria-label={`Pilih ${node.name}`}
+                        onClick={(e) => select(itemSelectionMode(e, 'toggle'))}
+                        aria-label={t(`Pilih ${node.name}`, `Select ${node.name}`)}
                         aria-pressed={isSelected}
                       >
                         {isSelected ? (
@@ -957,37 +1079,56 @@ export function DrivePage() {
                         )}
                       </button>
                     </td>
-                    <td className="py-1 ps-0 pe-2">
+                    <td className="drive-name-cell py-1">
                       <button
                         type="button"
-                        onClick={() => openItem(node)}
-                        title={node.name} className="drive-row-name flex items-center gap-2.5 w-full text-left group"
+                        draggable
+                        data-drive-drag-handle
+                        {...itemActivation(select, open)}
+                        title={node.name} className="drive-row-name table-name-content flex items-center gap-2.5 w-full text-left"
                       >
-                        <FileVisual node={node} thumbnails={thumbnails} />
+                        <span className="table-name-icon"><FileVisual node={node} thumbnails={thumbnails} /></span>
                         <span className="min-w-0">
-                          <span className="block truncate text-sm font-semibold group-hover:text-[var(--accent-text)]">{node.name}</span>
-                          <span className="mt-0.5 block text-xs text-[var(--muted)] sm:hidden">{node.type === 'FOLDER' ? 'Folder' : formatBytes(node.sizeBytes)}</span>
+                          <span className="block truncate text-sm font-semibold">{node.name}</span>
+                          <span className="file-row-meta block md:hidden">
+                            <span className="sm:hidden">{node.type === 'FOLDER' ? 'Folder' : formatBytes(node.sizeBytes)} · </span>{formatShortDate(node.updatedAt)}
+                          </span>
                         </span>
                         {node.isShared && (
-                          <Link2 size={14} aria-label="Dibagikan" className="shrink-0 text-[var(--accent-text)]" />
+                          <Link2 size={14} aria-label={t("Dibagikan", "Shared")} className="shrink-0 text-[var(--accent-text)]" />
                         )}
                       </button>
                     </td>
-                    <td className="px-3 py-2.5 text-[var(--muted)] hidden sm:table-cell whitespace-nowrap">
+                    <td className="table-metric drive-size-cell py-2.5 text-[var(--muted)] hidden sm:table-cell whitespace-nowrap">
                       {node.type === 'FOLDER' ? '—' : formatBytes(node.sizeBytes)}
                     </td>
-                    <td className="px-3 py-2.5 text-[var(--muted)] hidden md:table-cell whitespace-nowrap">
+                    <td className="drive-modified-cell py-2.5 text-[var(--muted)] hidden md:table-cell whitespace-nowrap">
                       {formatShortDate(node.updatedAt)}
                     </td>
-                    <td className="py-1 pe-1 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
+                    <td className="table-action-cell py-1 whitespace-nowrap">
+                      <div className="drive-row-actions">
+                        <button type="button" className="drive-quick-extra drive-reveal-action drive-row-action"
+                          onClick={() => setSharingNode(node)} title={t("Bagikan", "Share")}
+                          aria-label={t(`Bagikan ${node.name}`, `Share ${node.name}`)}>
+                          <UserPlus aria-hidden className="size-4" />
+                        </button>
+                        <a className="drive-quick-extra drive-reveal-action drive-row-action" href={nodesApi.downloadUrl(node.id)}
+                          title={t("Unduh", "Download")} aria-label={t(`Unduh ${node.name}`, `Download ${node.name}`)}
+                          onClick={() => showToast('info', t(`Mengunduh “${node.name}”…`, `Downloading “${node.name}”…`))}>
+                          <Download aria-hidden className="size-4" />
+                        </a>
+                        <button type="button" className="drive-quick-extra drive-reveal-action drive-row-action"
+                          onClick={() => openRename(node)} title={t("Ganti nama", "Rename")}
+                          aria-label={t(`Ganti nama ${node.name}`, `Rename ${node.name}`)}>
+                          <Pencil aria-hidden className="size-4" />
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleToggleStar(node)}
-                          title={node.isStarred ? 'Hapus dari favorit' : 'Tandai favorit'}
-                          aria-label={`Favorit ${node.name}`}
+                          title={node.isStarred ? t('Hapus dari favorit', "Remove from Starred") : t('Tandai favorit', "Add to Starred")}
+                          aria-label={t(`Favorit ${node.name}`, `Starred status for ${node.name}`)}
                           aria-pressed={node.isStarred}
-                          className={`inline-grid size-8 place-items-center rounded-md hover:bg-[var(--bg-subtle)] ${
+                          className={`drive-row-action drive-reveal-action ${
                             node.isStarred ? 'text-[var(--warning)]' : 'text-[var(--muted)] hover:text-[var(--warning)]'
                           }`}
                         >
@@ -999,11 +1140,11 @@ export function DrivePage() {
                             const rect = e.currentTarget.getBoundingClientRect();
                             setActionMenu((prev) => (prev?.node.id === node.id ? null : { node, anchorRect: rect }));
                           }}
-                          title="Tindakan lainnya"
-                          aria-label={`Tindakan untuk ${node.name}`}
+                          title={t("Tindakan lainnya", "More actions")}
+                          aria-label={t(`Tindakan untuk ${node.name}`, `Actions for ${node.name}`)}
                           aria-haspopup="menu"
                           aria-expanded={actionMenu?.node.id === node.id}
-                          className="inline-grid size-8 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]"
+                          className="drive-row-action"
                         >
                           <MoreHorizontal className="size-4" />
                         </button>
@@ -1026,16 +1167,16 @@ export function DrivePage() {
             onSubmit={(e) => void handleCreateFolder(e)}
             className="p-5 space-y-4"
           >
-            <h2 id="create-folder-title" className="text-base font-semibold">Buat folder baru</h2>
+            <h2 id="create-folder-title" className="text-base font-semibold">{t("Buat folder baru", "Create a new folder")}</h2>
             <input
               type="text"
               disabled={savingForm}
               required
               autoFocus
-              aria-label="Nama folder"
+              aria-label={t("Nama folder", "Folder name")}
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder="Nama folder"
+              placeholder={t("Nama folder", "Folder name")}
               className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
             />
             {formError && <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">{formError}</p>}
@@ -1046,14 +1187,14 @@ export function DrivePage() {
                 onClick={() => setCreateFolderOpen(false)}
                 className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
               >
-                Batal
+                {t("Batal", "Cancel")}
               </button>
               <button
                 type="submit"
                 disabled={savingForm || !newFolderName.trim()}
                 className="disabled:opacity-50 px-4 py-1.5 rounded-lg action-primary text-xs font-medium"
               >
-                Buat folder
+                {t("Buat folder", "Create folder")}
               </button>
             </div>
           </form>
@@ -1067,13 +1208,13 @@ export function DrivePage() {
             onSubmit={(e) => void handleRenameSubmit(e)}
             className="p-5 space-y-4"
           >
-            <h2 id="rename-title" className="text-base font-semibold">Ganti nama</h2>
+            <h2 id="rename-title" className="text-base font-semibold">{t("Ganti nama", "Rename")}</h2>
             <input
               type="text"
               disabled={savingForm}
               required
               autoFocus
-              aria-label="Nama baru"
+              aria-label={t("Nama baru", "New name")}
               value={renameValue}
               onChange={(e) => setRenameValue(e.target.value)}
               className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 text-sm"
@@ -1086,14 +1227,14 @@ export function DrivePage() {
                 onClick={() => setRenamingNode(null)}
                 className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
               >
-                Batal
+                {t("Batal", "Cancel")}
               </button>
               <button
                 type="submit"
                 disabled={savingForm || !renameValue.trim()}
                 className="disabled:opacity-50 px-4 py-1.5 rounded-lg action-primary text-xs font-medium"
               >
-                Simpan
+                {t("Simpan", "Save")}
               </button>
             </div>
           </form>
@@ -1104,7 +1245,7 @@ export function DrivePage() {
         mode={pickerState.mode}
         excludedIds={new Set(pickerState.ids)}
         onClose={() => setPickerState((s) => ({ ...s, open: false }))}
-        onConfirm={handleMoveOrCopyConfirm}
+        onConfirm={target => moveOrCopyItems(pickerState.mode, pickerState.ids, target)}
       />}
 
       <ShareModal
@@ -1120,9 +1261,9 @@ export function DrivePage() {
             onSubmit={(e) => void handleCreateFile(e)}
             className="p-5 space-y-4"
           >
-            <h2 id="create-file-title" className="text-base font-semibold">Buat file teks / Markdown</h2>
+            <h2 id="create-file-title" className="text-base font-semibold">{t("Buat file teks / Markdown", "Create a text or Markdown file")}</h2>
             <div>
-              <label htmlFor="new-file-name" className="block text-xs font-medium mb-1">Nama file</label>
+              <label htmlFor="new-file-name" className="block text-xs font-medium mb-1">{t("Nama file", "File name")}</label>
               <input
                 type="text"
                 disabled={savingForm}
@@ -1136,14 +1277,14 @@ export function DrivePage() {
               />
             </div>
             <div>
-              <label htmlFor="new-file-content" className="block text-xs font-medium mb-1">Isi awal (opsional)</label>
+              <label htmlFor="new-file-content" className="block text-xs font-medium mb-1">{t("Isi awal (opsional)", "# New note…")}</label>
               <textarea
                 rows={7}
                 disabled={savingForm}
                 id="new-file-content"
                 value={newFileContent}
                 onChange={(e) => setNewFileContent(e.target.value)}
-                placeholder="# Catatan baru…"
+                placeholder={t("# Catatan baru…", "Initial contents (optional)")}
                 className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-[var(--paper)] px-3 py-2 font-mono text-xs"
               />
             </div>
@@ -1155,14 +1296,14 @@ export function DrivePage() {
                 onClick={() => setCreateFileOpen(false)}
                 className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
               >
-                Batal
+                {t("Batal", "Cancel")}
               </button>
               <button
                 type="submit"
                 disabled={savingForm || !newFileName.trim()}
                 className="disabled:opacity-50 px-4 py-1.5 rounded-lg action-primary text-xs font-medium"
               >
-                Simpan file
+                {t("Simpan file", "Save file")}
               </button>
             </div>
           </form>
@@ -1176,16 +1317,16 @@ export function DrivePage() {
             <header className="px-5 py-4 border-b border-[var(--rule)] flex items-start justify-between gap-4 shrink-0">
               <div className="min-w-0">
                 <h2 id="duplicates-title" className="text-[17px] font-bold tracking-[-0.02em] text-[var(--ink)]">
-                  File duplikat
+                  {t("File duplikat", "Duplicate files")}
                 </h2>
                 {!loadingDuplicates && !duplicateError && duplicateGroups.length > 0 && (
                   <p className="mt-0.5 text-[12.5px] text-[var(--muted)]">
-                    Ukuran salinan ekstra{' '}
+                    {t("Ukuran salinan ekstra", "Size of extra copies")}{' '}
                     <strong className="font-mono font-semibold text-[var(--ink)]">
                       {formatBytes(duplicateWastedBytes)}
                     </strong>
                     <span className="hidden sm:inline text-[var(--muted)]">
-                      {' '}· Klik baris file untuk memilih yang dipertahankan
+                      {' '}{t("· Klik baris file untuk memilih yang dipertahankan", "· Select a file to keep that copy")}
                     </span>
                   </p>
                 )}
@@ -1194,7 +1335,7 @@ export function DrivePage() {
                 type="button"
                 className="rail-icon shrink-0"
                 onClick={closeDuplicatesModal}
-                aria-label="Tutup pemeriksaan duplikat"
+                aria-label={t("Tutup pemeriksaan duplikat", "Close duplicate check")}
               >
                 <X size={18} />
               </button>
@@ -1203,7 +1344,7 @@ export function DrivePage() {
             <div className="duplicate-body" aria-busy={loadingDuplicates}>
               {loadingDuplicates ? (
                 <p role="status" className="py-10 text-center text-sm text-[var(--muted)]">
-                  Memeriksa file dengan isi yang sama…
+                  {t("Memeriksa file dengan isi yang sama…", "Checking for files with identical contents…")}
                 </p>
               ) : duplicateError ? (
                 <div className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] p-5 text-center space-y-3">
@@ -1213,7 +1354,7 @@ export function DrivePage() {
                     className="h-9 px-4 rounded-lg border border-[var(--rule)] bg-[var(--surface)] hover:bg-[var(--bg-subtle)] text-[13px] font-medium text-[var(--ink)]"
                     onClick={() => void scanDuplicates()}
                   >
-                    Coba lagi
+                    {t("Coba lagi", "Try again")}
                   </button>
                 </div>
               ) : duplicateGroups.length === 0 ? (
@@ -1224,7 +1365,7 @@ export function DrivePage() {
                   <span className="grid size-11 place-items-center rounded-full bg-[var(--success-bg)] text-[var(--success)] border border-[var(--success-border)]">
                     <Check size={20} strokeWidth={2.25} />
                   </span>
-                  <p className="text-sm font-medium text-[var(--ink)]">Tidak ada file duplikat tersisa</p>
+                  <p className="text-sm font-medium text-[var(--ink)]">{t("Tidak ada file duplikat tersisa", "No duplicate files remain")}</p>
                 </div>
               ) : (
                 <div className="space-y-3.5">
@@ -1241,8 +1382,8 @@ export function DrivePage() {
                           </span>
                         </span>
                         <span className="text-[var(--muted)] tabular-nums">
-                          <strong className="font-semibold text-[var(--ink)]">{group.count} salinan</strong>
-                          {' · Ekstra '}
+                          <strong className="font-semibold text-[var(--ink)]">{group.count}{t(" salinan", " copies")}</strong>
+                          {t(' · Ekstra ', " · Extra ")}
                           <strong className="font-mono font-semibold text-[var(--ink)]">
                             {formatBytes(group.wastedBytes)}
                           </strong>
@@ -1251,7 +1392,7 @@ export function DrivePage() {
                       <div
                         className="divide-y divide-[var(--rule)]"
                         role="radiogroup"
-                        aria-label={`Pilih salinan untuk SHA-256 ${group.sha256.slice(0, 16)}`}
+                        aria-label={t(`Pilih salinan untuk SHA-256 ${group.sha256.slice(0, 16)}`, `Choose the copy to keep for SHA-256 ${group.sha256.slice(0, 16)}`)}
                       >
                         {group.files.map(file => {
                           const kept = file.id === keeperIds[group.sha256];
@@ -1288,7 +1429,7 @@ export function DrivePage() {
                                     : 'bg-[var(--danger-bg)] text-[var(--danger)] border-[var(--danger-border)]'
                                 }`}
                               >
-                                {kept ? 'Dipertahankan' : 'Ke Sampah'}
+                                {kept ? t('Dipertahankan', "Keep") : t('Ke Sampah', "Move to Trash")}
                               </span>
                             </button>
                           );
@@ -1308,19 +1449,32 @@ export function DrivePage() {
                 className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] dark:bg-rose-700 dark:hover:bg-rose-600 text-white text-[13px] font-medium disabled:opacity-45 transition-colors"
               >
                 <Trash2 size={15} />
-                Pindahkan salinan ekstra ke Sampah
+                {t("Pindahkan salinan ekstra ke Sampah", "Move extra copies to Trash")}
               </button>
               <button
                 type="button"
                 onClick={closeDuplicatesModal}
                 className="h-9 px-4 rounded-lg border border-[var(--rule)] bg-[var(--surface)] hover:bg-[var(--bg-subtle)] text-[13px] font-medium text-[var(--ink)] transition-colors"
               >
-                Tutup
+                {t("Tutup", "Close")}
               </button>
             </footer>
           </section>
         </DriveDialog>
       )}
+
+      {clipboardMenu && <ItemActionsDialog
+        anchorRect={clipboardMenu.anchorRect}
+        atPointer
+        clipboard={{
+          cut: clipboardMenu.ids.length ? () => stageClipboard('move', clipboardMenu.ids) : undefined,
+          copy: clipboardMenu.ids.length ? () => stageClipboard('copy', clipboardMenu.ids) : undefined,
+          paste: clipboard ? () => void pasteItems(clipboardMenu.folderId ?? currentParentId) : undefined,
+        }}
+        onClose={() => setClipboardMenu(null)}
+      />}
+
+      {transferConflicts && <TransferConflictDialog conflicts={transferConflicts} onChoice={chooseConflict} />}
 
       {actionMenu && (
         <ItemActionsDialog
@@ -1328,11 +1482,7 @@ export function DrivePage() {
           anchorRect={actionMenu.anchorRect}
           onClose={() => setActionMenu(null)}
           onInfo={() => setInfoNode(actionMenu.node)}
-          onRename={() => {
-            setFormError('');
-            setRenameValue(actionMenu.node.name);
-            setRenamingNode(actionMenu.node);
-          }}
+          onRename={() => openRename(actionMenu.node)}
           onShare={() => setSharingNode(actionMenu.node)}
           onTransfer={mode => setPickerState({ open: true, mode, ids: [actionMenu.node.id] })}
           onTrash={() => requestTrash([actionMenu.node.id])}
@@ -1342,16 +1492,16 @@ export function DrivePage() {
       {infoNode && <ItemInfoDialog node={infoNode} onClose={() => setInfoNode(null)} />}
 
       {trashRequest && <ConfirmDialog
-        title="Pindahkan ke Sampah?"
+        title={t("Pindahkan ke Sampah?", "Move to Trash?")}
         description={<>
-          {trashRequest.label} akan dipindahkan ke Sampah. Anda dapat memulihkannya dari sana.
+          {trashRequest.label}{t(" akan dipindahkan ke Sampah. Anda dapat memulihkannya dari sana.", " will be moved to Trash. You can restore it from there.")}
           {trashRequest.paths && trashRequest.paths.length > 0 && (
             <ul className="mt-3 max-h-36 overflow-y-auto border-t pt-2 font-mono text-xs">
               {trashRequest.paths.map(path => <li key={path} className="break-all py-1">/{path}</li>)}
             </ul>
           )}
         </>}
-        confirmLabel="Pindahkan ke Sampah"
+        confirmLabel={t("Pindahkan ke Sampah", "Move to Trash")}
         busy={trashing}
         danger
         onCancel={() => { if (!trashInFlight.current) setTrashRequest(null); }}
@@ -1370,7 +1520,7 @@ export function DrivePage() {
             ? async (newContent, expectedSha256) => {
                 const updated = await nodesApi.updateContent(previewNode.id, newContent, expectedSha256);
                 setPreviewNode(updated);
-                showToast('success', `${updated.name} berhasil disimpan`);
+                showToast('success', t(`${updated.name} berhasil disimpan`, `Saved ${updated.name}`));
                 await refreshUser();
                 await fetchNodes();
                 return updated.sha256;

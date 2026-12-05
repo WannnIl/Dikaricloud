@@ -13,11 +13,24 @@ import (
 	"strings"
 )
 
-type fileMove struct{ Source, Destination string }
+type fileMove struct {
+	Source, Destination string
+	Backup              string `json:",omitempty"`
+}
 
 // The transaction must stay open until the disk rename and catalog commit agree,
 // even when the original HTTP request disconnects.
 func CommitFileMove(ctx context.Context, db *sql.DB, tx *sql.Tx, dataDir, src, dst string) error {
+	return commitFileMove(ctx, db, tx, dataDir, src, dst, "")
+}
+
+// CommitFileReplacement moves the former destination to trash in the same
+// recoverable operation that installs the new file.
+func CommitFileReplacement(ctx context.Context, db *sql.DB, tx *sql.Tx, dataDir, src, dst, backup string) error {
+	return commitFileMove(ctx, db, tx, dataDir, src, dst, backup)
+}
+
+func commitFileMove(ctx context.Context, db *sql.DB, tx *sql.Tx, dataDir, src, dst, backup string) error {
 	dataDir, err := filepath.EvalSymlinks(dataDir)
 	if err != nil {
 		return err
@@ -49,10 +62,29 @@ func CommitFileMove(ctx context.Context, db *sql.DB, tx *sql.Tx, dataDir, src, d
 		return err
 	}
 	into, err := os.Lstat(dst)
-	if err == nil && !(runtime.GOOS == "windows" && strings.EqualFold(src, dst) && os.SameFile(from, into)) {
+	var backupRel string
+	if backup != "" {
+		if err != nil {
+			return err
+		}
+		if !from.Mode().IsRegular() || !into.Mode().IsRegular() || source == destination {
+			return fs.ErrInvalid
+		}
+		backupRel, err = filepath.Rel(dataDir, backup)
+		if err != nil || !filepath.IsLocal(backupRel) || backupRel == source || backupRel == destination {
+			return ErrPathTraversal
+		}
+		if _, err := os.Lstat(backup); err == nil {
+			return fs.ErrExist
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(backup), 0750); err != nil {
+			return err
+		}
+	} else if err == nil && !(runtime.GOOS == "windows" && strings.EqualFold(src, dst) && os.SameFile(from, into)) {
 		return fs.ErrExist
-	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "intent-*")
@@ -60,7 +92,7 @@ func CommitFileMove(ctx context.Context, db *sql.DB, tx *sql.Tx, dataDir, src, d
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	err = json.NewEncoder(tmp).Encode(fileMove{source, destination})
+	err = json.NewEncoder(tmp).Encode(fileMove{Source: source, Destination: destination, Backup: backupRel})
 	if err == nil {
 		err = tmp.Sync()
 	}
@@ -74,6 +106,12 @@ func CommitFileMove(ctx context.Context, db *sql.DB, tx *sql.Tx, dataDir, src, d
 	}
 	if err = durableRename(tmp.Name(), marker); err != nil {
 		return err
+	}
+	if backup != "" {
+		if err = durableRename(dst, backup); err != nil {
+			_ = tx.Rollback()
+			return errors.Join(err, recoverFileMove(context.WithoutCancel(ctx), db, dataDir, marker))
+		}
 	}
 	if err = durableRename(src, dst); err != nil {
 		_ = tx.Rollback()
@@ -130,6 +168,12 @@ func recoverFileMove(ctx context.Context, db *sql.DB, dataDir, marker string) er
 			return err
 		}
 		defer root.Close()
+		if move.Backup != "" {
+			if err := recoverFileReplacement(root, dataDir, move); err != nil {
+				return err
+			}
+			return removeMoveIntent(marker)
+		}
 		from, fromErr := root.Lstat(move.Source)
 		into, intoErr := root.Lstat(move.Destination)
 		switch {
@@ -148,6 +192,31 @@ func recoverFileMove(ctx context.Context, db *sql.DB, dataDir, marker string) er
 		}
 	}
 	return removeMoveIntent(marker)
+}
+
+func recoverFileReplacement(root *os.Root, dataDir string, move fileMove) error {
+	_, srcErr := root.Lstat(move.Source)
+	_, dstErr := root.Lstat(move.Destination)
+	_, backupErr := root.Lstat(move.Backup)
+	rename := func(from, to string) error {
+		if err := root.Rename(from, to); err != nil {
+			return err
+		}
+		return syncMoveParents(filepath.Join(dataDir, from), filepath.Join(dataDir, to))
+	}
+	switch {
+	case srcErr == nil && dstErr == nil && errors.Is(backupErr, fs.ErrNotExist):
+		return nil
+	case srcErr == nil && errors.Is(dstErr, fs.ErrNotExist) && backupErr == nil:
+		return rename(move.Backup, move.Destination)
+	case errors.Is(srcErr, fs.ErrNotExist) && dstErr == nil && backupErr == nil:
+		if err := rename(move.Destination, move.Source); err != nil {
+			return err
+		}
+		return rename(move.Backup, move.Destination)
+	default:
+		return fmt.Errorf("status penggantian file tidak dapat direkonsiliasi: %s dan %s", move.Source, move.Destination)
+	}
 }
 
 func syncMoveParents(src, dst string) error {

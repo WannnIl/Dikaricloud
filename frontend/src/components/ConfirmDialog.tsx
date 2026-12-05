@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useLanguage } from '../i18n';
 import { AlertTriangle, CircleHelp, LoaderCircle } from 'lucide-react';
 
 interface ConfirmDialogProps {
@@ -15,6 +16,7 @@ interface ConfirmDialogProps {
 export function ConfirmDialog({
   title, description, confirmLabel, onConfirm, onCancel, danger, busy, error,
 }: ConfirmDialogProps) {
+  const { t } = useLanguage();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
@@ -54,12 +56,12 @@ export function ConfirmDialog({
       <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--rule)] p-4">
         <button ref={cancelRef} type="button" disabled={busy} onClick={onCancel}
           className="min-h-10 rounded-lg border border-zinc-300 px-4 text-sm font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800">
-          Batal
+          {t('Batal', 'Cancel')}
         </button>
         <button type="button" disabled={busy} onClick={onConfirm}
           className={`inline-flex min-h-10 items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold disabled:opacity-60 ${danger ? 'bg-rose-700 text-white hover:bg-rose-600' : 'action-primary'}`}>
           {busy && <LoaderCircle aria-hidden className="size-4 motion-safe:animate-spin" />}
-          {busy ? 'Memproses…' : confirmLabel}
+          {busy ? t('Memproses…', 'Working…') : confirmLabel}
         </button>
       </div>
     </dialog>

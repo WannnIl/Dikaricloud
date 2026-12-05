@@ -71,7 +71,7 @@
 .drive-order select, .drive-order > div > button { height: 2.25rem; }
 .drive-order > div > button { min-width: 2.25rem; display: inline-grid; place-items: center; }
 .drive-filter-row { min-width: 0; }
-.drive-filters { gap: .15rem; padding: .15rem; overflow-x: auto; scrollbar-width: thin; }
+.drive-filters { flex-wrap: wrap; gap: .2rem; }
 .drive-filters button {
   flex: none; border-radius: 1rem; min-height: 2rem;
   padding: 0 .72rem; font-size: .8125rem; font-weight: 500; color: var(--muted);
@@ -83,7 +83,6 @@
 .drive-filters button:focus-visible { outline-offset: -3px; }
 .drive-inventory { color: var(--muted); font-size: .8125rem; }
 .drive-inventory > span { font-weight: 600; font-variant-numeric: tabular-nums; }
-.drive-selection button, .drive-selection a { min-height: 2rem; }
 .drive-catalog { border-block: 1px solid var(--rule); }
 .drive-catalog th, .drive-catalog td { font-variant-numeric: tabular-nums; }
 .drive-catalog th:first-child, .drive-catalog td:first-child { padding: 0; width: 2.75rem; text-align: center; }
@@ -92,9 +91,9 @@
 }
 .drive-row-name { min-height: 2.65rem; }
 .drive-row-name > svg:first-child { flex-shrink: 0; }
-.drive-catalog td:last-child button { min-width: 2rem; min-height: 2rem; display: inline-grid; place-items: center; }
 .drive-grid, .shared-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(100%, 14rem),1fr)); gap: .85rem; }
 .drive-grid .drive-tile { border-radius: .75rem; }
+.drive-tile .drive-thumbnail:focus-visible { outline-offset: -2px; }
 .drive-thumbnail { background: var(--paper); border-bottom: 1px solid var(--rule); }
 .drive-thumbnail > svg,
 .drive-thumbnail > .content-sample > svg {
@@ -109,12 +108,11 @@
 }
 @media (hover:hover) and (pointer:fine) {
   .drive-tile-checkbox { opacity: 0; }
-  .drive-tile:hover .drive-tile-checkbox, .drive-tile:focus-within .drive-tile-checkbox { opacity: 1; }
+  :is(.drive-tile, .shared-tile):is(:hover, :focus-within) .drive-tile-checkbox { opacity: 1; }
 }
-.shared-tile { min-width: 0; overflow: hidden; border: 1px solid var(--rule); border-radius: .75rem; background: var(--surface); }
+.shared-tile { position: relative; min-width: 0; overflow: hidden; border: 1px solid var(--rule); border-radius: .75rem; background: var(--surface); }
 .shared-open { display: block; width: 100%; text-align: left; }
 .shared-open:focus-visible { outline-offset: -3px; }
-.shared-open:hover { color: var(--accent-text); }
 .shared-meta, .shared-controls { display: flex; align-items: center; justify-content: space-between; gap: .4rem; margin-inline: .75rem; font-size: .75rem; color: var(--muted); }
 .shared-meta { padding-block: .2rem .6rem; }
 .shared-controls { border-top: 1px solid var(--rule); min-height: 2.75rem; }
@@ -130,7 +128,7 @@
   .drive-search { flex-basis: 100%; max-width: none; }
   .drive-order { width: 100%; justify-content: space-between; }
   .drive-filter-row { margin-top: .15rem; }
-  .drive-filters button { padding-inline: .6rem; }
+  .drive-filters button { min-height: 2.75rem; padding-inline: .65rem; }
   .drive-grid, .shared-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: .5rem; }
   .drive-tile .p-3 { padding: .575rem; }
   .drive-row-name { min-height: 3rem; }

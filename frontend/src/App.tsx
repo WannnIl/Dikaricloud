@@ -5,6 +5,7 @@ import { ThemeProvider } from './contexts/ThemeContext';
 import { ToastProvider } from './contexts/ToastContext';
 import { UploadProvider } from './contexts/UploadContext';
 import { LoginPage } from './pages/LoginPage';
+import { LanguageDocument, useLanguage } from './i18n';
 
 const AppShell = lazy(() => import('./components/layout/AppShell').then(({ AppShell }) => ({ default: AppShell })));
 const DrivePage = lazy(() => import('./pages/DrivePage').then(({ DrivePage }) => ({ default: DrivePage })));
@@ -13,14 +14,16 @@ const PublicSharePage = lazy(() => import('./pages/PublicSharePage').then(({ Pub
 const SharedWithMePage = lazy(() => import('./pages/SharedWithMePage').then(({ SharedWithMePage }) => ({ default: SharedWithMePage })));
 const SharesPage = lazy(() => import('./pages/SharesPage').then(({ SharesPage }) => ({ default: SharesPage })));
 const TrashPage = lazy(() => import('./pages/TrashPage').then(({ TrashPage }) => ({ default: TrashPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const AdminPage = lazy(() => import('./pages/AdminPage').then(({ AdminPage }) => ({ default: AdminPage })));
 
 function ProtectedRoutes() {
+  const { t } = useLanguage();
   const { user, isLoading } = useAuth();
   const location = useLocation();
   if (isLoading) {
     return (
-      <PageLoading fullPage>Memuat sesi Dikaricloud…</PageLoading>
+      <PageLoading fullPage>{t('Memuat sesi Dikaricloud…', 'Loading your Dikaricloud session…')}</PageLoading>
     );
   }
   if (!user) {
@@ -47,16 +50,22 @@ class PageBoundary extends Component<{ children: ReactNode; admin?: boolean }, {
   static getDerivedStateFromError() { return { failed: true }; }
   render() {
     if (!this.state.failed) return this.props.children;
-    return <div role="alert" className="p-6 text-sm">
-      {this.props.admin ? 'Panel admin gagal ditampilkan.' : 'Halaman gagal dimuat.'}{' '}
-      <button type="button" onClick={() => window.location.reload()} className="font-semibold text-[var(--accent-text)] underline">Muat ulang halaman</button>
-    </div>;
+    return <PageError admin={this.props.admin} />;
   }
 }
 
+function PageError({ admin }: { admin?: boolean }) {
+  const { t } = useLanguage();
+  return <div role="alert" className="p-6 text-sm">
+    {admin ? t('Panel admin gagal ditampilkan.', 'Could not display the admin panel.') : t('Halaman gagal dimuat.', 'Could not load the page.')}{' '}
+    <button type="button" onClick={() => window.location.reload()} className="font-semibold text-[var(--accent-text)] underline">{t('Muat ulang halaman', 'Reload page')}</button>
+  </div>;
+}
+
 function PageLoad({ children, fullPage, admin }: { children: ReactNode; fullPage?: boolean; admin?: boolean }) {
+  const { t } = useLanguage();
   return <PageBoundary admin={admin}>
-    <Suspense fallback={<PageLoading fullPage={fullPage}>{admin ? 'Memuat panel admin…' : 'Memuat halaman…'}</PageLoading>}>
+    <Suspense fallback={<PageLoading fullPage={fullPage}>{admin ? t('Memuat panel admin…', 'Loading the admin panel…') : t('Memuat halaman…', 'Loading…')}</PageLoading>}>
       {children}
     </Suspense>
   </PageBoundary>;
@@ -84,6 +93,7 @@ function SessionUploads({ children }: { children: React.ReactNode }) {
 export function App() {
   return (
     <ThemeProvider>
+      <LanguageDocument />
       <ToastProvider>
         <AuthProvider>
           <BrowserRouter>
@@ -97,6 +107,7 @@ export function App() {
                   <Route path="/shared" element={<SharedWithMePage />} />
                   <Route path="/shares" element={<SharesPage />} />
                   <Route path="/trash" element={<TrashPage />} />
+                  <Route path="/settings" element={<SettingsPage />} />
                   <Route path="/admin" element={<AdminRoute />} />
                 </Route>
 

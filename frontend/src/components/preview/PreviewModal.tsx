@@ -1,3 +1,4 @@
+import { useLanguage } from '../../i18n';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
@@ -6,6 +7,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Info,
   Music,
   Pencil,
   RotateCw,
@@ -17,11 +19,12 @@ import {
 import { copyToClipboard } from '../../utils/clipboard';
 import { useToast } from '../../contexts/ToastContext';
 import { classifyNodeKind, formatBytes } from '../../utils/format';
+import { FileDetailsList, type FileDetails } from '../drive/FileDetailsList';
 import { FileTypeBadge } from '../drive/FileTypeBadge';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ConfirmDialog } from '../ConfirmDialog';
 
-export interface PreviewableItem {
+export interface PreviewableItem extends FileDetails {
   id: string;
   name: string;
   sizeBytes: number;
@@ -52,7 +55,14 @@ export function PreviewModal({
   onPrev,
   onNext,
 }: PreviewModalProps) {
+  const { t } = useLanguage();
   const { showToast } = useToast();
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const detailsToggle = useRef<HTMLButtonElement>(null);
+  const closeDetails = () => {
+    setDetailsOpen(false);
+    detailsToggle.current?.focus();
+  };
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -90,6 +100,7 @@ export function PreviewModal({
   useEffect(() => { loader.current = loadTextPreview; }, [loadTextPreview]);
 
   useEffect(() => {
+    if (!item) setDetailsOpen(false);
     setZoom(1);
     setRotation(0);
     setTextContent(null);
@@ -117,7 +128,7 @@ export function PreviewModal({
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setTextError(err instanceof Error ? err.message : 'Gagal memuat pratinjau teks');
+          setTextError(err instanceof Error ? err.message : t('Gagal memuat pratinjau teks', "Could not load text preview"));
         }
       })
       .finally(() => {
@@ -145,9 +156,9 @@ export function PreviewModal({
       setTextRevision(savedRevision);
       setPendingAction(null);
       setIsEditing(false);
-      setNotice({ message: 'Perubahan disimpan.' });
+      setNotice({ message: t('Perubahan disimpan.', "Changes saved.") });
     } catch (err) {
-      setNotice({ message: err instanceof Error ? err.message : 'Gagal menyimpan perubahan.', error: true });
+      setNotice({ message: err instanceof Error ? err.message : t('Gagal menyimpan perubahan.', "Could not save changes."), error: true });
     } finally {
       setSavingText(false);
     }
@@ -174,11 +185,11 @@ export function PreviewModal({
     const ok = await copyToClipboard(textContent);
     if (ok) {
       setCopied(true);
-      showToast('success', `Teks "${item.name}" disalin`);
+      showToast('success', t(`Teks "${item.name}" disalin`, `Copied the contents of "${item.name}"`));
       setTimeout(() => setCopied(false), 1800);
     } else {
-      setNotice({ message: 'Gagal menyalin teks ke clipboard.', error: true });
-      showToast('error', 'Gagal menyalin teks ke clipboard');
+      setNotice({ message: t('Gagal menyalin teks ke clipboard.', "Could not copy the text to the clipboard."), error: true });
+      showToast('error', t('Gagal menyalin teks ke clipboard', "Could not copy the text to the clipboard"));
     }
   };
 
@@ -187,7 +198,9 @@ export function PreviewModal({
       ref={dialogRef}
       onCancel={(e) => {
         e.preventDefault();
-        if (!pendingAction) requestLeave(isEditing ? 'cancel' : 'close');
+        if (pendingAction) return;
+        if (detailsOpen) closeDetails();
+        else requestLeave(isEditing ? 'cancel' : 'close');
       }}
       onKeyDown={(e) => {
         e.stopPropagation();
@@ -196,11 +209,11 @@ export function PreviewModal({
           e.preventDefault();
           requestSave();
         }
-        if (isEditing || (e.target instanceof Element && e.target.closest('video, audio, iframe'))) return;
+        if (isEditing || (e.target instanceof Element && e.target.closest('video, audio, iframe, #preview-file-details'))) return;
         if (e.key === 'ArrowLeft' && onPrev) { e.preventDefault(); requestLeave('prev'); }
         if (e.key === 'ArrowRight' && onNext) { e.preventDefault(); requestLeave('next'); }
       }}
-      aria-label={`Pratinjau ${item.name}`}
+      aria-label={t(`Pratinjau ${item.name}`, `Preview ${item.name}`)}
       className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none flex-col warm-preview bg-zinc-950 p-0 text-white open:flex backdrop:bg-zinc-950/60"
     >
       {/* Top Toolbar */}
@@ -210,7 +223,7 @@ export function PreviewModal({
           <div className="min-w-0">
             <h2 className="text-base font-semibold tracking-tight truncate">{item.name}</h2>
             <p className="text-xs text-zinc-400">
-              {formatBytes(item.sizeBytes)} · {item.mimeType}
+              {item.extension ? item.extension.replace(/^\./, '').toUpperCase() + ' · ' : ''}{formatBytes(item.sizeBytes)}
             </p>
           </div>
         </div>
@@ -221,7 +234,7 @@ export function PreviewModal({
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.max(0.25, Number((z - 0.25).toFixed(2))))}
-                aria-label="Perkecil"
+                aria-label={t("Perkecil", "Zoom out")}
                 className="inline-grid size-10 place-items-center rounded-lg hover:bg-zinc-800 text-zinc-300"
               >
                 <ZoomOut className="w-4 h-4" />
@@ -230,7 +243,7 @@ export function PreviewModal({
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
-                aria-label="Perbesar"
+                aria-label={t("Perbesar", "Zoom in")}
                 className="inline-grid size-10 place-items-center rounded-lg hover:bg-zinc-800 text-zinc-300"
               >
                 <ZoomIn className="w-4 h-4" />
@@ -238,7 +251,7 @@ export function PreviewModal({
               <button
                 type="button"
                 onClick={() => setRotation((r) => (r + 90) % 360)}
-                aria-label="Putar gambar"
+                aria-label={t("Putar gambar", "Rotate image")}
                 className="inline-grid size-10 place-items-center rounded-lg hover:bg-zinc-800 text-zinc-300"
               >
                 <RotateCw className="w-4 h-4" />
@@ -253,14 +266,14 @@ export function PreviewModal({
                 onClick={() => setMdMode('rendered')}
                 className={`px-2.5 py-1 rounded-md ${mdMode === 'rendered' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'}`}
               >
-                Dokumen
+                {t("Dokumen", "Documents")}
               </button>
               <button
                 type="button"
                 onClick={() => setMdMode('raw')}
                 className={`px-2.5 py-1 rounded-md ${mdMode === 'raw' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'}`}
               >
-                Kode
+                {t("Kode", "Code")}
               </button>
             </div>
           )}
@@ -274,7 +287,7 @@ export function PreviewModal({
                   onClick={() => requestLeave('cancel')}
                   className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium"
                 >
-                  Batal
+                  {t("Batal", "Cancel")}
                 </button>
                 <button
                   type="button"
@@ -284,7 +297,7 @@ export function PreviewModal({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg action-primary disabled:opacity-50 text-xs font-medium"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  {savingText ? 'Menyimpan…' : 'Simpan (Ctrl+S)'}
+                  {savingText ? t('Menyimpan…', "Saving…") : t('Simpan (Ctrl+S)', "Save (Ctrl+S)")}
                 </button>
               </div>
             ) : (
@@ -298,7 +311,7 @@ export function PreviewModal({
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium"
               >
                 <Pencil className="w-3.5 h-3.5" />
-                Edit teks
+                {t("Edit teks", "Edit text")}
               </button>
             )
           )}
@@ -310,30 +323,30 @@ export function PreviewModal({
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-              {copied ? 'Disalin' : 'Salin'}
+              {copied ? t('Disalin', "Copied") : t('Salin', "Copy")}
             </button>
           )}
 
           {downloadUrl && (
             <a
               href={downloadUrl}
-              onClick={() => showToast('info', `Mengunduh "${item.name}"…`)}
-              aria-label={`Unduh ${item.name}`}
+              onClick={() => showToast('info', t(`Mengunduh "${item.name}"…`, `Downloading "${item.name}"…`))}
+              aria-label={t(`Unduh ${item.name}`, `Download ${item.name}`)}
               download={item.name}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg action-primary text-xs font-medium"
             >
               <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Unduh</span>
+              <span className="hidden sm:inline">{t("Unduh", "Download")}</span>
             </a>
           )}
 
-          {(onPrev || onNext) && <div role="group" aria-label="Navigasi file" className="flex items-center border-l border-zinc-700 pl-1">
+          {(onPrev || onNext) && <div role="group" aria-label={t("Navigasi file", "File navigation")} className="flex items-center border-l border-zinc-700 pl-1">
             {onPrev && (
               <button
                 type="button"
                 disabled={savingText}
                 onClick={() => requestLeave('prev')}
-                aria-label="File sebelumnya"
+                aria-label={t("File sebelumnya", "Previous file")}
                 className="inline-grid size-10 place-items-center rounded-md hover:bg-zinc-800 text-zinc-200"
               >
                 <ChevronLeft className="w-5 h-5" />
@@ -345,18 +358,24 @@ export function PreviewModal({
                 type="button"
                 disabled={savingText}
                 onClick={() => requestLeave('next')}
-                aria-label="File berikutnya"
+                aria-label={t("File berikutnya", "Next file")}
                 className="inline-grid size-10 place-items-center rounded-md hover:bg-zinc-800 text-zinc-200"
               >
                 <ChevronRight className="w-5 h-5" />
               </button>
             )}
           </div>}
+          <button type="button" ref={detailsToggle} onClick={() => setDetailsOpen(!detailsOpen)}
+            aria-expanded={detailsOpen} aria-controls={detailsOpen ? 'preview-file-details' : undefined}
+            aria-label={t('Informasi file', 'File details')} title={t('Informasi file', 'File details')}
+            className="inline-grid size-11 place-items-center rounded-lg border border-zinc-800 text-zinc-200 hover:bg-zinc-800 aria-expanded:bg-zinc-800">
+            <Info aria-hidden className="size-4" />
+          </button>
           <button
             type="button"
             disabled={savingText}
             onClick={() => requestLeave('close')}
-            aria-label="Tutup pratinjau"
+            aria-label={t("Tutup pratinjau", "Close preview")}
             className="inline-grid size-11 place-items-center p-2 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-white ml-1"
           >
             <X className="w-5 h-5" />
@@ -365,8 +384,8 @@ export function PreviewModal({
       </header>
       {notice && <p role={notice.error ? 'alert' : 'status'} className={`px-4 py-2 text-sm ${notice.error ? 'bg-rose-950 text-rose-200' : 'bg-emerald-950 text-emerald-200'}`}>{notice.message}</p>}
 
-      {/* Main Content Stage */}
-      <div className="relative min-h-0 flex-1 flex items-center justify-center overflow-auto p-4 sm:p-6">
+      <div className="preview-layout">
+      <div className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-auto p-3 sm:p-4">
         {/* Video Stream (HTTP 206 Range Seeking) */}
         {kind === 'video' && item.isSafeStream && (
           <video
@@ -404,7 +423,7 @@ export function PreviewModal({
                 transform: `scale(${zoom}) rotate(${rotation}deg)`,
                 transition: 'transform 150ms ease-out',
               }}
-              className="max-h-[80vh] max-w-[90vw] object-contain rounded select-none"
+              className="max-h-full max-w-full object-contain rounded select-none"
             />
           </div>
         )}
@@ -424,7 +443,7 @@ export function PreviewModal({
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-xs text-sky-400 hover:underline"
               >
-                <ExternalLink className="w-3.5 h-3.5" /> Buka PDF di tab penuh
+                <ExternalLink className="w-3.5 h-3.5" />{t(" Buka PDF di tab penuh", " Open PDF in a full tab")}
               </a>
             </div>
           </div>
@@ -435,15 +454,15 @@ export function PreviewModal({
           <div className="w-full max-w-4xl max-h-full overflow-auto rounded-lg bg-white text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100">
             {textTruncated && (
               <div className="px-4 py-2 text-xs bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-b border-amber-200 dark:border-amber-900">
-                Menampilkan 2 MB pertama dari file ini demi performa browser. Unduh file untuk melihat keseluruhan isi.
+                {t("Menampilkan 2 MB pertama dari file ini demi performa browser. Unduh file untuk melihat keseluruhan isi.", "Showing the first 2 MB for browser performance. Download the file to see all its contents.")}
               </div>
             )}
             {textLoading && (
-              <div className="p-8 text-center text-sm text-[var(--muted)]">Memuat pratinjau teks…</div>
+              <div className="p-8 text-center text-sm text-[var(--muted)]">{t("Memuat pratinjau teks…", "Loading text preview…")}</div>
             )}
             {textError && (
               <div role="alert" className="p-8 text-center text-sm text-rose-700 dark:text-rose-300">
-                {textError} <button type="button" onClick={() => setLoadAttempt((attempt) => attempt + 1)} className="ml-2 font-semibold underline">Coba lagi</button>
+                {textError} <button type="button" onClick={() => setLoadAttempt((attempt) => attempt + 1)} className="ml-2 font-semibold underline">{t("Coba lagi", "Try again")}</button>
               </div>
             )}
             {!textLoading && !textError && textContent !== null && (
@@ -451,7 +470,7 @@ export function PreviewModal({
                 <textarea
                   value={draftText}
                   readOnly={savingText}
-                  aria-label={`Isi file ${item.name}`}
+                  aria-label={t(`Isi file ${item.name}`, `Contents of ${item.name}`)}
                   onChange={(e) => setDraftText(e.target.value)}
                   autoFocus
                   spellCheck={false}
@@ -486,36 +505,49 @@ export function PreviewModal({
             <div>
               <h3 className="font-medium text-base break-all">{item.name}</h3>
               <p className="text-xs text-zinc-400 mt-1">
-                Pratinjau langsung tidak tersedia untuk format <span className="font-mono">{item.extension || item.mimeType}</span>.
+                {t("Pratinjau langsung tidak tersedia untuk format ", "Inline preview is unavailable for ")}<span className="font-mono">{item.extension || item.mimeType}</span>.
               </p>
             </div>
             {downloadUrl && (
               <a
                 href={downloadUrl}
-                onClick={() => showToast('info', `Mengunduh "${item.name}"…`)}
+                onClick={() => showToast('info', t(`Mengunduh "${item.name}"…`, `Downloading "${item.name}"…`))}
                 download={item.name}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-lg action-primary text-sm font-medium"
               >
-                <Download className="w-4 h-4" /> Unduh file ({formatBytes(item.sizeBytes)})
+                <Download className="w-4 h-4" />{t(" Unduh file (", " Download file (")}{formatBytes(item.sizeBytes)})
               </a>
             )}
           </div>
         )}
       </div>
+        {detailsOpen && (
+          <aside id="preview-file-details" aria-labelledby="preview-file-details-title" className="preview-details">
+            <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-1">
+              <h3 id="preview-file-details-title" className="text-sm font-semibold">{t('Informasi file', 'File details')}</h3>
+              <button type="button" aria-label={t('Tutup informasi', 'Close details')} onClick={closeDetails}
+                className="inline-grid size-11 shrink-0 place-items-center rounded-lg hover:bg-white/10">
+                <X aria-hidden className="size-4" />
+              </button>
+            </div>
+            <FileDetailsList node={{ ...item, type: 'FILE' }} />
+          </aside>
+        )}
+      </div>
       {pendingAction === 'save' ? (
         <ConfirmDialog
-          title="Simpan perubahan?"
-          description={<>Isi <strong>“{item.name}”</strong> akan diganti dengan versi yang Anda edit.</>}
-          confirmLabel="Simpan perubahan"
+          title={t("Simpan perubahan?", "Save changes?")}
+          description={<>{t("Isi ", "The contents of ")}<strong>“{item.name}”</strong>{t(" akan diganti dengan versi yang Anda edit.", " will be replaced with your edited version.")}</>}
+          confirmLabel={t("Simpan perubahan", "Save changes")}
           busy={savingText}
           error={notice?.error ? notice.message : undefined}
           onCancel={() => setPendingAction(null)}
           onConfirm={() => void handleSaveEdit()}
         />
       ) : pendingAction && (
-        <ConfirmDialog danger title="Buang perubahan?"
-          description={<>Perubahan pada <strong>“{item.name}”</strong> belum disimpan.</>}
-          confirmLabel="Buang perubahan" onCancel={() => setPendingAction(null)} onConfirm={() => leave(pendingAction)} />
+        <ConfirmDialog danger title={t("Buang perubahan?", "Discard changes?")}
+          description={<>{t("Perubahan pada ", "Your changes to ")}<strong>“{item.name}”</strong>{t(" belum disimpan.", " have not been saved.")}</>}
+          confirmLabel={t("Buang perubahan", "Discard changes")} onCancel={() => setPendingAction(null)} onConfirm={() => leave(pendingAction)} />
       )}
     </dialog>
   );

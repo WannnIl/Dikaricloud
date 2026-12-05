@@ -15,6 +15,7 @@ interface AuthContextValue {
     displayName: string;
     password: string;
   }) => Promise<void>;
+  updateProfile: typeof authApi.updateProfile;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
@@ -82,6 +83,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await refreshUser();
   };
 
+  const updateProfile: typeof authApi.updateProfile = async (profile, password) => {
+    const accountId = user?.id;
+    const saved = await authApi.updateProfile(profile, password);
+    setUser(current => current && current.id === accountId ? { ...current, ...saved } : current);
+    await refreshUser();
+    return saved;
+  };
+
   const logout = async () => {
     try {
       await authApi.logout();
@@ -92,7 +101,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, storagePool, chunkSizeBytes, isLoading, login, registerWithInvite, logout, refreshUser }}>
+    <AuthContext.Provider value={{ user, storagePool, chunkSizeBytes, isLoading, login, registerWithInvite, updateProfile, logout, refreshUser }}>
       {children}
     </AuthContext.Provider>
   );

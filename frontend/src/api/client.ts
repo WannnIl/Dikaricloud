@@ -1,3 +1,4 @@
+import { apiErrorMessage } from './errors.ts';
 import type {
   AuditLogRecord,
   BackupInfo,
@@ -27,17 +28,34 @@ import type {
 } from '../types/api';
 import type { UploadEntry } from '../utils/uploadPlan';
 
+export interface TransferConflict {
+  sourceId: string;
+  targetId: string;
+  name: string;
+  revision: string;
+  canOverwrite: boolean;
+}
+export interface TransferOptions {
+  conflictPolicy: 'ask' | 'rename' | 'overwrite';
+  replacements?: TransferConflict[];
+}
+
 export class ApiRequestError extends Error {
   status: number;
   code: string;
   retryAfterSec?: number;
+  readonly details?: unknown;
+  readonly serverMessage: string;
 
-  constructor(status: number, code: string, message: string, retryAfterSec?: number) {
-    super(message);
+  constructor(status: number, code: string, message: string, retryAfterSec?: number, path?: string, details?: unknown) {
+    super();
+    Object.defineProperty(this, 'message', { get: () => apiErrorMessage(status, code, message, path) });
     this.name = 'ApiRequestError';
     this.status = status;
     this.code = code;
     this.retryAfterSec = retryAfterSec;
+    this.details = details;
+    this.serverMessage = message;
   }
 }
 
@@ -54,6 +72,7 @@ interface RawEnvelope<T> {
   error?: {
     code?: string;
     message?: string;
+    details?: unknown;
   };
 }
 
@@ -89,7 +108,7 @@ async function requestRaw<T>(path: string, init: RequestInit = {}, skipAuthRedir
     }
     const code = json?.error?.code || `HTTP_${res.status}`;
     const msg = json?.error?.message || `Permintaan gagal (${res.status})`;
-    throw new ApiRequestError(res.status, code, msg, retryAfterSec);
+    throw new ApiRequestError(res.status, code, msg, retryAfterSec, path, json?.error?.details);
   }
 
   if (!json) {
@@ -127,6 +146,8 @@ export const authApi = {
     ),
   logout: () => apiFetch<{ loggedOut: boolean }>('/api/v1/auth/logout', { method: 'POST' }, true),
   me: () => apiFetch<{ user: User; storagePool: StoragePoolInfo; chunkSizeBytes: number }>('/api/v1/auth/me', { method: 'GET' }, true),
+  updateProfile: (profile: Pick<User, 'username' | 'email' | 'displayName'>, currentPassword: string) =>
+    apiFetch<typeof profile>('/api/v1/auth/profile', { method: 'PATCH', body: JSON.stringify({ ...profile, currentPassword }) }),
   changePassword: (currentPassword: string, newPassword: string, revokeOtherSessions: boolean) =>
     apiFetch<{ updated: boolean }>('/api/v1/auth/password', {
       method: 'PATCH',
@@ -156,6 +177,40 @@ export interface ListNodesQuery {
   sortOrder?: 'asc' | 'desc';
   page?: number;
   pageSize?: number;
+}
+
+async function transferNodes(
+  operation: 'move' | 'copy',
+  nodeIds: string[],
+  targetParentId: string | null,
+  options?: TransferOptions,
+): Promise<DriveNode[]> {
+  const path = `/api/v1/nodes/${operation}`;
+  const send = (policy?: TransferOptions) => apiFetch<DriveNode[]>(path, {
+    method: 'POST',
+    body: JSON.stringify({ nodeIds, targetParentId, ...policy }),
+  });
+
+  try {
+    return await send(options);
+  } catch (error) {
+    // A legacy decoder rejects the added field before changing any files.
+    if (options?.conflictPolicy !== 'ask' || options.replacements !== undefined
+      || !(error instanceof ApiRequestError) || error.status !== 400 || error.code !== 'INVALID_JSON'
+      || !error.serverMessage.endsWith('json: unknown field "conflictPolicy"')) {
+      throw error;
+    }
+  }
+
+  try {
+    return await send();
+  } catch (error) {
+    if (operation === 'move' && error instanceof ApiRequestError && error.code === 'NAME_CONFLICT') {
+      throw new ApiRequestError(error.status, 'TRANSFER_CONFLICT_UNSUPPORTED',
+        'Nama sudah dipakai. Perbarui backend Dikaricloud untuk memilih Simpan keduanya atau Timpa file.');
+    }
+    throw error;
+  }
 }
 
 export const nodesApi = {
@@ -200,16 +255,10 @@ export const nodesApi = {
       method: 'PUT',
       body: JSON.stringify({ content, expectedSha256 }),
     }),
-  move: (nodeIds: string[], targetParentId: string | null) =>
-    apiFetch<DriveNode[]>('/api/v1/nodes/move', {
-      method: 'POST',
-      body: JSON.stringify({ nodeIds, targetParentId }),
-    }),
-  copy: (nodeIds: string[], targetParentId: string | null) =>
-    apiFetch<DriveNode[]>('/api/v1/nodes/copy', {
-      method: 'POST',
-      body: JSON.stringify({ nodeIds, targetParentId }),
-    }),
+  move: (nodeIds: string[], targetParentId: string | null, options?: TransferOptions) =>
+    transferNodes('move', nodeIds, targetParentId, options),
+  copy: (nodeIds: string[], targetParentId: string | null, options?: TransferOptions) =>
+    transferNodes('copy', nodeIds, targetParentId, options),
   trash: (nodeIds: string[]) =>
     apiFetch<{ trashedCount: number }>('/api/v1/nodes/trash', {
       method: 'POST',
@@ -401,7 +450,43 @@ export const sharesApi = {
     }),
 };
 
+export interface SharedCopyItem {
+  shareId: string;
+  nodeId: string;
+}
+
 export const sharedWithMeApi = {
+  archiveAction: '/api/v1/shared-with-me/archive',
+  capabilities: async (signal: AbortSignal): Promise<{ copy: boolean; archive: boolean } | null> => {
+    const response = await fetch('/api/v1/shared-with-me/copy', {
+      credentials: 'include',
+      signal,
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (response.status === 404) return { copy: false, archive: false };
+    // Earlier copy-capable servers advertised POST via the router's 405 response.
+    if (response.status === 405) {
+      const copy = response.headers.get('Allow')?.split(',').some(method => method.trim() === 'POST') ?? false;
+      return { copy, archive: false };
+    }
+    if (!response.ok) return null;
+    const payload: { data?: { supported?: boolean; archiveSupported?: boolean } } = await response.json();
+    if (typeof payload.data?.supported !== "boolean") return null;
+    return { copy: payload.data.supported, archive: payload.data.archiveSupported === true };
+  },
+  copy: async (items: SharedCopyItem[], targetParentId: string | null, options?: TransferOptions) => {
+    try {
+      return await apiFetch<DriveNode[]>('/api/v1/shared-with-me/copy', {
+        method: 'POST',
+        body: JSON.stringify({ items, targetParentId, ...options }),
+      });
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 404 && error.serverMessage === 'Endpoint API tidak ditemukan.') {
+        throw new ApiRequestError(404, 'SHARED_COPY_UNSUPPORTED', 'Perbarui backend Dikaricloud untuk menyalin item yang dibagikan.');
+      }
+      throw error;
+    }
+  },
   list: () => apiFetch<SharedWithMeItem[]>('/api/v1/shared-with-me'),
   browse: (shareId: string, folderId?: string | null) =>
     apiFetch<SharedWithMeBrowseResult>(

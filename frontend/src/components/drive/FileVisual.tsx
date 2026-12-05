@@ -57,7 +57,7 @@ function FolderSample({ cover, large, source }: { cover?: DriveNode['folderCover
   if (cover) {
     if (showThumb) {
       media = (
-        <img
+        <img draggable={false}
           alt=""
           loading="lazy"
           src={source.thumbnailUrl(cover.id, cover.updatedAt)}
@@ -66,7 +66,7 @@ function FolderSample({ cover, large, source }: { cover?: DriveNode['folderCover
       );
     } else if (showImageStream) {
       media = (
-        <img
+        <img draggable={false}
           alt=""
           loading="lazy"
           src={source.streamUrl(cover.id)}
@@ -75,7 +75,7 @@ function FolderSample({ cover, large, source }: { cover?: DriveNode['folderCover
       );
     } else if (showVideoStream) {
       media = visible ? (
-        <video
+        <video draggable={false}
           muted
           playsInline
           preload="metadata"
@@ -172,7 +172,7 @@ function ContentSample({ node, large, source }: { node: FileVisualNode; large: b
   }, [visible, node.id, video, text, failed]);
   return <span ref={ref} className={'content-sample' + (large ? ' large' : '')} aria-hidden="true">
     {video && visible && !failed
-      ? <video muted playsInline preload="metadata" src={source.streamUrl(node.id) + '#t=0.1'} onError={() => setFailed(true)} />
+      ? <video draggable={false} muted playsInline preload="metadata" src={source.streamUrl(node.id) + '#t=0.1'} onError={() => setFailed(true)} />
       : text ? <span className="sample-page">{text}</span>
       : <FileTypeBadge type={node.type} mimeType={node.mimeType} extension={node.extension} />}
   </span>;
@@ -207,7 +207,7 @@ export function FileVisual({
     const photo = node.isSafeStream && node.mimeType.startsWith('image/');
     const src = node.hasThumbnail && failedUrl !== thumb ? thumb : photo ? source.streamUrl(node.id) : '';
     if (src && src !== failedUrl) {
-      return <img src={src} loading="lazy" alt="" onError={() => setFailedUrl(src)}
+      return <img draggable={false} src={src} loading="lazy" alt="" onError={() => setFailedUrl(src)}
         className={large ? 'size-full object-cover' : 'size-8 shrink-0 rounded object-cover'} />;
     }
     if (node.isTextPreviewable || (node.isSafeStream && node.mimeType.startsWith('video/'))) {
