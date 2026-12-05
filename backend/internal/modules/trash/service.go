@@ -314,104 +314,111 @@ func (s *Service) RestoreNodes(ctx context.Context, userID string, nodeIDs []str
 			continue
 		}
 
-		var name, nodeType string
-		var origParentID *string
-		err := s.db.QueryRowContext(ctx, `
-			SELECT name, type, orig_parent_id
-			FROM nodes
-			WHERE id = ? AND user_id = ? AND is_trashed = 1 AND trash_root_item = 1
-		`, nid, userID).Scan(&name, &nodeType, &origParentID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nodes.ErrNodeNotFound
-		}
+		item, err := s.restoreNode(ctx, userID, nid, now)
 		if err != nil {
 			return nil, err
 		}
-
-		// Check if original parent still exists and is active; otherwise fall back to user root
-		var dstParentID *string
-		var dstParentRel string
-		if origParentID != nil && *origParentID != "" {
-			if pNode, pErr := s.nodesSvc.GetActiveNode(ctx, userID, *origParentID); pErr == nil && pNode.Type == "FOLDER" {
-				dstParentID = &pNode.ID
-				dstParentRel = pNode.RelPath
-			}
+		if item != nil {
+			restored = append(restored, *item)
 		}
+	}
+	return restored, nil
+}
 
-		finalName, err := s.nodesSvc.FindUniqueSiblingName(ctx, userID, dstParentID, name, "Restored")
-		if err != nil {
+func (s *Service) restoreNode(ctx context.Context, userID, nid, now string) (*nodes.Node, error) {
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// Lock the catalog before choosing a path so moving or trashing the parent cannot race restore.
+	var name, nodeType string
+	var origParentID *string
+	err = tx.QueryRowContext(ctx, `
+		UPDATE nodes SET orig_parent_id = orig_parent_id
+		WHERE id = ? AND user_id = ? AND is_trashed = 1 AND trash_root_item = 1
+		RETURNING name, type, orig_parent_id
+	`, nid, userID).Scan(&name, &nodeType, &origParentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nodes.ErrNodeNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var dstParentID *string
+	var dstParentRel string
+	if origParentID != nil {
+		err := tx.QueryRowContext(ctx, `SELECT rel_path FROM nodes
+			WHERE id=? AND user_id=? AND type='FOLDER' AND is_trashed=0`, *origParentID, userID).Scan(&dstParentRel)
+		switch {
+		case err == nil:
+			dstParentID = origParentID
+		case !errors.Is(err, sql.ErrNoRows):
 			return nil, err
 		}
+	}
+	finalName, err := nodes.FindUniqueSiblingName(ctx, tx, userID, dstParentID, name, "Restored")
+	if err != nil {
+		return nil, err
+	}
 
-		newRelPath := finalName
-		if dstParentRel != "" {
-			newRelPath = dstParentRel + "/" + finalName
-		}
+	newRelPath := finalName
+	if dstParentRel != "" {
+		newRelPath = dstParentRel + "/" + finalName
+	}
+	trashDisk, err := storage.ResolveUserTrash(s.cfg.DataDir, userID, nid)
+	if err != nil {
+		return nil, err
+	}
+	dstDisk, err := storage.ResolveUserFile(s.cfg.DataDir, userID, newRelPath)
+	if err != nil {
+		return nil, err
+	}
 
-		trashDisk, err := storage.ResolveUserTrash(s.cfg.DataDir, userID, nid)
-		if err != nil {
-			return nil, err
-		}
-		dstDisk, err := storage.ResolveUserFile(s.cfg.DataDir, userID, newRelPath)
-		if err != nil {
-			return nil, err
-		}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE nodes
+		SET parent_id = ?, name = ?, rel_path = ?, is_trashed = 0, trash_root_item = 0,
+		    trashed_at = NULL, orig_parent_id = NULL, orig_path = NULL, updated_at = ?
+		WHERE id = ? AND user_id = ? AND is_trashed=1 AND trash_root_item=1
+		  AND NOT EXISTS (SELECT 1 FROM pending_trash_purges WHERE node_id=nodes.id)
+	`, dstParentID, finalName, newRelPath, now, nid, userID)
+	if err != nil {
+		return nil, err
+	}
 
-		tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
-		if err != nil {
-			return nil, err
-		}
-
-		result, err := tx.ExecContext(ctx, `
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return nil, nodes.ErrNodeChanged
+	}
+	if nodeType == "FOLDER" {
+		_, err = tx.ExecContext(ctx, `
+			WITH RECURSIVE subtree(id, new_path) AS (
+				SELECT id, ? || '/' || name
+				FROM nodes
+				WHERE parent_id = ? AND user_id = ? AND is_trashed = 1 AND trash_root_item = 0
+				UNION ALL
+				SELECT c.id, p.new_path || '/' || c.name
+				FROM nodes c
+				JOIN subtree p ON c.parent_id = p.id
+				WHERE c.user_id = ? AND c.is_trashed = 1 AND c.trash_root_item = 0
+			)
 			UPDATE nodes
-			SET parent_id = ?, name = ?, rel_path = ?, is_trashed = 0, trash_root_item = 0,
-			    trashed_at = NULL, orig_parent_id = NULL, orig_path = NULL, updated_at = ?
-			WHERE id = ? AND user_id = ? AND is_trashed=1 AND trash_root_item=1
-			  AND NOT EXISTS (SELECT 1 FROM pending_trash_purges WHERE node_id=nodes.id)
-		`, dstParentID, finalName, newRelPath, now, nid, userID)
+			SET rel_path = s.new_path,
+			    is_trashed = 0, trash_root_item = 0, trashed_at = NULL, orig_path = NULL, updated_at = ?
+			FROM subtree s WHERE nodes.id = s.id
+		`, newRelPath, nid, userID, userID, now)
 		if err != nil {
-			_ = tx.Rollback()
 			return nil, err
-		}
-
-		if n, e := result.RowsAffected(); e != nil || n != 1 {
-			_ = tx.Rollback()
-			return nil, nodes.ErrNodeChanged
-		}
-		if nodeType == "FOLDER" {
-			_, err = tx.ExecContext(ctx, `
-				WITH RECURSIVE subtree(id, new_path) AS (
-					SELECT id, ? || '/' || name
-					FROM nodes
-					WHERE parent_id = ? AND user_id = ? AND is_trashed = 1 AND trash_root_item = 0
-					UNION ALL
-					SELECT c.id, p.new_path || '/' || c.name
-					FROM nodes c
-					JOIN subtree p ON c.parent_id = p.id
-					WHERE c.user_id = ? AND c.is_trashed = 1 AND c.trash_root_item = 0
-				)
-				UPDATE nodes
-				SET rel_path = s.new_path,
-				    is_trashed = 0, trash_root_item = 0, trashed_at = NULL, orig_path = NULL, updated_at = ?
-				FROM subtree s WHERE nodes.id = s.id
-			`, newRelPath, nid, userID, userID, now)
-			if err != nil {
-				_ = tx.Rollback()
-				return nil, err
-			}
-		}
-
-		if err := storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, trashDisk, dstDisk); err != nil {
-			_ = tx.Rollback()
-			return nil, fmt.Errorf("restore physical file: %w", err)
-		}
-
-		if node, gErr := s.nodesSvc.GetActiveNode(ctx, userID, nid); gErr == nil {
-			restored = append(restored, *node)
 		}
 	}
 
-	return restored, nil
+	if err := storage.CommitFileMove(ctx, s.db, tx, s.cfg.DataDir, trashDisk, dstDisk); err != nil {
+		return nil, fmt.Errorf("restore physical file: %w", err)
+	}
+
+	item, _ := s.nodesSvc.GetActiveNode(context.WithoutCancel(ctx), userID, nid)
+	return item, nil
 }
 
 func (s *Service) DeletePermanent(ctx context.Context, userID string, nodeIDs []string, deleteAll bool) (int, int64, error) {

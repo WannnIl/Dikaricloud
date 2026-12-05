@@ -21,8 +21,8 @@ const (
 	argonKeyLen      uint32 = 32
 )
 
-// Precomputed dummy hash used during login when username does not exist to prevent timing enumeration.
-var dummyHash string
+// Use the normal Argon2id cost for an unknown account. The computed result is ignored.
+const dummyHash = "$argon2id$v=19$m=65536,t=3,p=2$YW50aS1lbnVtZXJhdGlvbg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 var ErrPasswordBusy = errors.New("server sedang sibuk memeriksa kata sandi. Coba lagi sebentar")
 
@@ -47,13 +47,6 @@ func passwordKey(ctx context.Context, plain, salt []byte, iterations, memory uin
 		return nil, err
 	}
 	return argon2.IDKey(plain, salt, iterations, memory, parallelism, length), nil
-}
-
-func init() {
-	h, err := HashPassword(context.Background(), "dummy-timing-guard-password-not-valid")
-	if err == nil {
-		dummyHash = h
-	}
 }
 
 func HashPassword(ctx context.Context, plain string) (string, error) {

@@ -238,7 +238,9 @@ func (h *Handler) DownloadSharedWithMe(w http.ResponseWriter, r *http.Request) {
 		}
 		h.logSharedNodeAction(r, "INTERNAL_SHARE_DOWNLOAD", shareID, rec.OwnerID, target)
 		nodes.SetAttachmentHeaders(w, target.Name+".zip", "application/zip")
-		_ = storage.StreamZip(r.Context(), w, entries)
+		if err := storage.StreamZip(r.Context(), w, entries); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 	f, err := h.svc.openSharedFile(r.Context(), target, guard)
@@ -341,13 +343,20 @@ func (h *Handler) UploadFileSharedWithMe(w http.ResponseWriter, r *http.Request)
 		h.writeInternalShareErr(w, ErrEditorRequired)
 		return
 	}
-	available, err := h.svc.nodesSvc.AvailableUploadBytes(r.Context(), rec.OwnerID)
+	available, release, err := h.svc.reserveSharedUpload(r.Context(), rec.OwnerID, r.ContentLength)
 	if err != nil {
 		response.InternalError(w)
 		return
 	}
+	defer release()
 	const formOverhead = 1 << 20
-	r.Body = http.MaxBytesReader(w, r.Body, min(available, math.MaxInt64-formOverhead)+formOverhead)
+	bodyLimit := min(available, math.MaxInt64-formOverhead) + formOverhead
+	if r.ContentLength > bodyLimit {
+		h.writeInternalShareErr(w, nodes.ErrQuotaExceeded)
+		return
+	}
+	body := sharedUploadBody{ReadCloser: r.Body, response: http.NewResponseController(w)}
+	r.Body = http.MaxBytesReader(w, body, bodyLimit)
 	reader, err := r.MultipartReader()
 	if err != nil {
 		response.BadRequest(w, "INVALID_MULTIPART", "Gagal membaca form upload file.")
@@ -441,6 +450,10 @@ func (h *Handler) UploadFileSharedWithMe(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) writeSharedMultipartError(w http.ResponseWriter, err error) {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		response.Error(w, http.StatusRequestTimeout, "UPLOAD_TIMEOUT", "Tidak ada data unggahan yang diterima dalam batas waktu.", nil)
+		return
+	}
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		h.writeInternalShareErr(w, nodes.ErrQuotaExceeded)

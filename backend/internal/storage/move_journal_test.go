@@ -102,3 +102,76 @@ func TestRecoverInterruptedFileReplacement(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverInterruptedFileRevision(t *testing.T) {
+	for _, test := range []struct {
+		name                                                 string
+		committed, stagedSource, visibleRevision, keepSource bool
+	}{
+		{name: "before installing", stagedSource: true, keepSource: true},
+		{name: "after rename", visibleRevision: true, keepSource: true},
+		{name: "after linking", stagedSource: true, visibleRevision: true, keepSource: true},
+		{name: "after committing", committed: true, stagedSource: true, visibleRevision: true, keepSource: true},
+		{name: "discard text draft", visibleRevision: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			db, err := database.Open(filepath.Join(t.TempDir(), "catalog.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			contents := map[string]string{"backup": "old revision"}
+			if test.stagedSource {
+				contents["source"] = "new revision"
+			}
+			if test.visibleRevision {
+				contents["destination"] = "new revision"
+			}
+			for name, body := range contents {
+				if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := filepath.Join(root, ".moves")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			intent := fileMove{Source: "source", Destination: "destination", Backup: "backup", Revision: true, KeepSource: test.keepSource}
+			raw, err := json.Marshal(intent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := "intent-revision.json"
+			if err := os.WriteFile(filepath.Join(dir, key), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if test.committed {
+				if _, err := db.Exec("INSERT INTO completed_file_moves VALUES(?)", key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := RecoverFileMoves(context.Background(), db, root); err != nil {
+				t.Fatal(err)
+			}
+			want := "old revision"
+			if test.committed {
+				want = "new revision"
+			}
+			if raw, err := os.ReadFile(filepath.Join(root, "destination")); err != nil || string(raw) != want {
+				t.Fatalf("destination %q: %v", raw, err)
+			}
+			raw, err = os.ReadFile(filepath.Join(root, "source"))
+			if test.keepSource && !test.committed {
+				if err != nil || string(raw) != "new revision" {
+					t.Fatalf("source %q: %v", raw, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("source was not cleaned: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "backup")); !os.IsNotExist(err) {
+				t.Fatalf("backup was not cleaned: %v", err)
+			}
+		})
+	}
+}

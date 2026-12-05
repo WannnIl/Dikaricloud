@@ -50,7 +50,7 @@ func (s *streamCatalog) applyRemoteMoves(remote map[string]node, local map[strin
 		} else if ids[src] != old {
 			err = fmt.Errorf("identitas lokal berubah: %w", errConflict)
 		} else {
-			err = s.moveStreamEntry(src, dest, old)
+			err = s.moveStreamEntry(src, dest, old, streamRecord(remote[dest]))
 		}
 		if err != nil {
 			if firstErr == nil {
@@ -81,7 +81,7 @@ func (s *streamCatalog) applyRemoteMoves(remote map[string]node, local map[strin
 	return changed, firstErr
 }
 
-func (s *streamCatalog) moveStreamEntry(src, dest string, expected record) error {
+func (s *streamCatalog) moveStreamEntry(src, dest string, expected, remoteRevision record) error {
 	from, err := lockStreamParents(s.root, src)
 	if err != nil {
 		return err
@@ -110,7 +110,9 @@ func (s *streamCatalog) moveStreamEntry(src, dest string, expected record) error
 	}
 	// Creating or restoring a child makes a directory out of sync. Moving the
 	// same directory entry preserves all of its children, including local edits.
-	if !expected.Folder && !cs.InSync {
+	// A rename of the same server revision can carry local changes to the new
+	// path. Reconciliation there still uploads with the original revision guard.
+	if !expected.Folder && !cs.InSync && remoteRevision != expected {
 		return fmt.Errorf("perubahan lokal menunggu sinkronisasi: %w", errConflict)
 	}
 	name, err := windows.UTF16FromString(filepath.Join(s.root, filepath.FromSlash(dest)))

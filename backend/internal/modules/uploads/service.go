@@ -60,14 +60,15 @@ type SessionStatus struct {
 }
 
 type Service struct {
-	db       *sql.DB
-	cfg      *config.Config
-	nodesSvc *nodes.Service
-	thumbs   *media.ThumbnailService
-	staging  sync.RWMutex    // Serialize physical reservation admission with acknowledged writes.
-	locks    [256]sync.Mutex // Stable even across late chunk retries and session expiry.
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	db                    *sql.DB
+	cfg                   *config.Config
+	nodesSvc              *nodes.Service
+	thumbs                *media.ThumbnailService
+	staging               sync.RWMutex // Serialize physical reservation admission with acknowledged writes.
+	transientStagingBytes int64
+	locks                 [256]sync.Mutex // Stable even across late chunk retries and session expiry.
+	stopOnce              sync.Once
+	stopCh                chan struct{}
 }
 
 func NewService(db *sql.DB, cfg *config.Config, nodesSvc *nodes.Service, thumbs *media.ThumbnailService) *Service {
@@ -200,7 +201,7 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 	if err != nil {
 		return nil, err
 	}
-	diskBudget := max(int64(min(disk.FreeBytes, uint64(math.MaxInt64)))-nodes.UploadDiskMargin, 0)
+	diskBudget := max(int64(min(disk.FreeBytes, uint64(math.MaxInt64)))-nodes.UploadDiskMargin-s.transientStagingBytes, 0)
 
 	uploadID := id.NewUUID()
 	tempPath := filepath.Join(s.cfg.UploadsDir(), uploadID+".part")
@@ -209,7 +210,10 @@ func (s *Service) InitUpload(ctx context.Context, in InitInput) (*SessionStatus,
 	if err != nil {
 		return nil, fmt.Errorf("create staging file: %w", err)
 	}
-	_ = f.Close()
+	if err := errors.Join(f.Sync(), f.Close(), storage.SyncDirectory(s.cfg.UploadsDir())); err != nil {
+		_ = os.Remove(tempPath)
+		return nil, err
+	}
 
 	bitmap := newBitmap(totalChunks)
 	bitmapHex := hex.EncodeToString(bitmap)
@@ -307,7 +311,7 @@ func (s *Service) ExpectedChunkLength(ctx context.Context, userID, uploadID stri
 	return min(chunkSize, totalSize-int64(chunkIndex)*chunkSize), nil
 }
 
-func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunkIndex int, data []byte, expectedSHA256 string) (*SessionStatus, error) {
+func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunkIndex int, data []byte, expectedSHA256 string, includeStatus bool) (*SessionStatus, error) {
 	mu := s.lockFor(uploadID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -338,39 +342,58 @@ func (s *Service) WriteChunk(ctx context.Context, userID, uploadID string, chunk
 	s.staging.RLock()
 	defer s.staging.RUnlock()
 
-	// Direct offset WriteAt onto the staging file.
+	now := time.Now().UTC()
+	newExpires := now.Add(s.cfg.UploadSessionTTL).Format(time.RFC3339)
+	staged := rec.stagedBytes.Int64
+	if !rec.stagedBytes.Valid {
+		uploaded := listUploadedChunks(rec.bitmap, rec.totalChunks)
+		staged = stagedChunkBytes(len(uploaded), hasChunkBit(rec.bitmap, rec.totalChunks-1), rec.totalSize, rec.chunkSize, rec.totalChunks)
+	}
+	save := func() error {
+		result, err := s.db.ExecContext(ctx, `
+			UPDATE upload_sessions
+			SET uploaded_bitmap = ?, staged_bytes = ?, expires_at = ?, updated_at = ?
+			WHERE id = ? AND user_id = ?
+		`, hex.EncodeToString(rec.bitmap), staged, newExpires, now.Format(time.RFC3339), uploadID, userID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return errors.Join(ErrUploadNotFound, err)
+		}
+		return nil
+	}
+	if hasChunkBit(rec.bitmap, chunkIndex) {
+		// A retry may replace the bytes. Clear the old acknowledgement before modifying them.
+		rec.bitmap[chunkIndex/8] &^= 1 << (chunkIndex % 8)
+		staged -= expectedLen
+		if err := save(); err != nil {
+			return nil, err
+		}
+	}
+
 	f, err := os.OpenFile(rec.tempPath, os.O_WRONLY, 0o640)
 	if err != nil {
 		return nil, ErrUploadNotFound
 	}
 	offset := int64(chunkIndex) * rec.chunkSize
-	_, wErr := f.WriteAt(data, offset)
-	closeErr := f.Close()
-	if wErr != nil {
-		return nil, fmt.Errorf("write chunk at offset %d: %w", offset, wErr)
+	_, writeErr := f.WriteAt(data, offset)
+	if writeErr == nil {
+		writeErr = f.Sync()
 	}
-	if closeErr != nil {
-		return nil, closeErr
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return nil, fmt.Errorf("persist chunk at offset %d: %w", offset, err)
 	}
 
 	setChunkBit(rec.bitmap, chunkIndex)
-	uploaded := listUploadedChunks(rec.bitmap, rec.totalChunks)
-	staged := stagedChunkBytes(len(uploaded), hasChunkBit(rec.bitmap, rec.totalChunks-1), rec.totalSize, rec.chunkSize, rec.totalChunks)
-	bitmapHex := hex.EncodeToString(rec.bitmap)
-	now := time.Now().UTC()
-	newExpires := now.Add(s.cfg.UploadSessionTTL).Format(time.RFC3339)
-
-	result, err := s.db.ExecContext(ctx, `
-		UPDATE upload_sessions
-		SET uploaded_bitmap = ?, staged_bytes = ?, expires_at = ?, updated_at = ?
-		WHERE id = ? AND user_id = ?
-	`, bitmapHex, staged, newExpires, now.Format(time.RFC3339), uploadID, userID)
-	if err != nil {
+	staged += expectedLen
+	if err := save(); err != nil {
 		return nil, err
 	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return nil, errors.Join(ErrUploadNotFound, err)
+	if !includeStatus {
+		return nil, nil
 	}
+	uploaded := listUploadedChunks(rec.bitmap, rec.totalChunks)
 	return &SessionStatus{
 		UploadID:       rec.id,
 		FileName:       rec.fileName,
@@ -473,9 +496,9 @@ func (s *Service) completeUpload(ctx context.Context, userID, uploadID, conflict
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return nil, ErrUploadNotFound
 	}
-	var nodeID, backup string
+	var nodeID string
 	if strings.EqualFold(conflictPolicy, "overwrite") {
-		nodeID, backup, err = p.replaceExisting(parent, rec.fileName, file)
+		nodeID, err = p.replaceExisting(parent, rec.fileName, file)
 		if err != nil {
 			return nil, err
 		}
@@ -499,9 +522,6 @@ func (s *Service) completeUpload(ctx context.Context, userID, uploadID, conflict
 	}
 	if err := p.commit(); err != nil {
 		return nil, err
-	}
-	if backup != "" {
-		_ = os.Remove(backup)
 	}
 	return s.completedNode(ctx, userID, nodeID, condition)
 }
@@ -535,6 +555,7 @@ type sessionRow struct {
 	chunkSize        int64
 	totalChunks      int
 	bitmap           []byte
+	stagedBytes      sql.NullInt64
 	tempPath         string
 	expiresAt        string
 }
@@ -545,12 +566,12 @@ func (s *Service) loadSession(ctx context.Context, userID, uploadID string) (*se
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, user_id, target_parent_id, file_name, total_size, chunk_size, total_chunks, uploaded_bitmap, expires_at, replacement_guard
+		SELECT id, user_id, target_parent_id, file_name, total_size, chunk_size, total_chunks, uploaded_bitmap, expires_at, replacement_guard, staged_bytes
 		FROM upload_sessions
 		WHERE id = ? AND user_id = ? AND expires_at > ?
 	`, uploadID, userID, nowStr).Scan(
 		&r.id, &r.userID, &r.targetParentID, &r.fileName,
-		&r.totalSize, &r.chunkSize, &r.totalChunks, &bitmapHex, &r.expiresAt, &r.replacementGuard,
+		&r.totalSize, &r.chunkSize, &r.totalChunks, &bitmapHex, &r.expiresAt, &r.replacementGuard, &r.stagedBytes,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUploadNotFound
@@ -565,6 +586,7 @@ func (s *Service) loadSession(ctx context.Context, userID, uploadID string) (*se
 	bm, err := hex.DecodeString(bitmapHex)
 	if err != nil || len(bm) < (r.totalChunks+7)/8 {
 		bm = newBitmap(r.totalChunks)
+		r.stagedBytes = sql.NullInt64{}
 	}
 	r.bitmap = bm
 	return &r, nil

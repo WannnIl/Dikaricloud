@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -429,32 +430,14 @@ func (s *Service) DeleteUser(ctx context.Context, actorAdminID, targetUserID str
 		}
 	}
 
-	rows, err := tx.QueryContext(ctx, `
-		SELECT id, 'thumb' FROM nodes WHERE user_id = ? AND type = 'FILE'
-		UNION ALL
-		SELECT id, 'upload' FROM upload_sessions WHERE user_id = ?
-	`, targetUserID, targetUserID)
-	if err != nil {
-		return err
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO pending_account_cleanup (user_id, kind, entry_id)
+		SELECT ?1, 'user', ?1
+		UNION ALL SELECT ?1, 'thumb', id FROM nodes WHERE user_id=?1 AND type='FILE'
+		UNION ALL SELECT ?1, 'upload', id FROM upload_sessions WHERE user_id=?1
+	`, targetUserID); err != nil {
+		return fmt.Errorf("queue account cleanup: %w", err)
 	}
-	var files []string
-	for rows.Next() {
-		var id, kind string
-		if err := rows.Scan(&id, &kind); err != nil {
-			rows.Close()
-			return err
-		}
-		if kind == "upload" {
-			files = append(files, filepath.Join(s.cfg.UploadsDir(), id+".part"))
-		} else {
-			files = append(files, filepath.Join(s.cfg.ThumbsDir(), id+".jpg"), filepath.Join(s.cfg.ThumbsDir(), id))
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
 	if _, err := tx.ExecContext(ctx, "DELETE FROM users WHERE id = ?", targetUserID); err != nil {
 		return fmt.Errorf("delete user row: %w", err)
 	}
@@ -462,18 +445,97 @@ func (s *Service) DeleteUser(ctx context.Context, actorAdminID, targetUserID str
 		return err
 	}
 
-	userDir := filepath.Join(s.cfg.DataDir, "users", targetUserID)
-	cleanupErr := os.RemoveAll(userDir)
-	for _, file := range files {
-		if err := os.RemoveAll(file); err != nil {
-			cleanupErr = errors.Join(cleanupErr, err)
+	if err := s.cleanupPendingAccounts(ctx, targetUserID); err != nil {
+		log.Printf("[ACCOUNT-GC] %v", err)
+	}
+	return nil
+}
+
+// RetryAccountCleanup removes data left after account deletion, including after a restart.
+func (s *Service) RetryAccountCleanup(ctx context.Context) error {
+	return s.cleanupPendingAccounts(ctx, "")
+}
+
+func (s *Service) cleanupPendingAccounts(ctx context.Context, userID string) error {
+	var after int64
+	var cleanupErr error
+	for {
+		rows, err := s.db.QueryContext(ctx, `SELECT seq, kind, entry_id FROM pending_account_cleanup
+			WHERE seq > ? AND (? = '' OR user_id = ?) ORDER BY seq LIMIT 256`, after, userID, userID)
+		if err != nil {
+			return errors.Join(cleanupErr, err)
+		}
+		type entry struct {
+			seq      int64
+			kind, id string
+		}
+		var pending []entry
+		for rows.Next() {
+			var item entry
+			if err := rows.Scan(&item.seq, &item.kind, &item.id); err != nil {
+				rows.Close()
+				return errors.Join(cleanupErr, err)
+			}
+			pending = append(pending, item)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil || len(pending) == 0 {
+			return errors.Join(cleanupErr, err)
+		}
+		for _, item := range pending {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(cleanupErr, err)
+			}
+			err := s.removeAccountEntry(ctx, item.kind, item.id)
+			if err == nil {
+				_, err = s.db.ExecContext(ctx, "DELETE FROM pending_account_cleanup WHERE seq=?", item.seq)
+			}
+			if err != nil && cleanupErr == nil {
+				cleanupErr = fmt.Errorf("cleanup account data (%s %s): %w", item.kind, item.id, err)
+			}
+			after = item.seq
 		}
 	}
-	return cleanupErr
+}
+
+func (s *Service) removeAccountEntry(ctx context.Context, kind, entryID string) error {
+	if !filepath.IsLocal(entryID) || entryID == "." || strings.ContainsAny(entryID, "/\\") {
+		return storage.ErrPathTraversal
+	}
+	if kind == "upload" {
+		if err := database.RemoveUploadStaging(ctx, s.db, s.cfg.UploadsDir(), entryID); err != nil {
+			return err
+		}
+		return storage.SyncDirectory(s.cfg.UploadsDir())
+	}
+	root, err := os.OpenRoot(s.cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	switch kind {
+	case "user":
+		if err := root.RemoveAll(filepath.Join("users", entryID)); err != nil {
+			return err
+		}
+		return storage.SyncDirectory(s.cfg.UsersDir())
+	case "thumb":
+		if err := errors.Join(root.RemoveAll(filepath.Join("thumbs", entryID)), root.RemoveAll(filepath.Join("thumbs", entryID+".jpg"))); err != nil {
+			return err
+		}
+		return storage.SyncDirectory(s.cfg.ThumbsDir())
+	default:
+		return errors.New("unknown account cleanup entry")
+	}
 }
 
 func (s *Service) Optimize(ctx context.Context) (map[string]any, error) {
-	return database.OptimizeAndReconcile(ctx, s.db, s.cfg.UploadsDir())
+	result, err := database.OptimizeAndReconcile(ctx, s.db, s.cfg.UploadsDir())
+	if err != nil {
+		return nil, err
+	}
+	return result, s.RetryAccountCleanup(ctx)
 }
 
 func (s *Service) CreateBackup(ctx context.Context) (*database.BackupInfo, error) {

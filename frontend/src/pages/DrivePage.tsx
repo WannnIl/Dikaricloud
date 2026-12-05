@@ -30,7 +30,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { ApiRequestError, nodesApi, sharedWithMeApi, type SharedCopyItem } from '../api/client';
+import { ApiRequestError, remainingSharedCopyItems, nodesApi, sharedWithMeApi, type SharedCopyItem } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { CollectionEmpty } from '../components/layout/CollectionLayout';
 import { FileVisual } from '../components/drive/FileVisual';
@@ -430,6 +430,9 @@ export function DrivePage() {
       const changed = await moveOrCopyItems(clipboard.mode, ids, targetParentId, clipboard.sharedItems);
       if (changed && clipboard.mode === 'move') setClipboard?.(current => current === clipboard ? null : current);
     } catch (error) {
+      const remaining = clipboard.sharedItems && remainingSharedCopyItems(clipboard.sharedItems, error);
+      if (remaining) setClipboard?.(current => current === clipboard
+        ? { mode: 'copy', ids: remaining.map(item => item.nodeId), sharedItems: remaining } : current);
       showToast('error', error instanceof Error ? error.message : t('Gagal menempel item.', 'Could not paste items.'));
     }
   }, [clipboard, currentParentId, items, moveOrCopyItems, setClipboard, showToast, t]);

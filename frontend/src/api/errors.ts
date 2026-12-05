@@ -34,6 +34,7 @@ const englishErrors: Record<string, string> = {
   PREVIEW_FAILED: 'Could not load the text preview.',
   QUOTA_EXCEEDED: 'There is not enough storage space or quota.',
   RATE_LIMITED: 'Too many attempts. Wait a moment and try again.',
+  SHARED_COPY_PARTIAL: 'Some items were copied. Try again to copy the remaining items.',
   SHARED_COPY_UNSUPPORTED: 'Update the Dikaricloud backend to copy shared items.',
   SHARE_DOWNLOAD_LIMIT_REACHED: 'This link has reached its download limit.',
   SHARE_EXPIRED: 'This share link has expired.',

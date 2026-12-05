@@ -16,7 +16,7 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
-import { ApiRequestError, sharedWithMeApi, type SharedCopyItem } from '../api/client';
+import { ApiRequestError, remainingSharedCopyItems, sharedWithMeApi, type SharedCopyItem } from '../api/client';
 import { DriveCommandMenu } from '../components/drive/DriveCommandMenu';
 import { DriveDialog } from '../components/drive/DriveDialog';
 import { FolderPickerModal } from '../components/drive/FolderPickerModal';
@@ -308,6 +308,21 @@ function SharedFolderView() {
 
   const selectedRefs = useMemo(() => sharedRefsFor(selectedIds), [sharedRefsFor, selectedIds]);
   const multipleSelected = selectedRefs.length > 1;
+  const showArchiveError = (frame: HTMLIFrameElement) => {
+    const doc = frame.contentDocument;
+    if (!doc || doc.URL === 'about:blank') return;
+    const raw = doc.querySelector('pre')?.textContent;
+    if (raw) {
+      try {
+        const { error } = JSON.parse(raw);
+        if (typeof error?.code === 'string' && typeof error.message === 'string') {
+          showToast('error', new ApiRequestError(400, error.code, error.message).message);
+          return;
+        }
+      } catch { /* A proxy may return a different error page. */ }
+    }
+    showToast('error', t('ZIP gagal diunduh. Coba lagi.', 'Could not download the ZIP. Try again.'));
+  };
   const selectedDownload = selectedRefs[0];
   const openCopyPicker = (ids: ReadonlySet<string>) => {
     const refs = sharedRefsFor(ids);
@@ -324,7 +339,17 @@ function SharedFolderView() {
 
   const copyToDrive = async (parentId: string | null) => {
     if (!copyTargets) return false;
-    const copied = await requestTransfer(options => sharedWithMeApi.copy(copyTargets, parentId, options));
+    let copied;
+    try {
+      copied = await requestTransfer(options => sharedWithMeApi.copy(copyTargets, parentId, options));
+    } catch (error) {
+      const remaining = remainingSharedCopyItems(copyTargets, error);
+      if (remaining) {
+        setCopyTargets(remaining);
+        void refreshUser();
+      }
+      throw error;
+    }
     if (copied) {
       showToast('success', t('Item disalin ke Drive Saya.', 'Items copied to My Drive.'));
       clearSelection();
@@ -518,6 +543,8 @@ function SharedFolderView() {
         </div>
       )}
 
+      {capabilities?.archive && <iframe name="shared-archive" title={t('Unduh ZIP', 'Download ZIP')}
+        sandbox="allow-same-origin allow-downloads" hidden onLoad={event => showArchiveError(event.currentTarget)} />}
       {!loading && !loadError && Boolean(visibleItems?.length) && (
         <div className="selection-slot">
           <div inert={selectedIds.size === 0}>
@@ -528,7 +555,7 @@ function SharedFolderView() {
                 {allSelected ? <CheckSquare aria-hidden="true" className="size-4" /> : <Square aria-hidden="true" className="size-4" />}
               </button>}>
               {multipleSelected ? (
-                <form method="post" action={sharedWithMeApi.archiveAction} className="contents">
+                <form method="post" action={sharedWithMeApi.archiveAction + '?frame=1'} target="shared-archive" className="contents">
                   <input type="hidden" name="items" value={JSON.stringify(selectedRefs)} />
                   <button type="submit" className="selection-action disabled:opacity-50" disabled={!capabilities?.archive}>
                     <Download aria-hidden="true" className="size-4" />{t("Unduh ZIP", "Download ZIP")}

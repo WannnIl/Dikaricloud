@@ -123,8 +123,10 @@ test('a resumed large-file transfer skips acknowledged chunks and replays a lost
       return json({ uploadId: 'known', chunkSize: 3, totalChunks: 4, uploadedChunks: [0] });
     }
     if (url.includes('/chunks/')) {
-      writes.push([Number(url.split('/').at(-1)), await init.body.text()]);
-      return json({});
+      const chunkURL = new URL(url, 'https://drive.example.test');
+      assert.equal(chunkURL.searchParams.get('ack'), 'compact');
+      writes.push([Number(chunkURL.pathname.split('/').at(-1)), await init.body.text()]);
+      return json(null);
     }
     assert.equal(url, '/api/v1/uploads/known/complete');
     if (++completions === 1) throw new TypeError('offline');

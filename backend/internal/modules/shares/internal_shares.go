@@ -183,39 +183,17 @@ func (s *Service) CreateInternalShare(ctx context.Context, ownerID string, in Cr
 		recipientDisplay = &dname
 	}
 
-	// Upsert if the exact recipient/family-wide share for this node already exists
-	var existingID string
-	if in.IsFamilyWide {
-		_ = s.db.QueryRowContext(ctx, `
-			SELECT id FROM user_shares WHERE node_id = ? AND owner_id = ? AND is_family_wide = 1 LIMIT 1
-		`, node.ID, ownerID).Scan(&existingID)
-	} else {
-		_ = s.db.QueryRowContext(ctx, `
-			SELECT id FROM user_shares WHERE node_id = ? AND owner_id = ? AND recipient_id = ? LIMIT 1
-		`, node.ID, ownerID, *recipientID).Scan(&existingID)
-	}
-
-	if existingID != "" {
-		if _, err := s.db.ExecContext(ctx, `
-			UPDATE user_shares SET permission = ?, updated_at = ? WHERE id = ?
-		`, perm, now, existingID); err != nil {
-			return nil, err
-		}
-		list, err := s.ListOwnerInternalShares(ctx, ownerID, node.ID)
-		if err == nil {
-			for _, item := range list {
-				if item.ID == existingID {
-					return &item, nil
-				}
-			}
-		}
-	}
-
 	shareID := id.NewUUID()
-	_, err = s.db.ExecContext(ctx, `
+	createdAt := now
+	err = s.db.QueryRowContext(ctx, `
 		INSERT INTO user_shares (id, node_id, owner_id, recipient_id, is_family_wide, permission, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, shareID, node.ID, ownerID, recipientID, fwInt, perm, now, now)
+		ON CONFLICT (node_id, owner_id, recipient_id) WHERE is_family_wide = 0
+		DO UPDATE SET permission = excluded.permission, updated_at = excluded.updated_at
+		ON CONFLICT (node_id, owner_id) WHERE is_family_wide = 1
+		DO UPDATE SET permission = excluded.permission, updated_at = excluded.updated_at
+		RETURNING id, created_at
+	`, shareID, node.ID, ownerID, recipientID, fwInt, perm, now, now).Scan(&shareID, &createdAt)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +209,7 @@ func (s *Service) CreateInternalShare(ctx context.Context, ownerID string, in Cr
 		RecipientDisplayName: recipientDisplay,
 		IsFamilyWide:         in.IsFamilyWide,
 		Permission:           perm,
-		CreatedAt:            now,
+		CreatedAt:            createdAt,
 		UpdatedAt:            now,
 	}, nil
 }
@@ -526,10 +504,16 @@ func (s *Service) UploadSharedFile(ctx context.Context, actorUserID, shareID, pa
 	if err != nil {
 		return nil, "", "", err
 	}
-	if declaredSize > 0 {
-		if err := s.nodesSvc.CheckQuotaAvailable(ctx, rec.OwnerID, declaredSize); err != nil {
-			return nil, "", "", err
-		}
+	if declaredSize < 0 {
+		return nil, "", "", nodes.ErrQuotaExceeded
+	}
+	available, release, err := s.reserveSharedUpload(ctx, rec.OwnerID, declaredSize)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer release()
+	if available < declaredSize {
+		return nil, "", "", nodes.ErrQuotaExceeded
 	}
 
 	tmpPath, written, err := s.stageSharedUpload(body, declaredSize)

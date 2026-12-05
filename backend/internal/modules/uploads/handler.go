@@ -103,7 +103,7 @@ func (h *Handler) UploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	checksum := r.Header.Get("X-Chunk-SHA256")
-	status, err := h.svc.WriteChunk(r.Context(), u.ID, uploadID, idx, data, checksum)
+	status, err := h.svc.WriteChunk(r.Context(), u.ID, uploadID, idx, data, checksum, r.URL.Query().Get("ack") != "compact")
 	if err != nil {
 		h.writeErr(w, err)
 		return

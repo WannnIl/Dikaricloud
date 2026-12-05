@@ -21,10 +21,25 @@ import (
 )
 
 type client struct {
-	base, token string
-	http        *http.Client
-	manifestMu  sync.Mutex
-	manifest    manifestSnapshot
+	base, token    string
+	http           *http.Client
+	completionHTTP *http.Client
+	pendingUploads map[string]pendingUpload
+	manifestMu     sync.Mutex
+	manifest       manifestSnapshot
+}
+
+type uploadCondition struct {
+	ExpectedPath   string `json:"expectedPath"`
+	SHA256         string `json:"sha256"`
+	ExpectedNodeID string `json:"expectedNodeId,omitempty"`
+	ExpectedSHA256 string `json:"expectedSha256,omitempty"`
+}
+
+type pendingUpload struct {
+	condition uploadCondition
+	id        string
+	started   time.Time
 }
 
 type manifestSnapshot struct {
@@ -52,9 +67,21 @@ func newClient(address string) (*client, error) {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 45 * time.Second
-	return &client{base: strings.TrimRight(u.String(), "/"), http: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	completion := tr.Clone()
+	// Completion rereads the entire staged file before it can send headers.
+	completion.ResponseHeaderTimeout = 0
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client{
+		base:           strings.TrimRight(u.String(), "/"),
+		http:           &http.Client{Transport: tr, CheckRedirect: noRedirect},
+		completionHTTP: &http.Client{Transport: completion, CheckRedirect: noRedirect},
+		pendingUploads: make(map[string]pendingUpload),
+	}, nil
 }
 func (c *client) request(ctx context.Context, method, route string, body io.Reader, contentType string, length int64) (*http.Response, error) {
+	return c.requestUsing(ctx, c.http, method, route, body, contentType, length)
+}
+func (c *client) requestUsing(ctx context.Context, transport *http.Client, method, route string, body io.Reader, contentType string, length int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+"/api/v1"+route, body)
 	if err != nil {
 		return nil, err
@@ -71,7 +98,7 @@ func (c *client) request(ctx context.Context, method, route string, body io.Read
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	res, err := c.http.Do(req)
+	res, err := transport.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +111,11 @@ func (c *client) request(ctx context.Context, method, route string, body io.Read
 	return res, nil
 }
 func (c *client) json(ctx context.Context, method, route string, in, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	return c.jsonUsing(ctx, c.http, method, route, in, out)
+}
+func (c *client) jsonUsing(ctx context.Context, transport *http.Client, method, route string, in, out any) error {
 	var b []byte
 	var err error
 	if in != nil {
@@ -92,9 +124,7 @@ func (c *client) json(ctx context.Context, method, route string, in, out any) er
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	res, err := c.request(ctx, method, route, bytes.NewReader(b), "application/json", int64(len(b)))
+	res, err := c.requestUsing(ctx, transport, method, route, bytes.NewReader(b), "application/json", int64(len(b)))
 	if err != nil {
 		return err
 	}
@@ -187,16 +217,21 @@ func validHash(s string) bool {
 	return err == nil && len(b) == sha256.Size && s == strings.ToLower(s)
 }
 func (c *client) upload(ctx context.Context, f *os.File, size int64, hash, fullPath, parent string, prior node) (node, error) {
+	check := uploadCondition{ExpectedPath: fullPath, SHA256: hash, ExpectedNodeID: prior.ID, ExpectedSHA256: prior.SHA256}
+	if pending, ok := c.pendingUploads[fullPath]; ok {
+		if pending.condition == check {
+			return c.finishUpload(ctx, pending, size)
+		}
+		delete(c.pendingUploads, fullPath)
+		c.cancelUpload("/uploads/" + url.PathEscape(pending.id))
+	}
 	var session struct {
 		UploadID    string
 		ChunkSize   int64
 		TotalChunks int
 	}
 	in := map[string]any{"fileName": path.Base(fullPath), "parentId": parent, "totalSize": size, "chunkSize": 4 << 20, "resume": false}
-	check := map[string]any{"expectedPath": fullPath, "sha256": hash}
 	if prior.ID != "" {
-		check["expectedNodeId"] = prior.ID
-		check["expectedSha256"] = prior.SHA256
 		in["replacement"] = check
 	}
 	err := c.json(ctx, "POST", "/uploads/init", in, &session)
@@ -210,12 +245,10 @@ func (c *client) upload(ctx context.Context, f *os.File, size int64, hash, fullP
 		return node{}, err
 	}
 	route := "/uploads/" + url.PathEscape(session.UploadID)
-	committed := false
+	finalizing := false
 	defer func() {
-		if !committed {
-			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = c.json(cleanup, "DELETE", route, nil, nil)
+		if !finalizing && session.UploadID != "" {
+			c.cancelUpload(route)
 		}
 	}()
 	if session.ChunkSize <= 0 || session.ChunkSize > 64<<20 || session.UploadID == "" || int64(session.TotalChunks) != (size+session.ChunkSize-1)/session.ChunkSize {
@@ -225,7 +258,7 @@ func (c *client) upload(ctx context.Context, f *os.File, size int64, hash, fullP
 		off := int64(i) * session.ChunkSize
 		n := min(session.ChunkSize, size-off)
 		chunkCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		res, err := c.request(chunkCtx, "PUT", fmt.Sprintf("%s/chunks/%d", route, i), io.NewSectionReader(f, off, n), "application/octet-stream", n)
+		res, err := c.request(chunkCtx, "PUT", fmt.Sprintf("%s/chunks/%d?ack=compact", route, i), io.NewSectionReader(f, off, n), "application/octet-stream", n)
 		if err == nil {
 			_, err = io.Copy(io.Discard, res.Body)
 			res.Body.Close()
@@ -235,12 +268,52 @@ func (c *client) upload(ctx context.Context, f *os.File, size int64, hash, fullP
 			return node{}, err
 		}
 	}
+	finalizing = true
+	pending := pendingUpload{condition: check, id: session.UploadID, started: time.Now()}
+	if len(c.pendingUploads) >= 256 {
+		var oldest pendingUpload
+		for _, attempt := range c.pendingUploads {
+			if oldest.started.IsZero() || attempt.started.Before(oldest.started) {
+				oldest = attempt
+			}
+		}
+		delete(c.pendingUploads, oldest.condition.ExpectedPath)
+		c.cancelUpload("/uploads/" + url.PathEscape(oldest.id))
+	}
+	c.pendingUploads[fullPath] = pending
+	return c.finishUpload(ctx, pending, size)
+}
+
+func (c *client) cancelUpload(route string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = c.json(ctx, "DELETE", route, nil, nil)
+}
+
+func (c *client) finishUpload(ctx context.Context, pending pendingUpload, size int64) (node, error) {
+	route := "/uploads/" + url.PathEscape(pending.id)
+	// Allow slower disks time to hash large files while keeping a bounded wait.
+	const baseWait, maxWait = 2 * time.Minute, 6 * time.Hour
+	extraSeconds := min(size>>20, int64((maxWait-baseWait)/time.Second))
+	wait := baseWait + time.Duration(extraSeconds)*time.Second
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+
 	var result node
-	if err := c.json(ctx, "POST", route+"/sync-complete", check, &result); err != nil {
+	err := c.jsonUsing(ctx, c.completionHTTP, "POST", route+"/sync-complete", pending.condition, &result)
+	fullPath := pending.condition.ExpectedPath
+	if err != nil {
+		var problem *apiError
+		if errors.As(err, &problem) && problem.status < 500 && problem.status != http.StatusRequestTimeout && problem.status != http.StatusTooManyRequests {
+			delete(c.pendingUploads, fullPath)
+			if problem.status != http.StatusUnauthorized && problem.status != http.StatusNotFound {
+				c.cancelUpload(route)
+			}
+		}
 		return node{}, err
 	}
-	committed = true
-	if result.SHA256 != hash || result.RelPath != fullPath || result.ID == "" {
+	delete(c.pendingUploads, fullPath)
+	if result.SHA256 != pending.condition.SHA256 || result.RelPath != fullPath || result.ID == "" {
 		return node{}, errors.New("isi atau lokasi unggahan berubah; pindai ulang")
 	}
 	return result, nil

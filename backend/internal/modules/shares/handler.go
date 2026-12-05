@@ -448,7 +448,9 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 
 	if targetNode.Type == "FOLDER" {
 		nodes.SetAttachmentHeaders(w, targetNode.Name+".zip", "application/zip")
-		_ = storage.StreamZip(r.Context(), w, zipEntries)
+		if err := storage.StreamZip(r.Context(), w, zipEntries); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 

@@ -187,7 +187,7 @@ with sqlite3.connect(pathlib.Path(path).as_uri() + "?mode=ro", uri=True) as db:
     else:
         assert migrated and "password_ciphertext" not in columns, "migration 013 was not applied"
         applied = {row[0].split("_", 1)[0] for row in db.execute("SELECT version FROM schema_migrations")}
-        assert {"014", "015", "016", "017"} <= applied, "candidate storage migrations were not applied"
+        assert {"014", "015", "016", "017", "018", "019", "020"} <= applied, "candidate storage migrations were not applied"
 
     password_hash, = db.execute("SELECT password_hash FROM shares WHERE id = ?", (share_id,)).fetchone()
     assert password_hash, "fixture lost its password hash"

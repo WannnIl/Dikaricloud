@@ -3,11 +3,14 @@ package server_test
 import (
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 )
 
 func TestCopySharedItemsToRecipientDrive(t *testing.T) {
-	_, ts := setupTestApp(t)
+	app, ts := setupTestApp(t)
 	owner, recipient := newClient(t), newClient(t)
 	api := ts.URL + "/api/v1"
 	request := func(client *http.Client, method, route string, payload any, status int) map[string]any {
@@ -77,6 +80,58 @@ func TestCopySharedItemsToRecipientDrive(t *testing.T) {
 	if download.StatusCode != http.StatusOK || err != nil || string(body) != "Shared text" {
 		t.Fatalf("copied content is wrong: %d %q %v", download.StatusCode, body, err)
 	}
+
+	// Updating an existing grant keeps its ID and still leaves one grant.
+	updatedShareID := createNode(owner, "/shares/internal", map[string]any{
+		"nodeId": shared, "recipientUsername": "recipient", "permission": "EDITOR",
+	})
+	if updatedShareID != shareID {
+		t.Fatal("permission update created a new internal share")
+	}
+
+	otherFolder := createNode(owner, "/nodes/folders", map[string]any{"name": "Another folder"})
+	incomplete := createNode(owner, "/nodes/files", map[string]any{"name": "Offline.txt", "parentId": otherFolder, "content": "Offline child"})
+	otherShare := createNode(owner, "/shares/internal", map[string]any{
+		"nodeId": otherFolder, "recipientUsername": "recipient", "permission": "VIEWER",
+	})
+	var ownerID, relativePath string
+	if err := app.DB.QueryRow("SELECT user_id, rel_path FROM nodes WHERE id = ?", incomplete).Scan(&ownerID, &relativePath); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(app.Cfg.DataDir, "users", ownerID, "files", filepath.FromSlash(relativePath))
+	backup := filePath + ".offline"
+	if err := os.Rename(filePath, backup); err != nil {
+		t.Fatal(err)
+	}
+	// An interrupted legacy folder ZIP must end as a download error.
+	archive, err := recipient.Get(api + "/shared-with-me/" + otherShare + "/download")
+	if err == nil {
+		_, err = io.Copy(io.Discard, archive.Body)
+		archive.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("incomplete shared folder ZIP was reported as a successful transfer")
+	}
+
+	bulk := request(recipient, http.MethodPost, "/shared-with-me/copy", map[string]any{
+		"items":          []map[string]string{{"shareId": shareID, "nodeId": shared}, {"shareId": otherShare, "nodeId": otherFolder}},
+		"targetParentId": destination, "conflictPolicy": "rename",
+	}, http.StatusConflict)
+	details := bulk["error"].(map[string]any)["details"].(map[string]any)
+	if !reflect.DeepEqual(details["completedSourceIds"], []any{shared}) {
+		t.Fatalf("expected only fully copied source IDs: %v", details)
+	}
+	children = request(recipient, http.MethodGet, "/nodes?parentId="+destination, nil, http.StatusOK)["data"].(map[string]any)["items"].([]any)
+	if len(children) != 2 {
+		t.Fatalf("failed folder left a partial copy: %v", children)
+	}
+	if err := os.Rename(backup, filePath); err != nil {
+		t.Fatal(err)
+	}
+	request(recipient, http.MethodPost, "/shared-with-me/copy", map[string]any{
+		"items":          []map[string]string{{"shareId": otherShare, "nodeId": otherFolder}},
+		"targetParentId": destination, "conflictPolicy": "rename",
+	}, http.StatusCreated)
 
 	copyItems(shared, destination, http.StatusConflict)
 	request(owner, http.MethodDelete, "/shares/internal/"+shareID, nil, http.StatusOK)

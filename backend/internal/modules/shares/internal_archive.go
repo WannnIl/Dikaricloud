@@ -14,7 +14,25 @@ import (
 	"dikaricloud/backend/internal/storage"
 )
 
+// A form download uses an iframe to keep the file selection visible. Serve its
+// errors as plain text so the parent can read the error envelope in any browser.
+type archiveFrameResponse struct {
+	http.ResponseWriter
+}
+
+func (w archiveFrameResponse) WriteHeader(status int) {
+	if status >= 400 {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w archiveFrameResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (h *Handler) ArchiveSharedWithMe(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("frame") == "1" {
+		w = archiveFrameResponse{w}
+	}
 	ctx := r.Context()
 	user := middleware.CurrentUser(r)
 	// A native browser form streams large archives directly to the download manager.

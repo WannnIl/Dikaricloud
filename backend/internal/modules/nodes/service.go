@@ -31,16 +31,17 @@ var (
 	ErrNodeChanged   = errors.New("item berubah saat diproses, muat ulang dan coba lagi")
 )
 
-type partialCopyError struct {
-	count int
-	cause error
+type PartialCopyError struct {
+	count              int
+	cause              error
+	CompletedSourceIDs []string
 }
 
-func (e *partialCopyError) Error() string {
+func (e *PartialCopyError) Error() string {
 	return fmt.Sprintf("Penyalinan terhenti (%s). %d item sudah tersimpan di folder tujuan.", e.cause.Error(), e.count)
 }
 
-func (e *partialCopyError) Unwrap() error { return e.cause }
+func (e *PartialCopyError) Unwrap() error { return e.cause }
 
 type FolderCover struct {
 	ID           string `json:"id"`
@@ -857,16 +858,27 @@ func (s *Service) CopySourcesTo(ctx context.Context, userID string, sources []Co
 	}
 
 	copied := make([]Node, 0, len(srcNodes))
+	completedSourceIDs := make([]string, 0, len(srcNodes))
 	committed := 0
 	for _, source := range sources {
-		cloned, err := s.cloneNodeRecursive(ctx, userID, source, dstParentID, dstParentRel, &committed, replacements[source.Node.ID])
+		var cloned *Node
+		var err error
+		if source.ReadGuard != nil && source.Node.Type == "FOLDER" {
+			cloned, err = s.copySharedFolder(ctx, userID, source, dstParentID, dstParentRel)
+			if err == nil {
+				committed++
+			}
+		} else {
+			cloned, err = s.cloneNodeRecursive(ctx, userID, source, dstParentID, dstParentRel, &committed, replacements[source.Node.ID])
+		}
 		if err != nil {
 			if committed > 0 {
-				return nil, &partialCopyError{count: committed, cause: err}
+				return nil, &PartialCopyError{count: committed, cause: err, CompletedSourceIDs: completedSourceIDs}
 			}
 			return nil, err
 		}
 		copied = append(copied, *cloned)
+		completedSourceIDs = append(completedSourceIDs, source.Node.ID)
 	}
 
 	return copied, nil
@@ -946,17 +958,30 @@ func FindUniqueSiblingName(ctx context.Context, db rowQuerier, userID string, pa
 	}
 	ext := path.Ext(desiredName)
 	base := strings.TrimSuffix(desiredName, ext)
+	if base == "" {
+		base, ext = desiredName, ""
+	}
 	for i := 1; i <= 999; i++ {
-		var candidate string
+		suffix := fmt.Sprintf(" (%d)", i)
 		if copySuffix != "" {
-			if i == 1 {
-				candidate = fmt.Sprintf("%s (%s)%s", base, copySuffix, ext)
-			} else {
-				candidate = fmt.Sprintf("%s (%s %d)%s", base, copySuffix, i, ext)
+			suffix = " (" + copySuffix + ")"
+			if i > 1 {
+				suffix = fmt.Sprintf(" (%s %d)", copySuffix, i)
 			}
-		} else {
-			candidate = fmt.Sprintf("%s (%d)%s", base, i, ext)
 		}
+		name, extension := base, ext
+		budget := storage.MaxNameBytes - len(suffix) - len(extension)
+		if budget < utf8.UTFMax {
+			name, extension = desiredName, ""
+			budget = storage.MaxNameBytes - len(suffix)
+		}
+		if len(name) > budget {
+			for !utf8.RuneStart(name[budget]) {
+				budget--
+			}
+			name = name[:budget]
+		}
+		candidate := name + suffix + extension
 		if err := checkSiblingConflict(ctx, db, userID, parentID, candidate, ""); err == nil {
 			return candidate, nil
 		} else if !errors.Is(err, ErrNameConflict) {
@@ -1054,6 +1079,10 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, source 
 		if count == 0 {
 			return nil, ErrNodeChanged
 		}
+		copied, err := getActiveNode(ctx, tx, userID, newID)
+		if err != nil {
+			return nil, err
+		}
 		if backup != "" {
 			if err := storage.CommitFileReplacement(ctx, s.db, tx, s.cfg.DataDir, tempPath, dstDisk, backup); err != nil {
 				return nil, err
@@ -1075,7 +1104,7 @@ func (s *Service) cloneNodeRecursive(ctx context.Context, userID string, source 
 		if s.thumbs != nil && (src.ThumbStatus == "READY" || src.ThumbStatus == "PENDING") {
 			s.thumbs.Enqueue(media.Job{NodeID: newID, UserID: userID, Revision: src.SHA256, MimeType: src.MimeType, Ext: src.Extension})
 		}
-		return s.GetActiveNode(ctx, userID, newID)
+		return copied, nil
 	}
 
 	// Pin the source folder and destination while installing the new directory.
@@ -1423,7 +1452,7 @@ func (s *Service) UpdateTextContentChecked(ctx context.Context, userID, nodeID, 
 	shaHex := id.SHA256Hex(content)
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1453,19 +1482,9 @@ func (s *Service) UpdateTextContentChecked(ctx context.Context, userID, nodeID, 
 	if err != nil {
 		return nil, err
 	}
-	backupPath := tmpPath + ".bak"
-	if err := storage.AtomicMove(diskPath, backupPath); err != nil {
+	if err := storage.CommitFileRevision(ctx, s.db, tx, s.cfg.DataDir, userID, tmpPath, diskPath, false, nil); err != nil {
 		return nil, err
 	}
-	if err := storage.AtomicMove(tmpPath, diskPath); err != nil {
-		_ = storage.AtomicMove(backupPath, diskPath)
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		_ = storage.AtomicMove(backupPath, diskPath)
-		return nil, err
-	}
-	_ = os.Remove(backupPath)
 
 	return updated, nil
 }

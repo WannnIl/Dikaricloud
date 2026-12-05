@@ -63,14 +63,25 @@ func (h *Handler) Batch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var manifest batchManifest
+	var release func()
 	defer func() {
 		for _, file := range manifest.Files {
 			if file.tempPath != "" {
 				_ = os.Remove(file.tempPath)
 			}
 		}
+		if release != nil {
+			release()
+		}
 	}()
-	if err := manifest.read(reader, h.cfg.UploadsDir()); err != nil {
+	if err := manifest.read(reader, h.cfg.UploadsDir(), func(total int64) error {
+		available, done, err := h.svc.ReserveStaging(r.Context(), "", total)
+		release = done
+		if err == nil && available < total {
+			return nodes.ErrQuotaExceeded
+		}
+		return err
+	}); err != nil {
 		h.writeErr(w, err)
 		return
 	}
@@ -93,7 +104,7 @@ func (h *Handler) Batch(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
-func (m *batchManifest) read(reader *multipart.Reader, tempDir string) error {
+func (m *batchManifest) read(reader *multipart.Reader, tempDir string, admit func(int64) error) error {
 	part, err := reader.NextPart()
 	if err != nil || part.FormName() != "manifest" {
 		return errInvalidBatch
@@ -120,8 +131,8 @@ func (m *batchManifest) read(reader *multipart.Reader, tempDir string) error {
 	if total > maxBatchBytes {
 		return errBatchLimit
 	}
-	if disk, err := storage.GetDiskUsage(tempDir); err == nil && disk.FreeBytes < uint64(total)+(64<<20) {
-		return nodes.ErrQuotaExceeded
+	if err := admit(total); err != nil {
+		return err
 	}
 	for i := range m.Files {
 		part, err = reader.NextPart()

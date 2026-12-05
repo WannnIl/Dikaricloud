@@ -33,13 +33,15 @@ func EnsureUserDirs(dataDir, userID string) error {
 	return nil
 }
 
+const MaxNameBytes = 255
+
 // ValidateName strictly validates a single file or folder segment name.
 func ValidateName(raw string) (string, error) {
 	name := strings.TrimSpace(raw)
 	if name == "" || name == "." || name == ".." {
 		return "", ErrInvalidName
 	}
-	if !utf8.ValidString(name) || len(name) > 255 {
+	if !utf8.ValidString(name) || len(name) > MaxNameBytes {
 		return "", ErrInvalidName
 	}
 	for _, r := range name {

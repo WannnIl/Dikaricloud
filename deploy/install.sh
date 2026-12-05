@@ -407,8 +407,6 @@ sync_repo_to_install_dir() {
         --exclude='.env' \
         --no-wildcards "${protected_paths[@]}" -cf - -C "$REPO_DIR" . | tar -xf - -C "$INSTALL_DIR"
   fi
-
-  chmod +x "${INSTALL_DIR}/deploy/"*.sh
 }
 
 # Double quotes and escaped metacharacters work in both Compose and systemd EnvironmentFile.

@@ -325,7 +325,7 @@ export const uploadsApi = {
     blob: Blob,
     signal?: AbortSignal,
     sha256Hex?: string
-  ): Promise<UploadSessionStatus> => {
+  ): Promise<void> => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/octet-stream',
       'X-Requested-With': 'XMLHttpRequest',
@@ -333,7 +333,7 @@ export const uploadsApi = {
     if (sha256Hex) {
       headers['X-Chunk-SHA256'] = sha256Hex;
     }
-    return apiFetch<UploadSessionStatus>(`/api/v1/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`, {
+    await apiFetch<unknown>(`/api/v1/uploads/${encodeURIComponent(uploadId)}/chunks/${index}?ack=compact`, {
       method: 'PUT', headers, body: blob, signal,
     });
   },
@@ -453,6 +453,15 @@ export const sharesApi = {
 export interface SharedCopyItem {
   shareId: string;
   nodeId: string;
+}
+
+
+export function remainingSharedCopyItems(items: SharedCopyItem[], error: unknown): SharedCopyItem[] | undefined {
+  if (!(error instanceof ApiRequestError) || error.code !== 'SHARED_COPY_PARTIAL'
+    || !error.details || typeof error.details !== 'object' || !('completedSourceIds' in error.details)
+    || !Array.isArray(error.details.completedSourceIds)) return undefined;
+  const completed = new Set(error.details.completedSourceIds);
+  return items.filter(item => !completed.has(item.nodeId));
 }
 
 export const sharedWithMeApi = {

@@ -158,6 +158,9 @@ func runConnected(ctx context.Context, c *client, dir, uid, remote, drive string
 	if err != nil {
 		return err
 	}
+	if err := d.recoverMirrorFiles(); err != nil {
+		log.Printf("Pemulihan Mirror belum selesai: %v", err)
+	}
 	choice, err := driveChoice(drive)
 	if err != nil {
 		return err

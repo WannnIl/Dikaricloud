@@ -222,10 +222,8 @@ func (s *Service) Login(ctx context.Context, identifier, password, totpCode, ip,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		if dummyHash != "" {
-			if _, verifyErr := VerifyPassword(ctx, password, dummyHash); verifyErr != nil {
-				return nil, "", time.Time{}, verifyErr
-			}
+		if _, verifyErr := VerifyPassword(ctx, password, dummyHash); verifyErr != nil {
+			return nil, "", time.Time{}, verifyErr
 		}
 		return nil, "", time.Time{}, ErrInvalidCredentials
 	}

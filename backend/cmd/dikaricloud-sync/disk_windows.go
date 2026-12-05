@@ -272,7 +272,7 @@ func (d *disk) hash(rel string) (string, error) {
 func (d *disk) install(tmp, rel, expected string) error {
 	backup := ""
 	if expected != "" {
-		backup = privateDir + "/recovery/" + rel
+		backup = mirrorRecoveryDir + "/" + rel
 		if err := d.r.MkdirAll(filepath.Dir(backup), 0700); err != nil {
 			return err
 		}

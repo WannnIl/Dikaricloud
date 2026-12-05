@@ -305,7 +305,9 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		SetAttachmentHeaders(w, node.Name+".zip", "application/zip")
-		_ = storage.StreamZip(r.Context(), w, entries)
+		if err := storage.StreamZip(r.Context(), w, entries); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 
@@ -396,7 +398,9 @@ func (h *Handler) Archive(w http.ResponseWriter, r *http.Request) {
 	})
 
 	SetAttachmentHeaders(w, zipName, "application/zip")
-	_ = storage.StreamZip(r.Context(), w, entries)
+	if err := storage.StreamZip(r.Context(), w, entries); err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // Stream serves safe passive media (video, audio, images, PDF) with native HTTP 206 Partial Content Range support.
@@ -642,7 +646,7 @@ func openRegularFile(diskPath string) (*os.File, os.FileInfo, error) {
 }
 
 func (h *Handler) writeServiceErr(w http.ResponseWriter, err error) {
-	var partial *partialCopyError
+	var partial *PartialCopyError
 	switch {
 	case errors.Is(err, ErrNodeNotFound):
 		response.NotFound(w, err.Error())

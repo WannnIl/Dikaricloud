@@ -1,6 +1,11 @@
 package storage
 
-import "golang.org/x/sys/windows"
+import (
+	"errors"
+	"syscall"
+
+	"golang.org/x/sys/windows"
+)
 
 func durableRename(src, dst string) error {
 	from, err := windows.UTF16PtrFromString(src)
@@ -11,7 +16,12 @@ func durableRename(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH)
+	err = windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH)
+	if errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) {
+		return syscall.EXDEV
+	}
+	return err
 }
 
-func syncMoveDir(string) error { return nil }
+// SyncDirectory persists changes to directory entries where supported.
+func SyncDirectory(string) error { return nil }

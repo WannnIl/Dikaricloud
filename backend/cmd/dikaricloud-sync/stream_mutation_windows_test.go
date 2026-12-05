@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,10 +50,10 @@ func TestStreamNativeMoveAndOfflineTrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Close()
-	var offline atomic.Bool
+	var offline, holdSync atomic.Bool
 	router := app.Router()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if offline.Load() {
+		if offline.Load() || (holdSync.Load() && (r.URL.Path == "/api/v1/nodes/sync-manifest" || strings.HasPrefix(r.URL.Path, "/api/v1/uploads/"))) {
 			http.Error(w, "offline", 503)
 			return
 		}
@@ -191,6 +193,28 @@ func TestStreamNativeMoveAndOfflineTrash(t *testing.T) {
 	}
 
 	offline.Store(false)
+	holdSync.Store(true)
+	const offlineEdit = "keep my local edits after the server renames this file"
+	if err := os.WriteFile(pinned, []byte(offlineEdit), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.json(ctx, "PATCH", "/nodes/"+doc.ID, map[string]string{"name": "edited-and-renamed.txt"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	holdSync.Store(false)
+	const editedName = "FromServer/edited-and-renamed.txt"
+	until("local edit reaches renamed file with the same ID", func() bool {
+		var n node
+		return c.json(ctx, "GET", "/nodes/"+doc.ID, nil, &n) == nil && n.RelPath == editedName &&
+			n.SHA256 == fmt.Sprintf("%x", sha256.Sum256([]byte(offlineEdit)))
+	})
+	newLocal := filepath.Join(root, filepath.FromSlash(editedName))
+	if contents, err := os.ReadFile(newLocal); err != nil || string(contents) != offlineEdit {
+		t.Fatalf("remote rename lost dirty bytes: %q (%v)", contents, err)
+	}
+	if cs, err := inspectCloudFile(newLocal); err != nil || !cs.Pinned {
+		t.Fatalf("remote rename did not preserve pin: %+v (%v)", cs, err)
+	}
 	if err := c.json(ctx, "POST", "/nodes/trash", map[string][]string{"nodeIds": {folder.ID}}, nil); err != nil {
 		t.Fatal(err)
 	}

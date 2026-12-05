@@ -23,6 +23,11 @@ type destination struct {
 	rel string
 }
 
+type uploadRevision struct {
+	file      stagedFile
+	rel, disk string
+}
+
 type publisher struct {
 	s             *Service
 	ctx           context.Context
@@ -32,6 +37,7 @@ type publisher struct {
 	undo          []func()
 	jobs          []media.Job
 	linkedStaging []string
+	revision      *uploadRevision
 }
 
 func (s *Service) beginPublish(ctx context.Context, userID string) (*publisher, error) {
@@ -65,7 +71,21 @@ func (p *publisher) commit() error {
 	if err := p.ctx.Err(); err != nil {
 		return err
 	}
-	if err := p.tx.Commit(); err != nil {
+
+	var err error
+	if replacement := p.revision; replacement != nil {
+		file := replacement.file
+		var link func(string) (bool, error)
+		if p.s.cfg.SmartDedupEnabled {
+			link = func(target string) (bool, error) {
+				return storage.LinkVerifiedUpload(p.ctx, p.tx, p.s.cfg.DataDir, p.userID, replacement.rel, target, file.sha256, file.Size, file.prepared)
+			}
+		}
+		err = storage.CommitFileRevision(p.ctx, p.s.db, p.tx, p.s.cfg.DataDir, p.userID, file.tempPath, replacement.disk, true, link)
+	} else {
+		err = p.tx.Commit()
+	}
+	if err != nil {
 		return err
 	}
 	p.undo = nil
@@ -199,49 +219,32 @@ func (p *publisher) publishNew(parent destination, desired string, file stagedFi
 	return nodeID, nil
 }
 
-func (p *publisher) replaceExisting(parent destination, name string, file stagedFile) (string, string, error) {
+func (p *publisher) replaceExisting(parent destination, name string, file stagedFile) (string, error) {
 	var nodeID, rel string
 	var oldSize int64
 	err := p.tx.QueryRowContext(p.ctx, `SELECT id,rel_path,size_bytes FROM nodes WHERE user_id=?
 		AND COALESCE(parent_id,'ROOT')=COALESCE(?,'ROOT') AND name=? COLLATE NOCASE AND is_trashed=0 AND type='FILE'`, p.userID, parent.id, name).Scan(&nodeID, &rel, &oldSize)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", nil
+		return "", nil
 	}
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	if err := nodes.ChargeQuota(p.ctx, p.tx, p.userID, file.Size-oldSize); err != nil {
-		return "", "", err
+		return "", err
 	}
 	disk, err := storage.ResolveUserFile(p.s.cfg.DataDir, p.userID, rel)
 	if err != nil {
-		return "", "", err
-	}
-	// A sibling backup also works when the staging directory is on another filesystem.
-	tmp, err := os.CreateTemp(filepath.Dir(disk), ".replace-*")
-	if err != nil {
-		return "", "", err
-	}
-	backup := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(backup)
-		return "", "", err
-	}
-	if err := os.Rename(disk, backup); err != nil {
-		_ = os.Remove(backup)
-		return "", "", err
-	}
-	p.undo = append(p.undo, func() { _ = os.Rename(backup, disk) })
-	if err := p.installUpload(file, rel, disk); err != nil {
-		return "", "", err
+		return "", err
 	}
 	_, err = p.tx.ExecContext(p.ctx, `UPDATE nodes SET size_bytes=?, mime_type=?,extension=?,sha256=?,thumb_status='NONE',updated_at=? WHERE id=?`,
 		file.Size, file.mime, file.ext, file.sha256, p.now, nodeID)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	p.jobs = append(p.jobs, media.Job{NodeID: nodeID, UserID: p.userID, Revision: file.sha256, MimeType: file.mime, Ext: file.ext})
-	return nodeID, backup, nil
+	p.revision = &uploadRevision{file: file, rel: rel, disk: disk}
+	return nodeID, nil
 }
 
 func (p *publisher) receipt(key, fingerprint string) (string, error) {

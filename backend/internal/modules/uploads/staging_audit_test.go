@@ -33,7 +33,7 @@ func stagingFixture(t *testing.T) (*Service, string) {
 		VALUES ('owner','owner','owner@example.test','Owner','unused','USER','test','test')`); err != nil {
 		t.Fatal(err)
 	}
-	return &Service{db: db, cfg: cfg}, "owner"
+	return &Service{db: db, cfg: cfg, nodesSvc: nodes.NewService(db, cfg, nil)}, "owner"
 }
 
 func TestStagingTracksAcknowledgedBytesAndUsesActiveDataDir(t *testing.T) {
@@ -53,7 +53,7 @@ func TestStagingTracksAcknowledgedBytesAndUsesActiveDataDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ index, size, staged int }{{2, tailSize, tailSize}, {0, chunkSize, chunkSize + tailSize}, {2, tailSize, chunkSize + tailSize}} {
-		if _, err = s.WriteChunk(ctx, owner, session.UploadID, c.index, make([]byte, c.size), ""); err != nil {
+		if _, err = s.WriteChunk(ctx, owner, session.UploadID, c.index, make([]byte, c.size), "", false); err != nil {
 			t.Fatal(err)
 		}
 		var staged int
@@ -80,7 +80,7 @@ func TestStagingCleanupSurvivesCascadeDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.WriteChunk(ctx, owner, session.UploadID, 0, []byte("abc"), ""); err != nil {
+	if _, err := s.WriteChunk(ctx, owner, session.UploadID, 0, []byte("abc"), "", true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.Exec(`INSERT INTO nodes(id,user_id,name,type,rel_path,created_at,updated_at)
@@ -145,5 +145,79 @@ func TestNewUploadUsesRemainingPhysicalReservation(t *testing.T) {
 	}
 	if _, err := s.InitUpload(ctx, InitInput{UserID: owner, FileName: "next.bin", TotalSize: size}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTransientStagingRespectsChunkReservation(t *testing.T) {
+	s, owner := stagingFixture(t)
+	ctx := context.Background()
+
+	disk, err := storage.GetDiskUsage(s.cfg.UploadsDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bytes = 128 << 20
+	budget := int64(disk.FreeBytes) - nodes.UploadDiskMargin
+	if budget < 4*bytes {
+		t.Skip("requires a little free disk capacity")
+	}
+	session, err := s.InitUpload(ctx, InitInput{UserID: owner, FileName: "chunked.bin", TotalSize: bytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, err = storage.GetDiskUsage(s.cfg.UploadsDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget = int64(disk.FreeBytes) - nodes.UploadDiskMargin
+	if _, err := s.db.Exec("UPDATE upload_sessions SET total_size=? WHERE id=?", budget-3*bytes, session.UploadID); err != nil {
+		t.Fatal(err)
+	}
+	amount, release, err := s.ReserveStaging(ctx, owner, 2*bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if amount != 2*bytes {
+		t.Fatalf("first reservation = %d", amount)
+	}
+	amount, releaseSecond, err := s.ReserveStaging(ctx, owner, 2*bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseSecond()
+	if amount >= 2*bytes {
+		t.Fatalf("staging space was reserved twice: second reservation = %d", amount)
+	}
+	if _, err := s.InitUpload(ctx, InitInput{UserID: owner, FileName: "another.bin", TotalSize: 2 * bytes}); !errors.Is(err, nodes.ErrQuotaExceeded) {
+		t.Fatalf("existing staging reservations should count during chunked admission: %v", err)
+	}
+}
+
+func TestStartupStagingCleanupOnlyRemovesTransientUploads(t *testing.T) {
+	s, _ := stagingFixture(t)
+	dir := s.cfg.UploadsDir()
+	stale := []string{"batch-12345678.part", "shared-11111111-2222-4333-8444-555555555555.part"}
+	keep := []string{"11111111-2222-4333-8444-555555555555.part", "shared-note.part", "batch-note.part", "unrelated"}
+	for _, name := range append(append([]string{}, stale...), keep...) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "batch-123456789.part"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecoverTransientStaging(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range stale {
+		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("temporary upload %s remains: %v", name, err)
+		}
+	}
+	for _, name := range append(keep, "batch-123456789.part") {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("unrelated path %s removed: %v", name, err)
+		}
 	}
 }

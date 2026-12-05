@@ -64,10 +64,27 @@ func (h *Handler) CopySharedWithMe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	logCopied := func(count int) {
+		h.audit.Log(ctx, audit.Entry{
+			ActorUserID: &user.ID,
+			Action:      "INTERNAL_SHARE_COPY",
+			TargetType:  "NODE",
+			IPAddress:   middleware.ClientIP(r),
+			UserAgent:   r.UserAgent(),
+			Metadata:    map[string]any{"count": count, "targetParentId": req.TargetParentID},
+		})
+	}
+
 	copied, err := h.svc.nodesSvc.CopySourcesTo(ctx, user.ID, sources, req.TargetParentID, req.TransferOptions)
 	if err != nil {
 		var conflicts nodes.TransferConflicts
+		var partial *nodes.PartialCopyError
 		switch {
+		case errors.As(err, &partial):
+			logCopied(len(partial.CompletedSourceIDs))
+			response.Error(w, http.StatusConflict, "SHARED_COPY_PARTIAL",
+				"Beberapa item sudah disalin. Coba lagi untuk item yang masih tersisa.",
+				map[string]any{"completedSourceIds": partial.CompletedSourceIDs})
 		case errors.As(err, &conflicts):
 			response.Error(w, http.StatusConflict, "NAME_CONFLICT", nodes.ErrNameConflict.Error(), conflicts)
 		case errors.Is(err, nodes.ErrNodeNotFound):
@@ -85,13 +102,6 @@ func (h *Handler) CopySharedWithMe(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	h.audit.Log(ctx, audit.Entry{
-		ActorUserID: &user.ID,
-		Action:      "INTERNAL_SHARE_COPY",
-		TargetType:  "NODE",
-		IPAddress:   middleware.ClientIP(r),
-		UserAgent:   r.UserAgent(),
-		Metadata:    map[string]any{"count": len(copied), "targetParentId": req.TargetParentID},
-	})
+	logCopied(len(copied))
 	response.JSON(w, http.StatusCreated, copied)
 }

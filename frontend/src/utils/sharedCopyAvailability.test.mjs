@@ -23,3 +23,17 @@ test('detects ZIP and copy support independently for current and older shared ba
   }
   assert.equal(fetch.mock.callCount(), fixtures.length);
 });
+
+test('shared copy retry excludes every reference to a completed source', async () => {
+  const { ApiRequestError, remainingSharedCopyItems } = await import('../api/client.ts');
+  const items = [
+    { shareId: 'one', nodeId: 'completed' },
+    { shareId: 'two', nodeId: 'completed' },
+    { shareId: 'three', nodeId: 'pending' },
+  ];
+  const partial = new ApiRequestError(409, 'SHARED_COPY_PARTIAL', 'Copy interrupted', undefined, undefined, {
+    completedSourceIds: ['completed'],
+  });
+  assert.deepEqual(remainingSharedCopyItems(items, partial), [items[2]]);
+  assert.equal(remainingSharedCopyItems(items, new TypeError('network disconnected')), undefined);
+});

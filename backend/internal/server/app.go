@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -54,6 +55,10 @@ func NewApp(cfg *config.Config) (*App, error) {
 		return nil, err
 	}
 
+	if err := uploads.RecoverTransientStaging(cfg.UploadsDir()); err != nil {
+		log.Printf("[UPLOAD-GC] recover temporary files: %v", err)
+	}
+
 	auditSvc := audit.NewService(db)
 	authSvc := auth.NewService(db, cfg)
 
@@ -64,12 +69,19 @@ func NewApp(cfg *config.Config) (*App, error) {
 		return nil, err
 	}
 
+	adminSvc := admin.NewService(db, cfg)
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := adminSvc.RetryAccountCleanup(cleanupCtx); err != nil {
+		log.Printf("[ACCOUNT-GC] recover removed account files: %v", err)
+	}
+	cancelCleanup()
+
 	thumbsSvc := media.NewThumbnailService(db, cfg)
 	nodesSvc := nodes.NewService(db, cfg, thumbsSvc)
 	trashSvc := trash.NewService(db, cfg, nodesSvc, thumbsSvc)
 	uploadsSvc := uploads.NewService(db, cfg, nodesSvc, thumbsSvc)
 	sharesSvc := shares.NewService(db, cfg, nodesSvc)
-	adminSvc := admin.NewService(db, cfg)
+	sharesSvc.SetUploadStagingReservation(uploadsSvc.ReserveStaging)
 
 	authHandler := auth.NewHandler(authSvc, auditSvc, cfg, auth.RequestContextExtractor{
 		ClientIP: middleware.ClientIP,

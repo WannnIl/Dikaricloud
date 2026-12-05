@@ -186,11 +186,13 @@ CONFIG_DIR="$INSTALL_DIR/custom-config"
 DATA_DIR="$INSTALL_DIR/custom-data"
 mkdir -p "$REPO_DIR/deploy" "$REPO_DIR/custom-config" "$REPO_DIR/custom-data" "$CONFIG_DIR" "$DATA_DIR"
 touch "$REPO_DIR/deploy/stub.sh"
+chmod 0644 "$REPO_DIR/deploy/stub.sh"
 printf old > "$CONFIG_DIR/dikaricloud.db"
 printf old > "$DATA_DIR/sample"
 printf new > "$REPO_DIR/custom-config/dikaricloud.db"
 printf new > "$REPO_DIR/custom-data/sample"
 sync_repo_to_install_dir
+[[ ! -x "$INSTALL_DIR/deploy/stub.sh" ]]
 [[ "$(cat "$CONFIG_DIR/dikaricloud.db")" == old && "$(cat "$DATA_DIR/sample")" == old ]]
 
 printf 'Update preflight checks passed.\n'

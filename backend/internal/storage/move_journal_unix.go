@@ -14,7 +14,8 @@ func durableRename(src, dst string) error {
 	return syncMoveParents(src, dst)
 }
 
-func syncMoveDir(dir string) error {
+// SyncDirectory persists changes to directory entries where supported.
+func SyncDirectory(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return err

@@ -91,3 +91,41 @@ func TestSharePasswordCiphertextMigration(t *testing.T) {
 		t.Fatalf("migration did not preserve access to the existing share: err=%v", err)
 	}
 }
+
+func TestInternalShareUniquenessMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shares.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`
+		DROP INDEX idx_user_shares_unique_recipient;
+		DROP INDEX idx_user_shares_unique_family;
+		DELETE FROM schema_migrations WHERE version='018_unique_internal_shares.sql';
+		INSERT INTO users(id,username,email,display_name,password_hash,created_at,updated_at) VALUES
+		  ('owner','owner','owner@example.test','Owner','fixture','created','updated'),
+		  ('guest','guest','guest@example.test','Guest','fixture','created','updated');
+		INSERT INTO nodes(id,user_id,name,type,rel_path,created_at,updated_at)
+		  VALUES ('folder','owner','Folder','FOLDER','Folder','created','updated');
+		INSERT INTO user_shares(id,node_id,owner_id,recipient_id,is_family_wide,permission,created_at,updated_at) VALUES
+		  ('01','folder','owner','guest',0,'EDITOR','created','updated'),
+		  ('02','folder','owner','guest',0,'VIEWER','created','updated'),
+		  ('03','folder','owner',NULL,1,'EDITOR','created','updated'),
+		  ('04','folder','owner',NULL,1,'EDITOR','created','updated');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var permission string
+	if err := db.QueryRow("SELECT COUNT(*), MIN(permission) FROM user_shares WHERE recipient_id='guest'").Scan(&count, &permission); err != nil || count != 1 || permission != "VIEWER" {
+		t.Fatalf("individual grant count=%d permission=%q: %v", count, permission, err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM user_shares WHERE is_family_wide=1").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("family grant count=%d: %v", count, err)
+	}
+}

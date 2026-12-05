@@ -118,9 +118,10 @@ type ResolvedShare struct {
 }
 
 type Service struct {
-	db       *sql.DB
-	cfg      *config.Config
-	nodesSvc *nodes.Service
+	db             *sql.DB
+	cfg            *config.Config
+	nodesSvc       *nodes.Service
+	reserveStaging func(context.Context, string, int64) (int64, func(), error)
 }
 
 func NewService(db *sql.DB, cfg *config.Config, nodesSvc *nodes.Service) *Service {

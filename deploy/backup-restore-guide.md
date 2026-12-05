@@ -27,6 +27,8 @@ Skrip berikut mengambil sumber `/config` dan `/data` dari kontainer aktif. Isi `
 
 Tunggu unggahan dan sinkronisasi selesai sebelum memulai pencadangan. Dikaricloud berhenti sementara ketika arsip konfigurasi dan data dibuat. Lanjutkan update setelah verifikasi checksum berhasil.
 
+Saat migrasi `020` diterapkan, unggahan lama yang belum selesai dan sudah memiliki potongan tercatat akan dimulai ulang dari awal. File yang sudah selesai diunggah tetap tersedia.
+
 ```bash
 (
   set -euo pipefail
