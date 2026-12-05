@@ -3,6 +3,7 @@ package shares
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/png"
 	"net/http"
@@ -53,6 +54,79 @@ func TestPublicShareTransferLimit(t *testing.T) {
 	router.Get("/{token}/thumbnail", h.PublicThumbnail)
 	router.Get("/{token}/stream", h.PublicStream)
 	router.Get("/{token}/download", h.PublicDownload)
+	router.Head("/{token}/download", h.PublicDownload)
+
+	t.Run("responses without file bytes preserve quota", func(t *testing.T) {
+		link, err := s.CreateShare(ctx, "owner", CreateShareInput{NodeID: media.ID, MaxDownloads: 1, Permission: "ALLOW_DOWNLOAD"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		download := func(headers map[string]string, want int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodGet, "/"+link.Token+"/download", nil)
+			for key, value := range headers {
+				req.Header.Set(key, value)
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			if w.Code != want {
+				t.Fatalf("got %d, want %d: %s", w.Code, want, w.Body.String())
+			}
+			return w
+		}
+
+		head := httptest.NewRecorder()
+		router.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/"+link.Token+"/download", nil))
+		if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Content-Length") == "" {
+			t.Fatalf("HEAD returned %d, headers %v and body %q", head.Code, head.Header(), head.Body.String())
+		}
+		download(map[string]string{"Range": "bytes=10000-"}, http.StatusRequestedRangeNotSatisfiable)
+		download(map[string]string{"If-None-Match": "*"}, http.StatusNotModified)
+		w := download(nil, http.StatusOK)
+		if !bytes.Equal(w.Body.Bytes(), data) {
+			t.Fatal("attachment bytes differ")
+		}
+		download(nil, http.StatusGone)
+	})
+
+	for _, max := range []int{1, 2} {
+		t.Run(fmt.Sprintf("preview and download with limit %d", max), func(t *testing.T) {
+			for _, item := range []struct {
+				preview string
+				node    *nodes.Node
+				content []byte
+			}{{"stream", media, data}, {"preview-text", doc, []byte("contoh")}} {
+				link, err := s.CreateShare(ctx, "owner", CreateShareInput{NodeID: item.node.ID, MaxDownloads: max, Permission: "ALLOW_DOWNLOAD"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				get := func(endpoint string, cookies []*http.Cookie, want int) *httptest.ResponseRecorder {
+					t.Helper()
+					req := httptest.NewRequest(http.MethodGet, "/"+link.Token+"/"+endpoint, nil)
+					for _, cookie := range cookies {
+						req.AddCookie(cookie)
+					}
+					w := httptest.NewRecorder()
+					router.ServeHTTP(w, req)
+					if w.Code != want {
+						t.Fatalf("%s got %d, want %d: %s", endpoint, w.Code, want, w.Body.String())
+					}
+					return w
+				}
+				for i := 0; i < max; i++ {
+					preview := get(item.preview, nil, http.StatusOK)
+					file := get("download", preview.Result().Cookies(), http.StatusOK)
+					if !bytes.Equal(file.Body.Bytes(), item.content) {
+						t.Fatal("preview download bytes differ")
+					}
+					if i == max-1 {
+						get("download", preview.Result().Cookies(), http.StatusGone)
+					}
+				}
+				get("download", nil, http.StatusGone)
+			}
+		})
+	}
 
 	t.Run("busy archive preserves the last download", func(t *testing.T) {
 		link, err := s.CreateShare(ctx, "owner", CreateShareInput{NodeID: folder.ID, MaxDownloads: 1, Permission: "ALLOW_DOWNLOAD"})
@@ -119,11 +193,15 @@ func TestPublicShareTransferLimit(t *testing.T) {
 				if first.Header().Get("ETag") == "" || first.Header().Get("Cache-Control") != "private, no-store" {
 					t.Fatal("missing limited transfer headers")
 				}
-				cookies := first.Result().Cookies()
-				if len(cookies) != 1 || !cookies[0].HttpOnly {
+				var cookie *http.Cookie
+				for _, candidate := range first.Result().Cookies() {
+					if strings.HasPrefix(candidate.Name, "dikaricloud_st_") {
+						cookie = candidate
+					}
+				}
+				if cookie == nil || !cookie.HttpOnly {
 					t.Fatal("missing transfer cookie")
 				}
-				cookie := cookies[0]
 				rest := check(path, "bytes=6-10", first.Header().Get("ETag"), cookie, http.StatusPartialContent)
 				if len(rest.Result().Cookies()) != 0 {
 					t.Fatal("a continuation extended the reservation")

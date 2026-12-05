@@ -310,11 +310,10 @@ func (h *Handler) PublicStream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	if rs.MaxDownloads > 0 && !hasCont {
-		if err := h.svc.reservePreviewTransfer(r.Context(), rs); err != nil {
-			h.writePublicErr(w, err)
-			return
-		}
-		h.setTransferCookie(w, r, rs, targetNode, "stream")
+		headers := w
+		w = h.transferResponse(w, func() error {
+			return h.reservePublicPreview(headers, r, rs, targetNode, true)
+		})
 	}
 	nodes.ServeSafeInlineHandle(w, r, f, targetNode.Name, targetNode.MimeType, targetNode.Extension)
 }
@@ -339,10 +338,10 @@ func (h *Handler) PublicPreviewText(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	if rs.MaxDownloads > 0 {
-		if err := h.svc.reservePreviewTransfer(r.Context(), rs); err != nil {
-			h.writePublicErr(w, err)
-			return
-		}
+		headers := w
+		w = h.transferResponse(w, func() error {
+			return h.reservePublicPreview(headers, r, rs, targetNode, false)
+		})
 	}
 	nodes.ServeSafePlainTextHandle(w, f, false)
 }
@@ -409,6 +408,11 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 
 	var releaseZip func()
 	var zipEntries []storage.ZipEntry
+	if targetNode.Type == "FOLDER" && r.Method == http.MethodHead {
+		nodes.SetAttachmentHeaders(w, targetNode.Name+".zip", "application/zip")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if targetNode.Type == "FOLDER" {
 		var slotErr error
 		releaseZip, slotErr = storage.AcquireZipSlot(r.Context())
@@ -426,27 +430,32 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 
 	rng := r.Header.Get("Range")
 	startsDownload := targetNode.Type == "FOLDER" || rng == "" || strings.HasPrefix(rng, "bytes=0-")
-	if !hasCont {
-		if err := h.svc.reserveDownload(r.Context(), rs, startsDownload); err != nil {
-			h.writePublicErr(w, err)
-			return
+	reserve := func() error {
+		grant := h.previewDownloadGrant(r, rs, targetNode)
+		if err := h.authorizePublicDownload(r.Context(), rs, grant, startsDownload); err != nil {
+			return err
 		}
 		if targetNode.Type == "FILE" && rs.MaxDownloads > 0 {
 			h.setTransferCookie(w, r, rs, targetNode, "download")
 		}
-	}
-	if !hasCont && (startsDownload || rs.MaxDownloads > 0) {
-		h.audit.Log(r.Context(), audit.Entry{
-			Action:     "SHARE_DOWNLOAD",
-			TargetType: "SHARE",
-			TargetID:   rs.ID,
-			IPAddress:  middleware.ClientIP(r),
-			UserAgent:  r.UserAgent(),
-			Metadata:   map[string]any{"targetName": targetNode.Name, "targetType": targetNode.Type},
-		})
+		if startsDownload || rs.MaxDownloads > 0 {
+			h.audit.Log(r.Context(), audit.Entry{
+				Action:     "SHARE_DOWNLOAD",
+				TargetType: "SHARE",
+				TargetID:   rs.ID,
+				IPAddress:  middleware.ClientIP(r),
+				UserAgent:  r.UserAgent(),
+				Metadata:   map[string]any{"targetName": targetNode.Name, "targetType": targetNode.Type},
+			})
+		}
+		return nil
 	}
 
 	if targetNode.Type == "FOLDER" {
+		if err := reserve(); err != nil {
+			h.writePublicErr(w, err)
+			return
+		}
 		nodes.SetAttachmentHeaders(w, targetNode.Name+".zip", "application/zip")
 		if err := storage.StreamZip(r.Context(), w, zipEntries); err != nil {
 			panic(http.ErrAbortHandler)
@@ -455,6 +464,10 @@ func (h *Handler) PublicDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nodes.SetAttachmentHeaders(w, targetNode.Name, "application/octet-stream")
+	if !hasCont && r.Method != http.MethodHead {
+		http.ServeContent(h.transferResponse(w, reserve), r, targetNode.Name, stat.ModTime(), f)
+		return
+	}
 	http.ServeContent(w, r, targetNode.Name, stat.ModTime(), f)
 }
 
@@ -462,7 +475,7 @@ func (h *Handler) resolveUnlockedTarget(w http.ResponseWriter, r *http.Request, 
 	token := chi.URLParam(r, "token")
 	rng := r.Header.Get("Range")
 	initial := kind == "" || rng == "" || strings.HasPrefix(rng, "bytes=0-")
-	rs, err := h.svc.resolvePublicShare(r.Context(), token, initial)
+	rs, err := h.svc.resolvePublicShare(r.Context(), token, initial && kind != "download")
 	if err != nil {
 		h.writePublicErr(w, err)
 		return nil, nil, false, false
@@ -485,7 +498,8 @@ func (h *Handler) resolveUnlockedTarget(w http.ResponseWriter, r *http.Request, 
 				hasCont = h.svc.validGrant(rs.ID, transferFingerprint(kind, target), c.Value)
 			}
 		}
-		if !hasCont && rs.DownloadCount >= rs.MaxDownloads {
+		if !hasCont && rs.DownloadCount >= rs.MaxDownloads &&
+			(kind != "download" || h.previewDownloadGrant(r, rs, target).hash == "") {
 			h.writePublicErr(w, ErrShareDownloadLimit)
 			return nil, nil, false, false
 		}

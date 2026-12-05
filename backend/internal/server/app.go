@@ -131,6 +131,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 			pub.Get("/preview-text", sharesHandler.PublicPreviewText)
 			pub.Get("/thumbnail", sharesHandler.PublicThumbnail)
 			pub.Get("/download", sharesHandler.PublicDownload)
+			pub.Head("/download", sharesHandler.PublicDownload)
 		})
 
 		// Authenticated User Routes
